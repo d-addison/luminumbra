@@ -40,8 +40,7 @@ public:
     [[nodiscard]] int MouseButton(InputAction action) const {
         return m_mouse[static_cast<std::size_t>(action)];
     }
-    // Whether a mouse button or controller button bound to `action` is held. Keys are read
-    // from the window by the verbs that use this.
+    // Physical buttons can be held even when another device owns the gesture.
     [[nodiscard]] bool DeviceHeld(InputAction action) const;
     [[nodiscard]] bool PadHeld(InputAction action) const {
         return m_capture.Open() && m_pad.active.test(static_cast<std::size_t>(action));
@@ -49,6 +48,10 @@ public:
     [[nodiscard]] bool KeyboardOrMouseHeld(InputAction action) const {
         const auto index = static_cast<std::size_t>(action);
         return m_capture.Open() && (m_keysDown.test(index) || m_mouseDown.test(index));
+    }
+    // World verbs follow the device that began the action until release or device loss.
+    [[nodiscard]] bool HeldBy(InputAction action, InputDevice device) const {
+        return m_capture.Open() && m_owners.Of(device).test(static_cast<std::size_t>(action));
     }
     void ProcessKeyInput(int code, int event);
     void ApplyGamepadFrame(const Input::GamepadFrame& frame, double seconds);
@@ -117,6 +120,7 @@ public:
     void DrawDebugContents() const;
 
 private:
+    void UpdateHolds(InputDevice device);
     void ReleaseControls();
     [[nodiscard]] double LookScale() const;
     void ApplyInputEvent(InputAction action, int event);
@@ -140,6 +144,7 @@ private:
     bool m_mouseToolPressed = false;
     float m_lookYSign = 1.0f; // -1 while "invert look" is on
     BodyActionSet m_keysDown;
+    ActionOwners m_owners;
     BodyActionSet m_blockedPad;
     BodyControlSample m_pad;
     BodyLookAccumulator m_look;

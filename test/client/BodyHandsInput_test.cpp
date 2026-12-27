@@ -101,6 +101,60 @@ TEST_F(BodyHandsInputTest, AMenuCallsTheThrowOffInsteadOfLettingItGo) {
     EXPECT_EQ(edges[0].verb, static_cast<std::uint8_t>(body::HandVerb::CancelCharge));
 }
 
+TEST_F(BodyHandsInputTest, DisconnectClosesThePadsTapGrabAfterRelease) {
+    Input::GamepadFrame frame;
+    frame.connected = true;
+    frame.held.set(static_cast<std::size_t>(InputAction::Grab));
+    frame.pressed = frame.held;
+    capture.OnGamepadFrame(frame, 0.016);
+    const auto start = Seal();
+    ASSERT_EQ(start.size(), 1u);
+    ASSERT_EQ(start.front().verb, body::verbs::kGrab);
+    capture.SetHands({kHands, true, start.front().sequence, 0});
+    frame.held.reset();
+    frame.pressed.reset();
+    capture.OnGamepadFrame(frame, 0.016);
+    ASSERT_TRUE(Seal().empty());
+    capture.OnGate({false, 2});
+    capture.OnGamepadFrame(frame.ConnectionOnly(), 0.016);
+    ASSERT_TRUE(Seal().empty());
+    capture.OnGate({true, 3});
+    capture.OnGamepadFrame({}, 0.016);
+    const auto end = Seal();
+    ASSERT_EQ(end.size(), 1u);
+    EXPECT_EQ(end.front().verb, body::verbs::kGrab);
+    EXPECT_EQ(end.front().direction, body::EdgeDirection::Up);
+    capture.OnGamepadFrame({}, 0.016);
+    EXPECT_TRUE(Seal().empty());
+}
+
+TEST_F(BodyHandsInputTest, DisconnectCancelsOnlyThePadsChargedThrow) {
+    capture.SetHands({kHands, true, 40, 0});
+    Input::GamepadFrame frame;
+    frame.connected = true;
+    frame.held.set(static_cast<std::size_t>(InputAction::Throw));
+    frame.pressed = frame.held;
+    capture.OnGamepadFrame(frame, 0.016);
+    const auto start = Seal();
+    ASSERT_EQ(start.size(), 1u);
+    capture.OnGamepadFrame({}, 0.016);
+    capture.SetHands({kHands, true, 40, start.front().sequence});
+    const auto cancel = Seal();
+    ASSERT_EQ(cancel.size(), 1u);
+    EXPECT_EQ(cancel.front().verb, static_cast<std::uint8_t>(body::HandVerb::CancelCharge));
+    EXPECT_EQ(cancel.front().addressed, start.front().sequence);
+
+    capture.OnKey(GLFW_KEY_3, GLFW_PRESS);
+    const auto key = Seal();
+    ASSERT_EQ(key.size(), 1u);
+    frame.held.reset();
+    frame.pressed.reset();
+    capture.OnGamepadFrame(frame, 0.016);
+    capture.OnGamepadFrame({}, 0.016);
+    capture.SetHands({kHands, true, 40, key.front().sequence});
+    EXPECT_TRUE(Seal().empty());
+}
+
 TEST_F(BodyHandsInputTest, ARestoredItemKeepsLaterNumbersAhead) {
     capture.SetHands({kHands, true, 900, 0});
     Tap(GLFW_KEY_5);

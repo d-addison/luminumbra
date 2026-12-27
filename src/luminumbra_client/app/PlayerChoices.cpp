@@ -564,7 +564,8 @@ bool CapturePadBinding(ClientAppContext& app, Config& config, Input::GamepadInpu
         return finish(PadBinding{static_cast<Button>(first), std::nullopt});
     }
     if (first < 0) {
-        for (const auto leader : {Button::Back, Button::LeftBumper, Button::RightBumper}) {
+        // Back can be the primary of a bumper chord in the same sample.
+        for (const auto leader : {Button::LeftBumper, Button::RightBumper, Button::Back}) {
             if (pressed.test(Index(leader))) {
                 first = static_cast<int>(leader);
                 break;

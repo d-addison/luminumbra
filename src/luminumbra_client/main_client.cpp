@@ -24,6 +24,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/CrashHandler.h"
 #include "app/CreatureBodyAttachment.h"
 #include "app/DebugOverlays.h"
+#include "app/DeveloperKeyDispatch.h"
 #include "app/EffectFrame.h"
 #include "app/FrameAttribution.h"
 #include "app/FrameAudio.h"
@@ -5148,9 +5149,7 @@ int main(int argc, char* argv[]) {
         if (std::find(navigation.begin(), navigation.end(), chord.key) != navigation.end())
             return std::string("Reserved window/navigation key");
         for (const auto& def : Luminumbra::Client::kInputActionDefs) {
-            const bool free_camera_only = def.action == Luminumbra::Client::InputAction::Screenshot;
-            const unsigned active = free_camera_only ? Developer::FreeCamera
-                                                     : Developer::Gameplay | Developer::FreeCamera;
+            const unsigned active = PlayerKeyScopes(def);
             if ((active & scopes) && chord.key == g_systemConfig.keybind(def.name, def.default_key))
                 return std::string("Conflicts with gameplay: ") + def.name;
         }
@@ -7292,7 +7291,7 @@ int main(int argc, char* argv[]) {
                     if (g_localPlayer) {
                         if (padGate.revision != uiInputRouter.Revision() ||
                             !uiInputRouter.GameplayAllowed())
-                            gamepadFrame = {};
+                            gamepadFrame = gamepadFrame.ConnectionOnly();
                         g_app.hud.freeCamera.ShowPlayer(*g_camera);
                         g_localPlayer->Host().ApplyGamepadFrame(gamepadFrame, deltaTime);
                     }
@@ -7421,7 +7420,7 @@ int main(int argc, char* argv[]) {
                     // ownership since the poll. Never apply that stale sample.
                     if (padGate.revision != uiInputRouter.Revision() ||
                         !uiInputRouter.GameplayAllowed())
-                        gamepadFrame = {};
+                        gamepadFrame = gamepadFrame.ConnectionOnly();
                     if (gamepadFrame.connected_event)
                         LUMINUMBRA_CORE_INFO("Gamepad connected ({} backend)",
                                              gamepadInput.BackendName());

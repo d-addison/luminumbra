@@ -72,63 +72,95 @@ enum class InputAction : int {
 
 inline constexpr std::size_t kInputActionCount = static_cast<std::size_t>(InputAction::Count);
 
+// Modes in which a binding can claim a press. A shared plant key yields to an
+// interaction prompt. Jump and stance keys double as vertical motion controls.
+namespace KeyMode {
+inline constexpr unsigned Ground = 1u << 0;
+inline constexpr unsigned GroundPrompt = 1u << 1;
+inline constexpr unsigned Vertical = 1u << 2; // climbing or flying
+inline constexpr unsigned VerticalPrompt = 1u << 3;
+inline constexpr unsigned Camera = 1u << 4;
+inline constexpr unsigned PauseMenu = 1u << 5;
+inline constexpr unsigned PackMenu = 1u << 6;
+inline constexpr unsigned Swim = 1u << 7;
+inline constexpr unsigned SwimPrompt = 1u << 8;
+
+inline constexpr unsigned OnFoot = Ground | GroundPrompt;
+inline constexpr unsigned ClimbOrFly = Vertical | VerticalPrompt;
+inline constexpr unsigned Swimming = Swim | SwimPrompt;
+inline constexpr unsigned Play = OnFoot | ClimbOrFly | Swimming;
+inline constexpr unsigned PlayAndCamera = Play | Camera;
+inline constexpr unsigned NoPrompt = Ground | Vertical | Swim;
+inline constexpr unsigned Prompt = GroundPrompt | VerticalPrompt | SwimPrompt;
+} // namespace KeyMode
+
 struct InputActionDef {
     InputAction action;
     const char* name; // canonical key in user.controls.* (stable; do not rename casually)
     int default_key;  // GLFW key code used when the overlay does not bind this action
+    unsigned key_modes;
+    // Mouse buttons reach gameplay only. Prompt priority is specific to keyboard keys.
+    unsigned mouse_modes = key_modes & KeyMode::Play;
 };
 
 // The default bindings (today's hardcoded layout). The settings UI + SystemConfig overlay
 // override these per-action by name.
 inline constexpr std::array<InputActionDef, kInputActionCount> kInputActionDefs = {{
-    {InputAction::MoveForward, "MoveForward", GLFW_KEY_W},
-    {InputAction::MoveBack, "MoveBack", GLFW_KEY_S},
-    {InputAction::MoveLeft, "MoveLeft", GLFW_KEY_A},
-    {InputAction::MoveRight, "MoveRight", GLFW_KEY_D},
-    {InputAction::Jump, "Jump", GLFW_KEY_SPACE},
-    {InputAction::Crouch, "Crouch", GLFW_KEY_LEFT_CONTROL},
-    {InputAction::Sprint, "Sprint", GLFW_KEY_LEFT_SHIFT},
-    {InputAction::NoclipUp, "NoclipUp", GLFW_KEY_SPACE},
-    {InputAction::NoclipDown, "NoclipDown", GLFW_KEY_LEFT_CONTROL},
+    {InputAction::MoveForward, "MoveForward", GLFW_KEY_W, KeyMode::PlayAndCamera},
+    {InputAction::MoveBack, "MoveBack", GLFW_KEY_S, KeyMode::PlayAndCamera},
+    {InputAction::MoveLeft, "MoveLeft", GLFW_KEY_A, KeyMode::PlayAndCamera},
+    {InputAction::MoveRight, "MoveRight", GLFW_KEY_D, KeyMode::PlayAndCamera},
+    {InputAction::Jump, "Jump", GLFW_KEY_SPACE, KeyMode::OnFoot},
+    // Swimmers can step stance and swim up. Negative vertical input has no swim action.
+    {InputAction::Crouch, "Crouch", GLFW_KEY_LEFT_CONTROL, KeyMode::OnFoot | KeyMode::Swimming},
+    {InputAction::Sprint, "Sprint", GLFW_KEY_LEFT_SHIFT, KeyMode::PlayAndCamera},
+    {InputAction::NoclipUp,
+     "NoclipUp",
+     GLFW_KEY_SPACE,
+     KeyMode::ClimbOrFly | KeyMode::Swimming | KeyMode::Camera},
+    {InputAction::NoclipDown,
+     "NoclipDown",
+     GLFW_KEY_LEFT_CONTROL,
+     KeyMode::ClimbOrFly | KeyMode::Camera},
     // No default key: the developer console's "player noclip" command toggles noclip.
-    {InputAction::ToggleNoclip, "ToggleNoclip", GLFW_KEY_UNKNOWN},
-    {InputAction::ToggleFreeCamera, "ToggleFreeCamera", GLFW_KEY_P},
-    {InputAction::Screenshot, "Screenshot", GLFW_KEY_ENTER},
-    {InputAction::FarmPlant, "FarmPlant", GLFW_KEY_K},
-    {InputAction::FarmWater, "FarmWater", GLFW_KEY_G},
-    {InputAction::FarmFertilize, "FarmFertilize", GLFW_KEY_H},
-    {InputAction::FarmHarvest, "FarmHarvest", GLFW_KEY_J},
-    {InputAction::TerrainDig, "TerrainDig", GLFW_KEY_R},
-    {InputAction::TerrainFill, "TerrainFill", GLFW_KEY_T},
-    {InputAction::FarmCycleSpecies, "FarmCycleSpecies", GLFW_KEY_V},
-    {InputAction::Interact, "Interact", GLFW_KEY_F},
-    {InputAction::InteractOther, "InteractOther", GLFW_KEY_L},
+    {InputAction::ToggleNoclip, "ToggleNoclip", GLFW_KEY_UNKNOWN, 0},
+    {InputAction::ToggleFreeCamera, "ToggleFreeCamera", GLFW_KEY_P, KeyMode::PlayAndCamera, 0},
+    {InputAction::Screenshot, "Screenshot", GLFW_KEY_ENTER, KeyMode::Camera},
+    {InputAction::FarmPlant, "FarmPlant", GLFW_KEY_K, KeyMode::NoPrompt, KeyMode::Play},
+    {InputAction::FarmWater, "FarmWater", GLFW_KEY_G, KeyMode::Play},
+    {InputAction::FarmFertilize, "FarmFertilize", GLFW_KEY_H, KeyMode::Play},
+    {InputAction::FarmHarvest, "FarmHarvest", GLFW_KEY_J, KeyMode::Play},
+    {InputAction::TerrainDig, "TerrainDig", GLFW_KEY_R, KeyMode::Play},
+    {InputAction::TerrainFill, "TerrainFill", GLFW_KEY_T, KeyMode::Play},
+    {InputAction::FarmCycleSpecies, "FarmCycleSpecies", GLFW_KEY_V, KeyMode::Play},
+    {InputAction::Interact, "Interact", GLFW_KEY_F, KeyMode::Prompt, KeyMode::Play},
+    {InputAction::InteractOther, "InteractOther", GLFW_KEY_L, KeyMode::Play},
     // Body control defaults avoid the world interaction keys (R, T, V) and the reserved
     // window/navigation keys (Tab, Backspace, Delete, arrows, Home/End, PgUp/PgDn, F11).
-    {InputAction::LeanLeft, "LeanLeft", GLFW_KEY_Q},
-    {InputAction::LeanRight, "LeanRight", GLFW_KEY_E},
-    {InputAction::BankLeft, "BankLeft", GLFW_KEY_Z},
-    {InputAction::BankRight, "BankRight", GLFW_KEY_X},
-    {InputAction::StanceTrimUp, "StanceTrimUp", GLFW_KEY_Y},
-    {InputAction::StanceTrimDown, "StanceTrimDown", GLFW_KEY_N},
-    {InputAction::PaceDown, "PaceDown", GLFW_KEY_1},
-    {InputAction::PaceUp, "PaceUp", GLFW_KEY_2},
-    {InputAction::FreeLook, "FreeLook", GLFW_KEY_LEFT_ALT},
-    {InputAction::Aim, "Aim", GLFW_KEY_I},
-    {InputAction::Use, "Use", GLFW_KEY_U},
-    {InputAction::Melee, "Melee", GLFW_KEY_O},
-    {InputAction::Guard, "Guard", GLFW_KEY_B},
-    {InputAction::Throw, "Throw", GLFW_KEY_3},
-    {InputAction::Reload, "Reload", GLFW_KEY_4},
-    {InputAction::Grab, "Grab", GLFW_KEY_5},
-    {InputAction::Traverse, "Traverse", GLFW_KEY_6},
-    {InputAction::Mount, "Mount", GLFW_KEY_M},
-    {InputAction::Dismount, "Dismount", GLFW_KEY_7},
-    {InputAction::Cancel, "Cancel", GLFW_KEY_8},
-    {InputAction::PutAway, "PutAway", GLFW_KEY_UNKNOWN},
-    {InputAction::Pack, "Pack", GLFW_KEY_C},
-    {InputAction::NextTool, "NextTool", GLFW_KEY_UNKNOWN},
-    {InputAction::Pause, "Pause", GLFW_KEY_UNKNOWN},
+    {InputAction::LeanLeft, "LeanLeft", GLFW_KEY_Q, KeyMode::Play},
+    {InputAction::LeanRight, "LeanRight", GLFW_KEY_E, KeyMode::Play},
+    {InputAction::BankLeft, "BankLeft", GLFW_KEY_Z, KeyMode::Play},
+    {InputAction::BankRight, "BankRight", GLFW_KEY_X, KeyMode::Play},
+    {InputAction::StanceTrimUp, "StanceTrimUp", GLFW_KEY_Y, KeyMode::Play},
+    {InputAction::StanceTrimDown, "StanceTrimDown", GLFW_KEY_N, KeyMode::Play},
+    {InputAction::PaceDown, "PaceDown", GLFW_KEY_1, KeyMode::Play},
+    {InputAction::PaceUp, "PaceUp", GLFW_KEY_2, KeyMode::Play},
+    {InputAction::FreeLook, "FreeLook", GLFW_KEY_LEFT_ALT, KeyMode::Play},
+    {InputAction::Aim, "Aim", GLFW_KEY_I, KeyMode::Play},
+    {InputAction::Use, "Use", GLFW_KEY_U, KeyMode::Play},
+    {InputAction::Melee, "Melee", GLFW_KEY_O, KeyMode::Play},
+    {InputAction::Guard, "Guard", GLFW_KEY_B, KeyMode::Play},
+    {InputAction::Throw, "Throw", GLFW_KEY_3, KeyMode::Play},
+    {InputAction::Reload, "Reload", GLFW_KEY_4, KeyMode::Play},
+    {InputAction::Grab, "Grab", GLFW_KEY_5, KeyMode::Play},
+    {InputAction::Traverse, "Traverse", GLFW_KEY_6, KeyMode::Play},
+    {InputAction::Mount, "Mount", GLFW_KEY_M, KeyMode::Play},
+    {InputAction::Dismount, "Dismount", GLFW_KEY_7, KeyMode::Play},
+    {InputAction::Cancel, "Cancel", GLFW_KEY_8, KeyMode::Play},
+    {InputAction::PutAway, "PutAway", GLFW_KEY_UNKNOWN, KeyMode::Play},
+    {InputAction::Pack, "Pack", GLFW_KEY_C, KeyMode::Play | KeyMode::PackMenu},
+    {InputAction::NextTool, "NextTool", GLFW_KEY_UNKNOWN, KeyMode::Play},
+    {InputAction::Pause, "Pause", GLFW_KEY_UNKNOWN, KeyMode::Play | KeyMode::PauseMenu, 0},
 }};
 
 } // namespace Luminumbra::Client

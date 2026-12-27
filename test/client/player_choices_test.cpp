@@ -334,6 +334,18 @@ TEST_F(PlayerChoicesTest, DamagedBindingsAreRepairedBeforeEditingAndSwapsSurvive
               Client::kNoMouseButton);
 }
 
+TEST_F(PlayerChoicesTest, FullscreenIsReservedButNextToolKeepsF12) {
+    config_.OverlayUserFromJsonString(R"({"user":{"controls":{"NextTool":300}}})");
+    WireChoices();
+    EXPECT_EQ(Client::ResolvePlayerKeys(config_)[At(InputAction::NextTool)], GLFW_KEY_UNKNOWN);
+    EXPECT_TRUE(config_.user().keybinds.empty());
+    config_.OverlayUserFromJsonString(R"({"user":{"controls":{"NextTool":301}}})");
+    WireChoices();
+    EXPECT_EQ(Client::ResolvePlayerKeys(config_)[At(InputAction::NextTool)], GLFW_KEY_F12);
+    ASSERT_EQ(config_.user().keybinds.size(), 1u);
+    EXPECT_EQ(config_.user().keybinds.at("NextTool"), GLFW_KEY_F12);
+}
+
 TEST_F(PlayerChoicesTest, BindingStatusKeepsKeyboardAndMouseWarningsAlongsideRepairs) {
     Client::SettingsBridge settings;
     settings.GetKeybindStatus = [&] {
@@ -354,6 +366,89 @@ TEST_F(PlayerChoicesTest, BindingStatusKeepsKeyboardAndMouseWarningsAlongsideRep
     EXPECT_NE(status.find("Controller pause"), std::string::npos);
     EXPECT_NE(status.find("move forward and jump"), std::string::npos);
     EXPECT_NE(status.find("sprint and aim"), std::string::npos);
+}
+
+TEST_F(PlayerChoicesTest, ShutterCannotTakeAscentButCanShareASeparateJumpKey) {
+    bridge_.BeginRebind("Screenshot");
+    Key(GLFW_KEY_SPACE);
+    EXPECT_NE(app_.hud.rebindStatus.find("swim or fly up"), std::string::npos);
+    EXPECT_FALSE(config_.user().keybinds.contains("Screenshot"));
+    config_.user().keybinds["Screenshot"] = GLFW_KEY_SPACE;
+    WireChoices();
+    EXPECT_FALSE(config_.user().keybinds.contains("Screenshot"));
+    EXPECT_EQ(Client::ResolvePlayerKeys(config_)[At(InputAction::Screenshot)], GLFW_KEY_ENTER);
+
+    bridge_.BeginRebind("NoclipUp");
+    Key(GLFW_KEY_F8);
+    bridge_.BeginRebind("Screenshot");
+    Key(GLFW_KEY_SPACE);
+    EXPECT_TRUE(app_.hud.rebindStatus.empty());
+    EXPECT_EQ(player_->key(InputAction::NoclipUp), GLFW_KEY_F8);
+    EXPECT_EQ(player_->key(InputAction::Screenshot), player_->key(InputAction::Jump));
+    bridge_.BeginRebind("NoclipUp");
+    Key(GLFW_KEY_SPACE);
+    EXPECT_NE(app_.hud.rebindStatus.find("screenshot"), std::string::npos);
+    EXPECT_EQ(player_->key(InputAction::NoclipUp), GLFW_KEY_F8);
+}
+
+TEST(PlayerChoicesRules, EveryKeyPairAgreesAcrossCaptureLoadingAndSettings) {
+    using Action = InputAction;
+    // Enumerate the actual camera controls independently of the binding registry.
+    constexpr std::array camera = {Action::MoveForward,
+                                   Action::MoveBack,
+                                   Action::MoveLeft,
+                                   Action::MoveRight,
+                                   Action::Sprint,
+                                   Action::NoclipUp,
+                                   Action::NoclipDown,
+                                   Action::ToggleFreeCamera,
+                                   Action::Screenshot};
+    const auto shares_motion = [](Action a, Action b) {
+        if (a == Action::Jump)
+            return b == Action::NoclipUp || b == Action::NoclipDown;
+        return a == Action::Crouch && b == Action::NoclipDown;
+    };
+    const auto shares = [&](Action a, Action b) {
+        if (a == Action::Screenshot)
+            return std::ranges::find(camera, b) == camera.end();
+        return shares_motion(a, b) || (a == Action::FarmPlant && b == Action::Interact);
+    };
+    SystemConfig config;
+    for (const auto& left : Client::kInputActionDefs) {
+        const auto a = left.action;
+        ASSERT_EQ(&left, &Client::kInputActionDefs[At(a)]);
+        ASSERT_EQ(Client::ListedInSettings(a), a != Action::ToggleNoclip) << left.name;
+        if (!Client::ListedInSettings(a))
+            continue;
+        for (const auto& right : Client::kInputActionDefs) {
+            const auto b = right.action;
+            if (a >= b || !Client::ListedInSettings(b))
+                continue;
+            SCOPED_TRACE(std::string(left.name) + " / " + right.name);
+            const bool allowed = shares(a, b) || shares(b, a);
+            const auto key_of = [&](const Client::InputActionDef& def) {
+                return def.action == a || def.action == b ? GLFW_KEY_F12 : def.default_key;
+            };
+            EXPECT_EQ(Client::FindBindingConflict(a, GLFW_KEY_F12, key_of),
+                      allowed ? nullptr : &right);
+            EXPECT_EQ(Client::FindBindingConflict(b, GLFW_KEY_F12, key_of),
+                      allowed ? nullptr : &left);
+            EXPECT_EQ(Client::DescribeBindingConflicts(key_of).empty(), allowed);
+            config.user().keybinds = {{left.name, GLFW_KEY_F12}, {right.name, GLFW_KEY_F12}};
+            std::string report;
+            Client::LoadKeyboardAndMouseBindings(config, report);
+            EXPECT_EQ(report.empty(), allowed);
+            EXPECT_EQ(config.user().keybinds.size(), allowed ? 2u : 1u);
+            const auto keys = Client::ResolvePlayerKeys(config);
+            EXPECT_EQ(keys[At(a)], GLFW_KEY_F12);
+            EXPECT_EQ(keys[At(b)], allowed ? GLFW_KEY_F12 : right.default_key);
+            if (Client::AcceptsMouseButton(a) && Client::AcceptsMouseButton(b)) {
+                const bool mouse_alias = shares_motion(a, b) || shares_motion(b, a);
+                EXPECT_EQ(Client::MayShareButton(a, b), mouse_alias);
+                EXPECT_EQ(Client::MayShareButton(b, a), mouse_alias);
+            }
+        }
+    }
 }
 
 TEST(PlayerChoicesRules, RestoringADefaultRechecksEarlierOverrides) {
@@ -428,6 +523,19 @@ TEST_F(PlayerChoicesTest, ControllerButtonsAndChordsAreCaptured) {
     Key(GLFW_KEY_DELETE);
     EXPECT_EQ(PadBindingOf(ResolvePadBindings(config_), InputAction::PutAway), expected);
     EXPECT_NE(app_.hud.rebindStatus.find("put away"), std::string::npos);
+}
+
+TEST_F(PlayerChoicesTest, SimultaneousBumperAndBackCaptureTheWholePackChord) {
+    using Button = GamepadButton;
+    PadFrame({});
+    bridge_.BeginPadRebind("Pack");
+    PadFrame({Button::RightBumper, Button::Back});
+    EXPECT_LT(app_.hud.rebindCaptureAction, 0);
+    PadFrame({});
+    const PadBinding chord{Button::Back, Button::RightBumper};
+    EXPECT_EQ(PadBindingOf(pad_.Bindings(), InputAction::Pack), chord);
+    EXPECT_EQ(PadBindingOf(ResolvePadBindings(config_), InputAction::Pack), chord);
+    EXPECT_EQ(bridge_.GetPadBinding("PutAway"), "RB + Back");
 }
 
 TEST_F(PlayerChoicesTest, ClearingPackCannotRemoveEitherRoute) {
@@ -899,26 +1007,37 @@ TEST_F(PlayerChoicesTest, PackUsesCurrentReachOnTheFirstPressAfterAMenu) {
         raw_.state.buttons.set(static_cast<std::size_t>(GamepadButton::Back), down);
         return PollGamepad(window_, pad_, Client::Input::MakeGamepadGate(router_), seconds);
     };
+    raw_.state.connected = false;
     poll(false, 0.0);
+    raw_.state.connected = true;
+    poll(false, 0.05);
     SetGamePaused(window_, true);
     poll(false, 0.1);
-    EXPECT_EQ(samples, 1);
-    possible = true;
+    EXPECT_EQ(samples, 0);
     SetGamePaused(window_, false);
-    // The change of owner still quarantines held buttons. Reach is live immediately.
     poll(false, 0.2);
-    EXPECT_EQ(samples, 2);
+    EXPECT_EQ(samples, 0);
+    possible = true;
     EXPECT_TRUE(poll(true, 0.3).pressed.none());
+    EXPECT_EQ(samples, 1);
     const auto hold = poll(true, 0.9);
     EXPECT_TRUE(hold.pressed.test(At(InputAction::PutAway)));
     EXPECT_FALSE(hold.pressed.test(At(InputAction::Pack)));
     poll(false, 1.0);
+    EXPECT_EQ(samples, 1);
     possible = false;
     EXPECT_TRUE(poll(true, 1.1).pressed.test(At(InputAction::Pack)));
+    EXPECT_EQ(samples, 2);
     poll(false, 1.2);
     possible = true;
     EXPECT_TRUE(poll(true, 1.3).pressed.none());
     EXPECT_TRUE(poll(false, 1.4).pressed.test(At(InputAction::Pack)));
+    EXPECT_EQ(samples, 3);
+
+    config_.user().pad_binds["PutAway"] = "RightBumper+X";
+    pad_.SetBindings(ResolvePadBindings(config_));
+    EXPECT_TRUE(poll(true, 1.5).pressed.test(At(InputAction::Pack)));
+    EXPECT_EQ(samples, 3);
 }
 
 TEST_F(PlayerChoicesTest, SwimmingBodyGetsVerticalIntentWithoutCycling) {
@@ -1047,6 +1166,48 @@ TEST_F(PlayerChoicesTest, AChordTakingInteractCancelsPlantAndHearthTaps) {
     app_.hud.game = nullptr;
 }
 
+TEST_F(PlayerChoicesTest, CancellingInteractPreservesFreshAndHeldSecondaryEdges) {
+    using Button = GamepadButton;
+    using Luminumbra::world::HearthAction;
+    auto game = std::make_unique<HudGameState>();
+    app_.hud.game = game.get();
+    auto session = std::make_unique<Luminumbra::world::GameSession>();
+    const PlayerVerbs verbs{app_, window_, router_, *player_, *camera_, nullptr, *session};
+    HearthOffer hearth;
+    hearth.id = 1;
+    hearth.tap = HearthAction::Add;
+    hearth.hold = HearthAction::Light;
+    hearth.other = HearthAction::Take;
+    const auto update = [&](double now) {
+        return game->hearthUse.Update(
+            hearth, verbs.Down(InputAction::Interact), verbs.Down(InputAction::InteractOther), now);
+    };
+    PadFrame({});
+    for (const bool continuing : {false, true}) {
+        if (continuing) {
+            key_callback(window_, GLFW_KEY_L, 0, GLFW_PRESS, 0);
+            ASSERT_EQ(update(0.0), HearthAction::Take);
+        }
+        PadFrame({Button::DpadDown});
+        ASSERT_TRUE(player_->PadHeld(InputAction::Interact));
+        ASSERT_FALSE(update(0.05));
+        if (!continuing)
+            key_callback(window_, GLFW_KEY_L, 0, GLFW_PRESS, 0);
+        PadFrame({Button::DpadDown, Button::LeftBumper});
+        ASSERT_FALSE(player_->PadHeld(InputAction::Interact));
+        const auto result = update(0.1);
+        if (continuing)
+            EXPECT_FALSE(result);
+        else
+            EXPECT_EQ(result, HearthAction::Take);
+        EXPECT_FALSE(update(0.15));
+        key_callback(window_, GLFW_KEY_L, 0, GLFW_RELEASE, 0);
+        PadFrame({});
+        EXPECT_FALSE(update(0.2));
+    }
+    app_.hud.game = nullptr;
+}
+
 TEST_F(PlayerChoicesTest, EitherReleaseCanFinishAnInteractChord) {
     auto game = std::make_unique<HudGameState>();
     app_.hud.game = game.get();
@@ -1114,6 +1275,40 @@ TEST_F(PlayerChoicesTest, LosingPadUseDoesNotRestartAKeyboardOrMouseHold) {
         EXPECT_FALSE(game->plantUse.Update(plant, false, 0.7));
         PadFrame({});
     }
+    app_.hud.game = nullptr;
+}
+
+TEST_F(PlayerChoicesTest, ASecondDeviceCannotInheritADisconnectedPadsInteract) {
+    using Button = GamepadButton;
+    using Luminumbra::world::HearthAction;
+    auto game = std::make_unique<HudGameState>();
+    app_.hud.game = game.get();
+    auto session = std::make_unique<Luminumbra::world::GameSession>();
+    const PlayerVerbs verbs{app_, window_, router_, *player_, *camera_, nullptr, *session};
+    HearthOffer hearth;
+    hearth.id = 1;
+    hearth.tap = HearthAction::Add;
+    hearth.hold = HearthAction::Light;
+    const auto update = [&](double now) {
+        return game->hearthUse.Update(hearth, verbs.Down(InputAction::Interact), false, now);
+    };
+    ASSERT_TRUE(BindMouseButton(config_, InputAction::Interact, GLFW_MOUSE_BUTTON_4).empty());
+    player_->ApplyKeyBindings(config_);
+    PadFrame({});
+    PadFrame({Button::DpadDown});
+    ASSERT_TRUE(verbs.Down(InputAction::Interact));
+    ASSERT_FALSE(update(0.0));
+    Mouse(GLFW_MOUSE_BUTTON_4, GLFW_PRESS);
+    raw_.state.connected = false;
+    PadFrame({});
+    EXPECT_FALSE(verbs.Down(InputAction::Interact));
+    EXPECT_FALSE(update(0.1));
+    Mouse(GLFW_MOUSE_BUTTON_4, GLFW_RELEASE);
+    EXPECT_FALSE(update(0.2));
+    Mouse(GLFW_MOUSE_BUTTON_4, GLFW_PRESS);
+    EXPECT_FALSE(update(0.3));
+    Mouse(GLFW_MOUSE_BUTTON_4, GLFW_RELEASE);
+    EXPECT_EQ(update(0.4), HearthAction::Add);
     app_.hud.game = nullptr;
 }
 

@@ -50,8 +50,15 @@ void LocalBodyHost::ApplyKeyBindings(const luminumbra::core::SystemConfig& confi
     m_lookYSign = config.user().invert_look ? -1.0f : 1.0f;
     m_keysDown.reset();
     m_mouseDown.reset();
+    m_owners.Clear(InputDevice::Keyboard);
+    m_owners.Clear(InputDevice::Mouse);
+    UpdateHolds(InputDevice::Pad);
     m_mouseToolPressed = false;
     m_capture.Rebind(m_keys, m_mouse, ResolveToggles(config, m_config.toggle));
+}
+
+void LocalBodyHost::UpdateHolds(InputDevice device) {
+    m_owners.Update(device, {m_keysDown, m_mouseDown, m_pad.active});
 }
 
 bool LocalBodyHost::DeviceHeld(InputAction action) const {
@@ -88,6 +95,7 @@ void LocalBodyHost::ProcessKeyInput(int code, int event) {
         m_keysDown.set(i);
         ApplyInputEvent(static_cast<InputAction>(i), event);
     }
+    UpdateHolds(InputDevice::Keyboard);
     if (!m_detached)
         m_capture.OnKey(code, event);
 }
@@ -95,6 +103,8 @@ void LocalBodyHost::ProcessKeyInput(int code, int event) {
 void LocalBodyHost::ApplyGamepadFrame(const Input::GamepadFrame& frame, double seconds) {
     if (!frame.connected || frame.disconnected_event) {
         m_pad = {};
+        m_owners.Clear(InputDevice::Pad);
+        UpdateHolds(InputDevice::Pad);
         m_blockedPad.reset();
         m_capture.OnGamepadFrame(frame, seconds);
         return;
@@ -107,6 +117,7 @@ void LocalBodyHost::ApplyGamepadFrame(const Input::GamepadFrame& frame, double s
     allowed.held &= ~m_blockedPad;
     allowed.pressed &= ~m_blockedPad;
     m_pad = BodySampleFromGamepad(allowed);
+    UpdateHolds(InputDevice::Pad);
     allowed.look_x *= static_cast<float>(LookScale());
     allowed.look_y *= static_cast<float>(LookScale()) * m_lookYSign;
     for (std::size_t i = 0; i < kInputActionCount; ++i) {
@@ -135,6 +146,7 @@ void LocalBodyHost::OnMouseButton(int button, int event) {
             ApplyInputEvent(static_cast<InputAction>(i), GLFW_PRESS);
         }
     }
+    UpdateHolds(InputDevice::Mouse);
     if (!m_detached)
         m_capture.OnMouseButton(button, event);
 }
@@ -160,6 +172,7 @@ void LocalBodyHost::OnLook(double dx, double dy) {
 
 void LocalBodyHost::ReleaseControls() {
     m_commands.Clear();
+    m_owners = {};
     m_keysDown.reset();
     m_mouseDown.reset();
     m_mouseToolPressed = false;
@@ -325,7 +338,8 @@ void LocalBodyHost::UpdateNoclip(float seconds) {
     m_camera.SetBodyFrame(
         m_camera.Position, std::fmod(yaw, 360.0f), std::clamp(pitch, -89.0f, 89.0f), 0);
     auto controls = m_pad;
-    controls.active |= m_keysDown | m_mouseDown;
+    controls.active = m_owners.Of(InputDevice::Keyboard) | m_owners.Of(InputDevice::Mouse) |
+                      m_owners.Of(InputDevice::Pad);
     const auto motion = ComposeBodyMotion(controls);
     const auto axis = [&](body::BodyAxis a) {
         return motion.axes[static_cast<std::size_t>(a)];

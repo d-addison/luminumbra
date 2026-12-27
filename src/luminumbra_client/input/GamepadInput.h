@@ -27,6 +27,7 @@
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 
 namespace Luminumbra::Client::Input {
@@ -234,6 +235,15 @@ struct GamepadFrame {
     // Actions whose bound button is held, and the subset that went down in this poll.
     GamepadActionSet held;
     GamepadActionSet pressed;
+
+    // Discard stale controls on a gate change without fabricating a disconnect.
+    [[nodiscard]] GamepadFrame ConnectionOnly() const {
+        GamepadFrame frame;
+        frame.connected = connected;
+        frame.connected_event = connected_event;
+        frame.disconnected_event = disconnected_event;
+        return frame;
+    }
 };
 
 class GamepadInput {
@@ -242,8 +252,9 @@ public:
                           GamepadConfig config = {},
                           GamepadBindings bindings = GamepadBindings::Defaults());
 
-    // Polls the backend once. Call once per frame, before the player update.
-    GamepadFrame Poll(const GamepadGate& gate);
+    // Query live reach only at the start of a shared Pack gesture. Without a
+    // query, use the availability supplied in the mode context.
+    GamepadFrame Poll(const GamepadGate& gate, const std::function<bool()>& can_put_away = {});
 
     // UI-only edges from the same sample as Poll. Never part of the player
     // frame. Buttons held across an ownership or device change are not edges.
@@ -317,7 +328,9 @@ private:
     GamepadButtonSet m_navigationBlocked;
     CameraSticks m_camera;
     std::optional<GamepadButton> m_nextTap;
-    void ApplyHold(GamepadFrame& frame, const GamepadButtonSet& down, bool interrupted);
+    void ApplyHold(GamepadFrame& frame,
+                   const GamepadButtonSet& down,
+                   const std::function<bool()>& can_put_away);
     [[nodiscard]] bool InScope(InputAction action, const GamepadGate& gate) const;
     void ClaimButtons(const GamepadGate& gate,
                       const GamepadButtonSet& down,

@@ -171,7 +171,7 @@ void RefreshInputOwnership(GLFWwindow* window) {
     ownership.imgui_mouse = imgui && ImGui::GetIO().WantCaptureMouse;
     if (b.router->SetOwnership(ownership)) {
         app.interactions = {};
-        CancelWorldUse(app.hud);
+        CancelWorldUse(app.hud, WorldUseScope::All);
         app.input.firstMouse = true;
     }
     // Same gate as the pad: a revision change or a closed gate releases body controls once.
@@ -312,9 +312,9 @@ Input::GamepadFrame PollGamepad(GLFWwindow* window,
     auto& b = CallbackBindings(window);
     auto& hud = b.app->hud;
     auto* player = b.localBody;
-    const bool can_store = gate.gameplay_allowed && player && b.canPutAway && b.canPutAway();
-    pad.SetModeContext(
-        {seconds, can_store, player && player->Detached(), player && player->Swimming()});
+    pad.SetModeContext({.seconds = seconds,
+                        .noclip = player && player->Detached(),
+                        .swimming = player && player->Swimming()});
 
     const int tool_key = PlayerKey(b, InputAction::NextTool);
     const bool down = tool_key != GLFW_KEY_UNKNOWN && b.router &&
@@ -328,11 +328,11 @@ Input::GamepadFrame PollGamepad(GLFWwindow* window,
     }
 
     const auto previous = pad.NavigationHeld();
-    const auto frame = pad.Poll(gate);
+    const auto frame = player ? pad.Poll(gate, b.canPutAway) : pad.Poll(gate);
     hud.pad = frame.connected ? &pad : nullptr;
     // Only a physical release can finish a tap. Losing a held binding to a tool
     // change, another chord or a disconnected device cancels the world interaction.
-    if (player && player->PadHeld(InputAction::Interact) &&
+    if (player && player->HeldBy(InputAction::Interact, InputDevice::Pad) &&
         !frame.held.test(static_cast<std::size_t>(InputAction::Interact))) {
         const auto use = PadBindingOf(pad.Bindings(), InputAction::Interact);
         const auto releases = previous & ~pad.NavigationHeld();
@@ -341,9 +341,8 @@ Input::GamepadFrame PollGamepad(GLFWwindow* window,
         };
         const bool released =
             use && (lifted(use->button) || (use->modifier && lifted(*use->modifier)));
-        if ((frame.disconnected_event || !released) &&
-            !player->KeyboardOrMouseHeld(InputAction::Interact)) {
-            CancelWorldUse(hud, player->KeyboardOrMouseHeld(InputAction::InteractOther));
+        if (frame.disconnected_event || !released) {
+            CancelWorldUse(hud, WorldUseScope::Primary);
         }
     }
     if (frame.disconnected_event) {
@@ -564,10 +563,7 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
             const char* name = Luminumbra::Client::kInputActionDefs[actionIndex].name;
             bool conflict = false;
             if (console) {
-                const auto actionDef = Luminumbra::Client::kInputActionDefs[actionIndex].action;
-                const unsigned scopes = actionDef == Luminumbra::Client::InputAction::Screenshot
-                                            ? Debug::FreeCamera
-                                            : Debug::Gameplay | Debug::FreeCamera;
+                const unsigned scopes = PlayerKeyScopes(kInputActionDefs[actionIndex]);
                 for (const auto& def : console->Bindings().List()) {
                     const auto chord = console->Bindings().Get(def.id);
                     if (chord && chord->key == captured->key && (def.scopes & scopes)) {

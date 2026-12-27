@@ -184,7 +184,8 @@ bool GamepadInput::NavigationPressed(InputAction action) const {
            m_claims[Index(*button)].Owns(m_bindings.Modifier(action));
 }
 
-GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
+GamepadFrame GamepadInput::Poll(const GamepadGate& gate,
+                                const std::function<bool()>& can_put_away) {
     GamepadFrame frame;
     m_camera = {};
     m_navigationPressed.reset();
@@ -329,7 +330,8 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
     frame.pressed.set(kNext, cycle);
     frame.held.set(kNext, cycle);
     ApplyTool(frame);
-    ApplyHold(frame, down, interrupted);
+    if (!interrupted)
+        ApplyHold(frame, down, can_put_away);
     return frame;
 }
 
@@ -429,7 +431,9 @@ void GamepadInput::ChangeTool(PadTool tool, const GamepadButtonSet& already_down
 
 // Where the pack and put away share a button, a tap opens the pack and a hold puts away.
 // The tap acts when the button comes up, and only while a hold is possible.
-void GamepadInput::ApplyHold(GamepadFrame& frame, const GamepadButtonSet& down, bool interrupted) {
+void GamepadInput::ApplyHold(GamepadFrame& frame,
+                             const GamepadButtonSet& down,
+                             const std::function<bool()>& can_put_away) {
     constexpr auto kPack = static_cast<std::size_t>(InputAction::Pack);
     constexpr auto kPutAway = static_cast<std::size_t>(InputAction::PutAway);
     const auto button = m_bindings.Get(InputAction::Pack);
@@ -444,11 +448,11 @@ void GamepadInput::ApplyHold(GamepadFrame& frame, const GamepadButtonSet& down, 
     // buttons are down still cancels it without producing a tap.
     const auto modifier = m_bindings.Modifier(InputAction::Pack);
     const bool still_down = down.test(Index(*button)) && (!modifier || down.test(Index(*modifier)));
-    if (interrupted || (still_down && !frame.held.test(kPack))) {
+    if (still_down && !frame.held.test(kPack)) {
         m_holdSince.reset();
         return;
     }
-    if (pressed && m_context.put_away_possible) {
+    if (pressed && (can_put_away ? can_put_away() : m_context.put_away_possible)) {
         m_holdSince = m_context.seconds;
     }
     if (!m_holdSince) {

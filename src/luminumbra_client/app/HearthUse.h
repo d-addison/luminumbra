@@ -48,6 +48,8 @@ public:
     // A key that was already down when the hearth came into reach does nothing.
     std::optional<world::HearthAction>
     Update(const HearthOffer& offer, bool use, bool other, double now);
+    // A lost primary gesture must not consume or replay the secondary edge.
+    void CancelPrimary();
     // Nothing is in reach, or the player has no control.
     void Leave(bool use, bool other);
 

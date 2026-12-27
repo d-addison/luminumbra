@@ -13,13 +13,14 @@ namespace Luminumbra::Client {
 // Every action is listed, so an action added to InputActions.h gets its row without more
 // work. Noclip is a developer console command and has no binding of its own.
 [[nodiscard]] constexpr bool ListedInSettings(InputAction action) {
-    return action != InputAction::ToggleNoclip && action != InputAction::Count;
+    const auto index = static_cast<std::size_t>(action);
+    return index < kInputActionCount && kInputActionDefs[index].key_modes != 0;
 }
 
 // Menu and camera shortcuts are read from the keyboard and controller only.
 [[nodiscard]] constexpr bool AcceptsMouseButton(InputAction action) {
-    return ListedInSettings(action) && action != InputAction::Pause &&
-           action != InputAction::ToggleFreeCamera && action != InputAction::Screenshot;
+    return ListedInSettings(action) &&
+           kInputActionDefs[static_cast<std::size_t>(action)].mouse_modes != 0;
 }
 
 // GLFW has gaps between the named key ranges. Escape and F11 belong to the host.
@@ -37,48 +38,26 @@ namespace Luminumbra::Client {
 }
 
 [[nodiscard]] constexpr bool AcceptsKey(InputAction action, int key) {
-    if (!IsPlayerKey(key))
+    if (!ListedInSettings(action) || !IsPlayerKey(key))
         return false;
-    if (action != InputAction::Pause && action != InputAction::Pack)
+    const auto modes = kInputActionDefs[static_cast<std::size_t>(action)].key_modes;
+    if (!(modes & (KeyMode::PauseMenu | KeyMode::PackMenu)))
         return true;
     if (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER || key == GLFW_KEY_TAB ||
         key == GLFW_KEY_SPACE || (key >= GLFW_KEY_RIGHT && key <= GLFW_KEY_UP))
         return false;
-    return action != InputAction::Pack ||
+    return !(modes & KeyMode::PackMenu) ||
            (key != GLFW_KEY_H && key != GLFW_KEY_E && key != GLFW_KEY_X);
 }
 
-[[nodiscard]] constexpr bool SharesVerticalMotion(InputAction a, InputAction b) {
-    const auto pair = [a, b](InputAction x, InputAction y) {
-        return (a == x && b == y) || (a == y && b == x);
-    };
-    // The keyboard layout also uses the jumping and crouching keys for vertical motion.
-    return pair(InputAction::Jump, InputAction::NoclipUp) ||
-           pair(InputAction::Jump, InputAction::NoclipDown) ||
-           pair(InputAction::Crouch, InputAction::NoclipUp) ||
-           pair(InputAction::Crouch, InputAction::NoclipDown);
-}
-
 [[nodiscard]] constexpr bool MayShareKey(InputAction a, InputAction b) {
-    // The use prompt takes priority over planting on a shared key. The camera
-    // also supports the existing shutter binding on the jump/ascent key.
-    const auto pair = [a, b](InputAction x, InputAction y) {
-        return (a == x && b == y) || (a == y && b == x);
-    };
-    return SharesVerticalMotion(a, b) || pair(InputAction::FarmPlant, InputAction::Interact) ||
-           pair(InputAction::Screenshot, InputAction::Jump) ||
-           pair(InputAction::Screenshot, InputAction::NoclipUp);
+    return (kInputActionDefs[static_cast<std::size_t>(a)].key_modes &
+            kInputActionDefs[static_cast<std::size_t>(b)].key_modes) == 0;
 }
 
-// Mouse bindings retain the existing vertical movement aliases.
-[[nodiscard]] constexpr bool MayAliasMouseAction(InputAction action) {
-    return action == InputAction::NoclipUp || action == InputAction::NoclipDown ||
-           action == InputAction::Screenshot;
-}
-[[nodiscard]] inline bool MayShareButton(InputAction a, InputAction b) {
-    return SharesVerticalMotion(a, b) ||
-           (MayAliasMouseAction(a) && !MayAliasMouseAction(b) && HasBodyMeaning(b)) ||
-           (MayAliasMouseAction(b) && !MayAliasMouseAction(a) && HasBodyMeaning(a));
+[[nodiscard]] constexpr bool MayShareButton(InputAction a, InputAction b) {
+    return (kInputActionDefs[static_cast<std::size_t>(a)].mouse_modes &
+            kInputActionDefs[static_cast<std::size_t>(b)].mouse_modes) == 0;
 }
 
 // Both capture and loading check the whole gesture, including buttons held as modifiers.

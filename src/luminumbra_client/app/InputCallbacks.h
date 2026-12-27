@@ -62,7 +62,11 @@ struct InputCallbackBindings {
 
 void InstallInputCallbacks(GLFWwindow* window);
 // Game-side hooks for a change of input owner or controller.
-void CancelWorldUse(HudState& hud, bool other_held = false);
+enum class WorldUseScope {
+    Primary,
+    All
+};
+void CancelWorldUse(HudState& hud, WorldUseScope scope);
 void ResetPadToolDisplay(HudState& hud);
 void ResetPlayerInput(InputCallbackBindings& bindings, Input::GamepadInput& pad);
 void RefreshInputOwnership(GLFWwindow* window);

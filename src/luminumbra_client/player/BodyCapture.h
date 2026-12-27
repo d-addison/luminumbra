@@ -140,6 +140,7 @@ private:
     enum class Scope : std::uint8_t {
         All,
         Keyboard,
+        KeyboardAndMouse,
         Pad
     };
 
@@ -151,10 +152,10 @@ private:
     [[nodiscard]] BodyActionSet KeyboardHeld() const;
     [[nodiscard]] BodyActionSet MouseHeld() const;
     [[nodiscard]] BodyMotion Motion(const BodyActionSet& active) const;
-    void Update(const BodyActionSet& pressed);
-    void EmitDown(InputAction action, const BodyMotion& motion);
+    void Update(InputDevice source, const BodyActionSet& pressed);
+    void EmitDown(InputAction action, const BodyMotion& motion, InputDevice source);
     void EmitUp(InputAction action, const BodyMotion& motion);
-    void PressGrab(const BodyMotion& motion);
+    void PressGrab(const BodyMotion& motion, InputDevice source);
     void EmitHand(InputAction action, luminumbra::body::HandVerb verb, std::uint32_t addressed);
     void Neutralize(Scope scope, bool withdraw);
     void Feedback(BodyCaptureFeedbackKind kind,
@@ -174,6 +175,7 @@ private:
     std::vector<int> m_downKeys; // keys pressed while open and not yet released
     BodyMouseMap m_mouse = DefaultMouseButtons();
     std::vector<int> m_downButtons; // mouse buttons, likewise
+    bool m_padConnected = false;
     BodyActionSet m_padHeld;
     float m_stickX = 0.0f;
     float m_stickY = 0.0f;
@@ -181,7 +183,8 @@ private:
 
     BodyToggleLatch m_latch;
     BodyActionSet m_active;
-    BodyActionSet m_open; // hold verbs with a Down and no Up yet
+    // A tap-to-grab Down can stay open after its physical button is up.
+    std::array<std::optional<InputDevice>, kInputActionCount> m_open{};
     std::size_t m_paceLevel = kBodyDefaultPaceLevel;
     BodyLookAccumulator m_look;
 

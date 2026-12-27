@@ -35,7 +35,9 @@ bool PlayerVerbs::Down(int key) const {
 }
 
 bool PlayerVerbs::Down(InputAction action) const {
-    return Down(player.key(action)) || player.DeviceHeld(action);
+    return player.HeldBy(action, InputDevice::Mouse) || player.HeldBy(action, InputDevice::Pad) ||
+           (player.HeldBy(action, InputDevice::Keyboard) &&
+            router.GameplayKeyAllowed(player.key(action)));
 }
 
 bool PlayerVerbs::Pressed(InputAction action, bool& previous) const {
@@ -247,12 +249,15 @@ bool HandleContainerVerbs(const PlayerVerbs& verbs,
     return true;
 }
 
-void CancelWorldUse(HudState& hud, bool other_held) {
-    if (hud.game) {
-        hud.game->plantUse.Leave(false);
-        hud.game->hearthUse.Leave(false, other_held);
-        hud.game->usePrompt.clear();
-    }
+void CancelWorldUse(HudState& hud, WorldUseScope scope) {
+    if (!hud.game)
+        return;
+    hud.game->plantUse.Leave(false);
+    if (scope == WorldUseScope::Primary)
+        hud.game->hearthUse.CancelPrimary();
+    else
+        hud.game->hearthUse.Leave(false, false);
+    hud.game->usePrompt.clear();
 }
 
 void ResetPadToolDisplay(HudState& hud) {
