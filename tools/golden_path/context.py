@@ -4,10 +4,9 @@ from pathlib import Path
 import re
 import subprocess
 
+from .addons.launcher import BRANCHES, COMMAND
 from .common import digest, fields, identifier, local, note, require, sha
 
-TEXT = {".json", ".md", ".py", ".h", ".cpp", ".toml", ".glsl", ".yaml", ".txt"}
-BINARY = {".glb", ".gltf", ".lmesh", ".wav", ".png", ".jpg", ".lanim", ".ltex", ".blend", ".ogg"}
 FIXED_SOURCES = {"reviewed", "review", "revision", "decision", "finding", "search", "path"}
 
 
@@ -54,14 +53,40 @@ def _git(root, *args, data=None):
     return out if proc.returncode == 0 else None
 
 
+INTEGRATION = BRANCHES
+
+
+def repair(item):
+    """The command which gives an item a survey base which lands with it."""
+    return f"{COMMAND} next {item} --base $(git merge-base HEAD {INTEGRATION[0]})"
+
+
+def on_integration(root, rev):
+    """A commit which a named integration branch holds survives landing; a branch-only one may not."""
+    return any(_git(root, "rev-parse", "--verify", "--quiet", f"{ref}^0")
+               and _git(root, "merge-base", "--is-ancestor", rev, ref) is not None
+               for ref in INTEGRATION)
+
+
+def has_base(root, rev):
+    """Whether this history still holds a recorded survey base."""
+    return (isinstance(rev, str) and re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", rev) is not None
+            and _git(root, "cat-file", "-t", rev) == b"commit\n"
+            and _git(root, "merge-base", "--is-ancestor", rev, "HEAD") is not None)
+
+
 def resolve_base(root, base=None):
     """The commit a new survey is judged against: the given one, else where this work
     branched from the integration branch. There is no fallback: without one, fail."""
     if base is not None:
         rev = _git(root, "rev-parse", "--verify", "--quiet", f"{base}^0")
         require(rev, "unknown comparison base")
-        return rev.decode().strip()
-    for ref in ("origin/devel", "origin/main", "devel", "main"):
+        rev = rev.decode().strip()
+        require(on_integration(root, rev),
+                f"base {rev[:12]} is on no integration branch ({', '.join(INTEGRATION)}) and "
+                f"would be lost when this work lands; use the merge-base with {INTEGRATION[0]}")
+        return rev
+    for ref in INTEGRATION:
         if _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^0"):
             point = _git(root, "merge-base", "HEAD", ref)
             if point:
@@ -69,10 +94,16 @@ def resolve_base(root, base=None):
     raise ValueError("no comparison base: name one with --base")
 
 
-def known_base(root, rev):
-    """A survey base is a full commit id of this history; a name could move."""
+def base_format(rev):
+    """A survey base is a full commit id; a name could move."""
     require(isinstance(rev, str) and re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", rev),
             "a survey base is a full commit id")
+    return rev
+
+
+def known_base(root, rev):
+    """A survey base is a full commit id of this history."""
+    base_format(rev)
     require(_git(root, "cat-file", "-t", rev) == b"commit\n"
             and _git(root, "merge-base", "--is-ancestor", rev, "HEAD") is not None,
             "survey base is not a commit of this history")
@@ -84,7 +115,7 @@ class Tree:
 
     _loaded = {}
 
-    def __init__(self, root, rev, folders):
+    def __init__(self, root, rev, folders, text, binary):
         self.root = root
         self.rev = known_base(root, rev)
         self.files = {}
@@ -98,10 +129,10 @@ class Tree:
             info, _, raw = row.partition(b"\t")
             mode, kind, blob, size = info.decode().split()
             name = raw.decode("utf-8", "surrogateescape")
-            if kind != "blob" or mode == "120000" or Path(name).suffix.lower() not in TEXT | BINARY:
+            if kind != "blob" or mode == "120000" or Path(name).suffix.lower() not in text | binary:
                 continue
             self.files[name] = None
-            if Path(name).suffix.lower() in TEXT and int(size) <= MAX_TEXT:
+            if Path(name).suffix.lower() in text and int(size) <= MAX_TEXT:
                 wanted.append((name, blob))
         if wanted:
             out = _git(root, "cat-file", "--batch",
@@ -119,10 +150,11 @@ class Tree:
                 pos = end + 1 + size + 1
 
     @classmethod
-    def at(cls, root, rev, folders):
-        key = (str(root), rev, tuple(folders))
+    def at(cls, root, rev, folders, text, binary):
+        """`text` and `binary` are the file extensions the project wants searched."""
+        key = (str(root), rev, tuple(folders), frozenset(text), frozenset(binary))
         if key not in cls._loaded:
-            cls._loaded[key] = cls(root, rev, folders)
+            cls._loaded[key] = cls(root, rev, folders, set(text), set(binary))
         return cls._loaded[key]
 
     def under(self, folder):

@@ -1,19 +1,21 @@
 """Start, inspect and advance a golden path from the repository root."""
 
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
 
-from . import brief, gate, runner
-from .common import read, require
-from .game import ROOT
+from . import brief, runner
+from .addons import PROFILE, gate
+from .common import read, require, save
+from .addons.game import ROOT
 from .path import freeze
 from .record import Journal, start
 
 
 def main(argv=None, root=ROOT):
-    parser = argparse.ArgumentParser(prog="python3 -m tools.golden_path")
+    parser = argparse.ArgumentParser(prog="golden_path")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status")
     check = commands.add_parser("check")
@@ -21,6 +23,7 @@ def main(argv=None, root=ROOT):
     check.add_argument("--base")
     check.add_argument("--root")
     commands.add_parser("freeze").add_argument("kind")
+    commands.add_parser("profile").add_argument("--out")
     for name in ("start", "next", "record", "run", "migrate"):
         command = commands.add_parser(name)
         command.add_argument("item")
@@ -36,6 +39,16 @@ def main(argv=None, root=ROOT):
     try:
         if args.action == "freeze":
             print(freeze(args.kind))
+        elif args.action == "profile":
+            document = PROFILE.build(root)
+            if args.out:
+                destination = (root / args.out).resolve()
+                require(destination.is_relative_to(root), "write the profile inside this repository")
+                save(destination, document)
+                print(f"profile  {args.out}  {len(document['entries'])} entries, "
+                      f"{len(document['unknown'])} unknown")
+            else:
+                print(json.dumps(document, indent=2))
         elif args.action == "check":
             target = Path(args.root).resolve() if args.root else root
             ref = args.base or ("HEAD^" if args.parent else None)

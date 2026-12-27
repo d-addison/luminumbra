@@ -1,0 +1,51 @@
+{
+  "version": 2,
+  "id": "effect",
+  "extends": "base",
+  "focus": "A visual and audible effect: contract of its events, motion and light, sound layers, then the wiring check.",
+  "steps": [
+    {
+      "id": "sketches",
+      "skip": "An effect is made of sounds, light and motion and has no model of its own."
+    },
+    {
+      "id": "blockout",
+      "skip": "An effect is made of sounds, light and motion and has no model of its own."
+    },
+    {
+      "id": "standin",
+      "skip": "An effect is made of sounds, light and motion and has no model of its own."
+    },
+    {
+      "id": "surfaces",
+      "skip": "An effect is made of sounds, light and motion and has no model of its own."
+    },
+    {
+      "id": "bake",
+      "skip": "An effect is made of sounds, light and motion and has no model of its own."
+    },
+    {
+      "id": "rig",
+      "skip": "An effect is made of sounds, light and motion and has no model of its own."
+    },
+    {
+      "id": "lod",
+      "skip": "An effect is made of sounds, light and motion and has no model of its own."
+    },
+    {
+      "id": "wear",
+      "skip": "An effect is made of sounds, light and motion and has no model of its own."
+    },
+    {
+      "id": "controller",
+      "skip": "An effect is made of sounds, light and motion and has no model of its own."
+    },
+    {
+      "id": "hands",
+      "skip": "An effect is made of sounds, light and motion and has no model of its own."
+    }
+  ],
+  "tracks": [
+    "feel"
+  ]
+}

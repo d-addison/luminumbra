@@ -1,0 +1,111 @@
+{
+  "version": 2,
+  "id": "code",
+  "focus": "Change code for a stated requirement: know, specify, design, prove the risk, cut into slices, test first, review, integrate.",
+  "criteria": [
+    "correctness",
+    "scope",
+    "tests",
+    "safety",
+    "speed",
+    "clarity"
+  ],
+  "sample": "application/json",
+  "steps": [
+    {
+      "id": "gather",
+      "depends_on": [],
+      "inputs": [
+        "sources"
+      ],
+      "outputs": {
+        "context": "receipt"
+      },
+      "group": "core",
+      "check": "Find existing work and record keep, reuse, change or missing with reasons.",
+      "approve": "tool",
+      "feedback": "gather"
+    },
+    {
+      "id": "size",
+      "depends_on": [
+        "gather"
+      ],
+      "inputs": [
+        "context"
+      ],
+      "outputs": {
+        "job_size": "application/json"
+      },
+      "group": "core",
+      "program": "size",
+      "ladder": [
+        "program",
+        "small",
+        "large"
+      ],
+      "check": "Say whether this job is small, normal or large, with the reason.",
+      "approve": "tool",
+      "feedback": "gather"
+    },
+    {
+      "id": "profile",
+      "depends_on": [
+        "size"
+      ],
+      "inputs": [
+        "job_size"
+      ],
+      "outputs": {
+        "project_profile": "application/json"
+      },
+      "group": "core",
+      "program": "profile",
+      "ladder": [
+        "program"
+      ],
+      "check": "Deliver the project profile read from the project.",
+      "approve": "tool",
+      "feedback": "size"
+    },
+    {
+      "id": "save",
+      "depends_on": [
+        "profile"
+      ],
+      "inputs": [
+        "project_profile"
+      ],
+      "outputs": {
+        "saved_path": "application/json"
+      },
+      "group": "core",
+      "program": "savepath",
+      "check": "Save what worked on this path: the nodes, the answers and what each cost.",
+      "approve": "tool",
+      "feedback": "profile"
+    },
+    {
+      "id": "accept",
+      "depends_on": [
+        "save"
+      ],
+      "inputs": [
+        "saved_path"
+      ],
+      "outputs": {
+        "acceptance": "receipt"
+      },
+      "group": "core",
+      "stop": "finished",
+      "check": "The owner accepts the finished result or sends it back with a reason.",
+      "approve": "owner",
+      "feedback": "save"
+    }
+  ],
+  "tracks": [
+    "code"
+  ],
+  "patience": 2,
+  "bar": 8
+}

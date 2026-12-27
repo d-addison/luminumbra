@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "id": "voice",
+  "extends": "sound",
+  "focus": "A voice or call: sound layers per event, mix and space, and the controller feel beside it.",
+  "steps": [],
+  "tracks": [
+    "feel"
+  ]
+}

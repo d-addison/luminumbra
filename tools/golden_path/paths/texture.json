@@ -1,13 +1,84 @@
 {
-  "version": 1, "id": "texture", "extends": "base",
+  "version": 2,
+  "id": "texture",
+  "extends": "base",
   "focus": "Split surface layers and compare texel scale, response to light, seams and mip levels.",
   "steps": [
-    {"id": "motion", "check": "Inspect distortion, shimmer and transitions during motion."},
-    {"id": "sound", "skip": "A surface map produces no audio."},
-    {"id": "wear", "check": "Measure changes in roughness, colour and detail under wear."},
-    {"id": "controller", "skip": "A map has no controls."},
-    {"id": "hands", "skip": "A map has no held pose."},
-    {"id": "reaction", "check": "Compare wet, dry, lit and shaded response."},
-    {"id": "first_use", "check": "Check readability at first viewing distance."}
+    {
+      "id": "motion",
+      "check": "Inspect distortion, shimmer and transitions during motion."
+    },
+    {
+      "id": "sound",
+      "skip": "A surface map produces no audio."
+    },
+    {
+      "id": "wear",
+      "check": "Measure changes in roughness, colour and detail under wear."
+    },
+    {
+      "id": "controller",
+      "skip": "A map has no controls."
+    },
+    {
+      "id": "hands",
+      "skip": "A map has no held pose."
+    },
+    {
+      "id": "reaction",
+      "check": "Compare wet, dry, lit and shaded response."
+    },
+    {
+      "id": "first_use",
+      "check": "Check readability at first viewing distance."
+    },
+    {
+      "id": "sketches",
+      "skip": "The owner already accepted the reference for this kind of result."
+    },
+    {
+      "id": "blockout",
+      "skip": "A picture or sound has no true size block."
+    },
+    {
+      "id": "standin",
+      "skip": "A picture or sound has no grey stand-in."
+    },
+    {
+      "id": "surfaces",
+      "skip": "A picture or sound has no surface layers."
+    },
+    {
+      "id": "bake",
+      "skip": "A picture or sound has nothing to bake."
+    },
+    {
+      "id": "rig",
+      "skip": "A picture or sound has no joints."
+    },
+    {
+      "id": "simulate",
+      "skip": "Nothing here needs a simulation."
+    },
+    {
+      "id": "light",
+      "skip": "A picture or sound is not lit by the game."
+    },
+    {
+      "id": "lod",
+      "skip": "A picture or sound has no distance levels."
+    },
+    {
+      "id": "export",
+      "skip": "The game reads the result from its shared data."
+    },
+    {
+      "id": "wire",
+      "skip": "A picture or sound has no events to link."
+    },
+    {
+      "id": "playtest",
+      "skip": "The first use check covers the play test for this kind."
+    }
   ]
 }

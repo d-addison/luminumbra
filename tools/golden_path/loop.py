@@ -4,22 +4,41 @@ from .common import identifier, require
 from .evidence import artifact
 
 
-def expand(path, parts):
-    """Work through each part independently before assembling any of them."""
+WORDS = {2: "two", 3: "three"}
+
+
+def expand(path, parts, slices=()):
+    """Work through each part (or slice) independently before the step which joins them."""
+    units = {"part": parts, "slice": slices}
     group = []
     for step in path["steps"][1:]:
-        if step.get("scope") == "part":
+        if step.get("scope") is not None and (not group or group[0].get("scope") == step["scope"]):
             group.append(step)
             continue
         if group:
-            if not parts:
+            if not units[group[0]["scope"]]:
                 return
-            for part in parts:
+            for unit in units[group[0]["scope"]]:
                 for stage in group:
-                    yield stage, part
+                    yield stage, unit
             group.clear()
+        if step.get("scope") is not None:
+            group.append(step)
+            continue
         yield step, None
     require(not group, "trailing part-scoped step")
+
+
+def patience(path):
+    """Flat rounds allowed before the method must change: three on version 1 paths."""
+    return path.get("patience", 3 if path["version"] == 1 else 2)
+
+
+def rung(ladder, flat, limit):
+    """Which method answers next: the program first, then a small model, then a large one.
+    A rung is left after `limit` flat rounds; the goal never changes. None = ladder exhausted."""
+    index = flat // limit
+    return ladder[index] if index < len(ladder) else None
 
 
 def review(task, receipt, maker):
@@ -30,7 +49,7 @@ def review(task, receipt, maker):
             "supply one integer from 0 to 10 per criterion")
     inputs = task["inputs"]
     return dict(judge=receipt["actor"], target_hash=inputs[0]["sha256"],
-                output_hash=inputs[2]["sha256"], scores=scores, met=min(scores.values()) >= 8)
+                output_hash=inputs[2]["sha256"], scores=scores, met=min(scores.values()) >= task.get("bar", 8))
 
 
 def flat_rounds(rounds):
@@ -47,8 +66,10 @@ def flat_rounds(rounds):
 def method(root, task, receipt):
     chosen = identifier(receipt["method"])
     result = {"method": chosen}
-    if task["flat"] >= 3:
-        require(chosen != task["previous_method"], "change the method after three flat rounds")
+    limit = task.get("patience", 3)
+    if task["flat"] >= limit:
+        require(chosen != task["previous_method"],
+                f"change the method after {WORDS[limit]} flat rounds")
         trials = receipt["trials"]
         require(isinstance(trials, dict) and len(trials) == 3 and chosen in trials
                 and task["previous_method"] not in trials, "compare three new methods")

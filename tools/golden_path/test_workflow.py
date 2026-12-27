@@ -18,11 +18,12 @@ import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.ci.ci_shell import bash_executable
-from tools.golden_path import brief, delivery, gate, loop, media, runner
+from tools.golden_path import addons, brief, loop, media, runner
+from tools.golden_path.addons import delivery, gate
 from tools.golden_path.__main__ import main
 from tools.golden_path.common import HERE, digest, read, save, sha
 from tools.golden_path.evidence import artifact
-from tools.golden_path.game import CONTRACT, ROOT, Game
+from tools.golden_path.addons.game import CONTRACT, ROOT, Game
 from tools.golden_path.path import freeze, load
 from tools.golden_path.record import Journal, start
 from tools.golden_path.test_evidence import glb_mesh, png_image
@@ -132,6 +133,8 @@ class Workflow(unittest.TestCase):
                                       assembly_sha256=assembly["sha256"],
                                       measurement=meas,
                                       observations="Within the agreed limit."))
+            elif task["outputs"][role] == "application/json":
+                name = self.file(self.document(role, task))
             elif task["outputs"][role] == "image/png":
                 name = self.image()
             elif task["outputs"][role] == "audio/wav":
@@ -159,14 +162,55 @@ class Workflow(unittest.TestCase):
                             if k.lower().endswith(delivery.COMPILED)}
                 data["conversion"] = dict(source=assembly["sha256"],
                                           outputs=compiled or {binding_ref["path"]: binding_ref["sha256"]})
+        if "record" in data:
+            data["record"] = self.attempt(task, actor, changes.get("outputs", data["outputs"]),
+                                           passed=changes.get("passed", True))
         return dict(data, **changes)
+
+    def head(self):
+        """The commit of the temporary project, or a fixed one while it has no history."""
+        git = self.root / ".git"
+        try:
+            ref = (git / "HEAD").read_text(encoding="utf-8").strip()
+            if ref.startswith("ref: "):
+                ref = (git / ref[5:]).read_text(encoding="utf-8").strip()
+        except OSError:
+            return "1" * 40
+        return ref
+
+    def attempt(self, task, actor, outputs, passed=True):
+        """The record of an attempt: independent work is judged by its reviewer."""
+        who = dict(kind="large_model", name=actor, version="1")
+        maker = dict(kind="program", name="maker", version="1") if task["role"] == "independent" else who
+        return dict(result="passed" if passed else "failed", reason="Checked against the brief.",
+                    limit=None, commit=self.head(), maker=maker,
+                    judge=who if task["role"] == "independent" else None,
+                    usage=dict(waiting_seconds=None, tokens=None, cost=None, peak_memory=None),
+                    checked=dict.fromkeys(outputs, 1) if passed else {}, findings=[])
+
+    def document(self, role, task):
+        """The JSON a generic node delivers, valid for its program."""
+        if role == "job_size":
+            return dict(size="normal", reason="A new item with a visible result.")
+        if role == "project_profile":
+            return addons.PROFILE.build(self.root)
+        if role == "contracts":
+            return dict(
+                sections=dict(mechanism=dict(emits=["use"], terms=dict(use="button"), units=dict(span="mm")),
+                              motion=dict(handles=["use"], terms=dict(use="button"), units=dict(span="mm"))),
+                events=[dict(id="use", sender="mechanism", receivers=["motion"])])
+        if role == "saved_path":
+            return dict(path_version=self.journal.path["hash"],
+                        nodes=[step["id"] for step in self.journal.path["steps"]][:-1],
+                        answers=[], costs=[], failures=[])
+        return {role: self.serial}
 
     def advance(self, **changes):
         path = self.file(self.receipt(**changes))
         self.journal = self.journal.record(path)
 
     def until(self, step):
-        for _ in range(45):
+        for _ in range(70):
             due = self.journal.due()
             if (due[0]["id"] if due else None) == step:
                 return
@@ -446,7 +490,7 @@ class Workflow(unittest.TestCase):
         folder = self.root / "build/golden_path/ivy"
         self.assertIn(self.binding, (folder / "brief.md").read_text(encoding="utf-8"))
         receipt = self.file(self.receipt())
-        self.assertIn("split", self.command("record", "ivy", receipt))
+        self.assertIn("size", self.command("record", "ivy", receipt))
         self.command("next", "ivy")
         journal = Journal(self.root, "ivy")
         self.assertEqual([e["event"] for e in journal.events], ["gather", "attempt", "gather"])
@@ -465,7 +509,7 @@ class Workflow(unittest.TestCase):
                         {"item": "other"}, {"step": "accept"}, {"role": "tool"}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.advance(**changes)
-        save(self.journal.file, dict(read(self.journal.file), done=True))
+        save(self.journal.file, dict(read(self.journal.file), item="other"))
         self.assertIn("invalid item record", self.command("check", code=1))
 
     def test_only_the_matching_independent_judgment_counts(self):
@@ -488,11 +532,11 @@ class Workflow(unittest.TestCase):
 
     def test_retry_changes_method_and_assembly_has_its_own_loop(self):
         self.until("build")
-        for _ in range(4):
+        for _ in range(3):
             self.advance()
             self.advance(scores=dict.fromkeys(self.journal.path["criteria"], 7))
         self.journal = self.journal.prepare()
-        self.assertEqual(self.journal.task()["flat"], 3)
+        self.assertEqual(self.journal.task()["flat"], 2)
         with self.assertRaisesRegex(ValueError, "change the method"):
             self.advance()
         with self.assertRaisesRegex(ValueError, "three"):
@@ -730,14 +774,14 @@ class Workflow(unittest.TestCase):
 
     def test_cut_failed_judgments_still_count_when_the_whole_build_is_cut(self):
         self.until("build")
-        for _ in range(4):
+        for _ in range(3):
             self.advance()
             self.advance(scores=dict.fromkeys(self.journal.path["criteria"], 7))
         first = next(e for e in self.journal.events
                      if e["event"] == "attempt" and e["step"] == "build")
         (self.root / first["receipt"]["path"]).write_bytes(b"{}")
         restarted = Journal(self.root, "ivy").prepare()
-        self.assertEqual(restarted.task()["flat"], 3)
+        self.assertEqual(restarted.task()["flat"], 2)
         self.assertEqual(restarted.task()["previous_method"], "sculpt")
         self.journal = restarted
         with self.assertRaisesRegex(ValueError, "change the method"):
@@ -1005,15 +1049,20 @@ class Workflow(unittest.TestCase):
         self.commit("data/reedx.json")
         self.git("checkout", "-q", "-b", "work")
         stranger = self.git("commit-tree", "-m", "elsewhere", self.git("rev-parse", "HEAD^{tree}"))
-        for name, base in (("a branch name", "main"), ("no such commit", "0" * 40),
-                           ("a commit of other history", stranger)):
+        for name, base in (("a branch name", "main"),):
             with self.subTest(name), self.assertRaisesRegex(ValueError, "survey base"):
                 self.journal.gathered(("look", None), 1, self.journal.events[0]["entries"], WHEN, WHEN, base)
+        for name, base, message in (("no such commit", "0" * 40, "unknown comparison base"),
+                                    ("a commit of other history", stranger, "no integration branch")):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, message):
+                start(self.root, f"reed-{len(name)}", "plant", base=base).prepare()
         # The first format named no base and cannot be judged: it is redone, not trusted.
         old = self.forge(start(self.root, "reedx", "plant"), None)
         self.assertEqual((old.outdated, old.events[0]["version"], "base" in old.events[0]),
-                         ((("look", None), "existing work changed"), 1, False))
-        self.assertIn("reedx gather missed a survey base", self.gate_text())
+                         ((("look", None), "existing work changed"), 2, False))
+        self.assertIn("reedx gather missed a survey base which was never recorded; run: "
+                      "python3 -m tools.golden_path next reedx --base $(git merge-base HEAD origin/devel)",
+                      self.gate_text())
         fresh = old.prepare()
         self.assertEqual((fresh.outdated, [e["event"] for e in fresh.events]),
                          (None, ["gather", "restart", "gather"]))
@@ -1031,7 +1080,10 @@ class Workflow(unittest.TestCase):
         save(repo / gate.CATALOGUE, {"items": []})
         with self.assertRaisesRegex(ValueError, "no comparison base"):
             start(repo, "reed8", "plant").prepare()
-        self.assertEqual(start(repo, "reed9", "plant", base="HEAD").prepare().events[0]["version"], 2)
+        with self.assertRaisesRegex(ValueError, "no integration branch"):
+            start(repo, "reed9", "plant", base="HEAD").prepare()
+        subprocess.check_output(["git", "branch", "main"], cwd=repo)
+        self.assertEqual(start(repo, "reed10", "plant", base="HEAD").prepare().events[0]["version"], 2)
 
     def test_a_legacy_list_which_the_base_never_had_cannot_have_grown(self):
         nothing = self.git("commit-tree", "-m", "before the golden path",
@@ -1089,7 +1141,7 @@ class Workflow(unittest.TestCase):
                                   cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8")
 
         # 1. Fork/PR weakening candidate gate.py cannot bypass trusted base enforcement.
-        (repo / "tools/golden_path/gate.py").write_text(
+        (repo / "tools/golden_path/addons/gate.py").write_text(
             "def history(*a, **k): return None\ndef check(*a, **k): pass\n", encoding="utf-8")
         save(repo / gate.CATALOGUE, {"items": [
             {"id": "old", "fallback": "box"}, {"id": "sneak", "fallback": "box"}]})
@@ -1156,7 +1208,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
 
     def test_runner_does_not_publish_bad_output(self):
-        self.advance()
+        self.until("split")
 
         def malformed(argv, **kwargs):
             (self.root / argv[-1]).write_bytes(b"{")
@@ -1169,7 +1221,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(Journal(self.root, "ivy").due()[0]["id"], "split")
 
     def test_runner_crash_does_not_repeat_a_saved_result(self):
-        self.advance()
+        self.until("split")
         data = self.receipt()
 
         def produce(argv, **kwargs):
@@ -1188,7 +1240,7 @@ class Workflow(unittest.TestCase):
             self.journal.record(self.file(data))
 
     def test_runner_reserves_before_launch_and_replaces_stale_cache(self):
-        self.advance()
+        self.until("split")
         data = self.receipt()
         command = "worker {brief} {receipt}"
 
@@ -1222,7 +1274,7 @@ class Workflow(unittest.TestCase):
         base["steps"][1]["check"] += " Record scale."
         save(game.paths / "base.json", base)
         previous = Journal(self.root, "ivy", game)
-        self.assertEqual(previous.due()[0]["id"], "split")
+        self.assertEqual(previous.due()[0]["id"], "size")
         current = previous.migrate().prepare()
         self.assertEqual(current.events[:len(old["events"])], old["events"])
         self.assertEqual(current.events[-2]["event"], "migrate")
@@ -1239,7 +1291,7 @@ class Workflow(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 self.journal.record(path)
         self.assertEqual(self.journal.file.read_bytes(), before)
-        self.assertEqual(Journal(self.root, "ivy").record(path).due()[0]["id"], "split")
+        self.assertEqual(Journal(self.root, "ivy").record(path).due()[0]["id"], "size")
 
     def test_all_paths_resolve_and_schema_pin_is_required(self):
         for file in (HERE / "paths").glob("*.json"):
@@ -1270,6 +1322,44 @@ class Workflow(unittest.TestCase):
         self.advance()
         save(self.root / CONTRACT, {"type": "array"})
         self.assertEqual(Journal(self.root, "case").outdated[0], ("integrate", None))
+
+
+    def test_an_attempt_record_cannot_pass_empty_or_judge_itself(self):
+        self.until("look")
+        cases = (
+            ("nothing really checked", lambda r: r.update(checked={"look": 0}), "checked at least one"),
+            ("no result named", lambda r: r.update(result=None), "result must say"),
+            ("a pass called failed", lambda r: r.update(result="failed"), "exactly when"),
+            ("no exact commit", lambda r: r.update(commit="main"), "exact commit"),
+        )
+        for name, edit, message in cases:
+            with self.subTest(name):
+                data = self.receipt()
+                edit(data["record"])
+                with self.assertRaisesRegex(ValueError, message):
+                    self.journal.record(self.file(data))
+        self.until("judge")
+        data = self.receipt()
+        data["record"]["judge"] = dict(data["record"]["maker"])
+        with self.assertRaisesRegex(ValueError, "judge their own work"):
+            self.journal.record(self.file(data))
+
+    def test_what_a_newer_writer_added_survives_the_next_record(self):
+        self.until("look")
+        data = self.receipt()
+        data["record"]["tool_trace"] = {"calls": 3}
+        self.journal = self.journal.record(self.file(data))
+        header = read(self.journal.file)
+        header["newer_field"] = {"keep": True}
+        save(self.journal.file, header)
+        self.journal = Journal(self.root, "ivy")
+        self.advance()
+        stored = read(self.journal.file)
+        self.assertEqual(stored["newer_field"], {"keep": True})
+        blocks = [event["node_attempt"] for event in stored["events"] if "node_attempt" in event]
+        self.assertEqual(blocks[0]["tool_trace"], {"calls": 3})
+        self.assertEqual([block["number"] for block in blocks if block["node"] == "look"], [1])
+        self.assert_valid_schema(self.journal)
 
 
 if __name__ == "__main__":

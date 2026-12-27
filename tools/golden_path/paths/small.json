@@ -1,0 +1,170 @@
+{
+  "version": 2,
+  "id": "small",
+  "focus": "A small job: one change, one check, one review. Anything larger switches to a full path.",
+  "criteria": [
+    "correctness",
+    "scope",
+    "tests",
+    "safety",
+    "speed",
+    "clarity"
+  ],
+  "sample": "application/json",
+  "steps": [
+    {
+      "id": "gather",
+      "depends_on": [],
+      "inputs": [
+        "sources"
+      ],
+      "outputs": {
+        "context": "receipt"
+      },
+      "group": "core",
+      "check": "Find existing work and record keep, reuse, change or missing with reasons.",
+      "approve": "tool",
+      "feedback": "gather"
+    },
+    {
+      "id": "size",
+      "depends_on": [
+        "gather"
+      ],
+      "inputs": [
+        "context"
+      ],
+      "outputs": {
+        "job_size": "application/json"
+      },
+      "group": "core",
+      "program": "size",
+      "ladder": [
+        "program",
+        "small",
+        "large"
+      ],
+      "check": "Say whether this job is small, normal or large, with the reason.",
+      "approve": "tool",
+      "feedback": "gather"
+    },
+    {
+      "id": "profile",
+      "depends_on": [
+        "size"
+      ],
+      "inputs": [
+        "job_size"
+      ],
+      "outputs": {
+        "project_profile": "application/json"
+      },
+      "group": "core",
+      "program": "profile",
+      "ladder": [
+        "program"
+      ],
+      "check": "Deliver the project profile read from the project.",
+      "approve": "tool",
+      "feedback": "size"
+    },
+    {
+      "id": "change",
+      "depends_on": [
+        "profile"
+      ],
+      "inputs": [
+        "project_profile"
+      ],
+      "outputs": {
+        "change": "application/json"
+      },
+      "group": "code",
+      "check": "Make the change and name each file touched and why.",
+      "approve": "tool",
+      "feedback": "profile",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "check",
+      "depends_on": [
+        "change"
+      ],
+      "inputs": [
+        "change"
+      ],
+      "outputs": {
+        "checks": "application/json"
+      },
+      "group": "code",
+      "program": "passing_run",
+      "check": "Run the tests of the touched code; more than zero must run.",
+      "approve": "tool",
+      "feedback": "change",
+      "ladder": [
+        "program"
+      ]
+    },
+    {
+      "id": "review",
+      "depends_on": [
+        "check"
+      ],
+      "inputs": [
+        "checks"
+      ],
+      "outputs": {
+        "review": "application/json"
+      },
+      "group": "code",
+      "check": "A different reviewer reads the change and the check and states open findings.",
+      "approve": "independent",
+      "feedback": "change",
+      "ladder": [
+        "large"
+      ]
+    },
+    {
+      "id": "save",
+      "depends_on": [
+        "review"
+      ],
+      "inputs": [
+        "review"
+      ],
+      "outputs": {
+        "saved_path": "application/json"
+      },
+      "group": "core",
+      "program": "savepath",
+      "check": "Save what worked on this path.",
+      "approve": "tool",
+      "feedback": "review"
+    },
+    {
+      "id": "accept",
+      "depends_on": [
+        "save"
+      ],
+      "inputs": [
+        "saved_path"
+      ],
+      "outputs": {
+        "acceptance": "receipt"
+      },
+      "group": "core",
+      "stop": "finished",
+      "check": "The owner accepts the finished result or sends it back with a reason.",
+      "approve": "owner",
+      "feedback": "save"
+    }
+  ],
+  "sizes": [
+    "small"
+  ],
+  "patience": 2,
+  "bar": 8
+}

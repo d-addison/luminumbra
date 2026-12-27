@@ -3,9 +3,9 @@
 import json
 import subprocess
 
-from .common import identifier, local, pairs, read, require
+from ..common import identifier, local, pairs, read, require
 from .delivery import rows
-from .record import Journal
+from ..record import Journal
 
 HOME = "tools/golden_path"
 CATALOGUE = "data/common/items/items.json"

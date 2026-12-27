@@ -1258,6 +1258,8 @@ add_test(NAME CoverSurfaceChecker
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_cover_surface.py")
 add_test(NAME CharacterKitCompiler
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_character_kit.py")
+add_test(NAME GoldenPathTracks
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/golden_path/test_tracks.py")
 add_test(NAME WorldContentKitWorldProfile
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_prepare_kit_browser.py")
 add_test(NAME WorldContentKitTurntableMetrics

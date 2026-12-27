@@ -10,11 +10,12 @@ import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from tools.golden_path import context, delivery, loop
+from tools.golden_path import context, loop
+from tools.golden_path.addons import delivery
 from tools.golden_path.common import HERE, digest, local, note, read, save, sha
 from tools.golden_path.evidence import artifact, identity, parts
 from tools.golden_path.media import png_parts
-from tools.golden_path.game import validate_glb_asset
+from tools.golden_path.addons.game import validate_glb_asset
 from tools.golden_path.path import load
 
 

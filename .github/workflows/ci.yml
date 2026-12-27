@@ -231,7 +231,7 @@ jobs:
               BASE=$(git rev-parse --verify 'HEAD~1^0')
               ;;
           esac
-          checker_entry=$(git ls-tree "$BASE" -- tools/golden_path/gate.py)
+          checker_entry=$(git ls-tree "$BASE" -- tools/golden_path/gate.py tools/golden_path/addons/gate.py)
           if [ -n "$checker_entry" ]; then
             base_dir="$RUNNER_TEMP/golden-path-base"
             rm -rf "$base_dir" "$base_dir.tar"

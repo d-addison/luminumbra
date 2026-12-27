@@ -233,6 +233,7 @@ PYTHON_TESTS = (
     "tools/assets/test_render_item_pictures.py",
     "tools/golden_path/test_evidence.py",
     "tools/golden_path/test_workflow.py",
+    "tools/golden_path/test_tracks.py",
     "tools/assets/test_validate_prop_container.py",
     "tools/audio/test_bank_validate.py",
     "tools/audio/test_loudness_spectral_reference.py",

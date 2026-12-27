@@ -1,50 +1,428 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:golden-path:v1",
+  "$id": "urn:golden-path:path",
   "type": "object",
-  "required": ["id", "version", "focus", "steps"],
+  "required": [
+    "id",
+    "version",
+    "focus",
+    "steps"
+  ],
   "additionalProperties": false,
   "properties": {
-    "version": {"const": 1},
-    "id": {"$ref": "#/$defs/id"},
-    "extends": {"const": "base"},
-    "focus": {"type": "string", "minLength": 1},
-    "sample": {"enum": ["image/png", "audio/wav"]},
-    "criteria": {"type": "array", "minItems": 6, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
-    "steps": {"type": "array", "items": {"$ref": "#/$defs/step"}}
+    "version": {
+      "enum": [
+        1,
+        2
+      ]
+    },
+    "id": {
+      "$ref": "#/$defs/id"
+    },
+    "extends": {
+      "$ref": "#/$defs/id"
+    },
+    "focus": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sample": {
+      "enum": [
+        "image/png",
+        "audio/wav",
+        "application/json"
+      ]
+    },
+    "criteria": {
+      "type": "array",
+      "minItems": 6,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/id"
+      }
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/step"
+      }
+    },
+    "tracks": {
+      "$ref": "#/$defs/ids",
+      "description": "Version 2: tracks inserted before the step each one joins."
+    },
+    "drop": {
+      "type": "object",
+      "propertyNames": {
+        "enum": [
+          "creative",
+          "engine",
+          "game",
+          "feel",
+          "code"
+        ]
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Version 2: leave out a whole group of steps, with the reason."
+    },
+    "add": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/addition"
+      },
+      "description": "Version 2: a step added right after another step."
+    },
+    "patience": {
+      "enum": [
+        1,
+        2
+      ],
+      "description": "Version 2: flat rounds before the method changes. Never above 2."
+    },
+    "bar": {
+      "type": "integer",
+      "minimum": 8,
+      "description": "Version 2: the lowest score every criterion needs. Never below 8."
+    },
+    "sizes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "enum": [
+          "small",
+          "normal",
+          "large"
+        ]
+      }
+    }
   },
-  "if": {"required": ["extends"]},
+  "if": {
+    "required": [
+      "extends"
+    ]
+  },
   "else": {
-    "required": ["sample", "criteria"],
+    "required": [
+      "sample",
+      "criteria"
+    ],
     "properties": {
       "steps": {
         "minItems": 1,
-        "items": {"required": ["inputs", "outputs", "check", "approve", "feedback", "depends_on"]}
+        "items": {
+          "required": [
+            "inputs",
+            "outputs",
+            "check",
+            "approve",
+            "feedback",
+            "depends_on"
+          ]
+        }
       }
     }
   },
   "$defs": {
-    "id": {"type": "string", "pattern": "^[a-z0-9]+([-_][a-z0-9]+)*$", "maxLength": 80},
-    "ids": {"type": "array", "items": {"$ref": "#/$defs/id"}, "uniqueItems": true},
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+([-_][a-z0-9]+)*$",
+      "maxLength": 80
+    },
+    "ids": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/id"
+      },
+      "uniqueItems": true
+    },
     "step": {
-      "type": "object", "required": ["id"], "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false,
       "properties": {
-        "id": {"$ref": "#/$defs/id"},
-        "scope": {"const": "part"},
-        "depends_on": {"$ref": "#/$defs/ids"},
-        "inputs": {"$ref": "#/$defs/ids"},
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "scope": {
+          "enum": [
+            "part",
+            "slice"
+          ]
+        },
+        "depends_on": {
+          "$ref": "#/$defs/ids"
+        },
+        "inputs": {
+          "$ref": "#/$defs/ids"
+        },
         "outputs": {
-          "type": "object", "minProperties": 1,
-          "propertyNames": {"$ref": "#/$defs/id"},
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "$ref": "#/$defs/id"
+          },
           "additionalProperties": {
-            "enum": ["image/png", "audio/wav", "sample", "receipt", "application/octet-stream", "application/json"]
+            "enum": [
+              "image/png",
+              "audio/wav",
+              "sample",
+              "receipt",
+              "application/octet-stream",
+              "application/json"
+            ]
           }
         },
-        "check": {"type": "string", "minLength": 1},
-        "approve": {"enum": ["tool", "independent", "owner"]},
-        "feedback": {"$ref": "#/$defs/id"},
-        "skip": {"type": "string", "minLength": 1}
+        "check": {
+          "type": "string",
+          "minLength": 1
+        },
+        "approve": {
+          "enum": [
+            "tool",
+            "independent",
+            "owner"
+          ]
+        },
+        "feedback": {
+          "$ref": "#/$defs/id"
+        },
+        "skip": {
+          "type": "string",
+          "minLength": 1
+        },
+        "when": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The condition under which an optional step applies. A step may only be skipped when it has one, or when its whole group is dropped."
+        },
+        "group": {
+          "enum": [
+            "core",
+            "creative",
+            "engine",
+            "game",
+            "feel",
+            "code"
+          ]
+        },
+        "stop": {
+          "enum": [
+            "direction",
+            "target",
+            "playable",
+            "finished"
+          ],
+          "description": "The owner stop an owner step is."
+        },
+        "ladder": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "program",
+              "small",
+              "large"
+            ]
+          },
+          "description": "Methods in the order they are tried; one is left after patience flat rounds and the goal never changes."
+        },
+        "program": {
+          "type": "string",
+          "description": "A program of tools/golden_path/programs.py which can only refuse the delivery."
+        },
+        "needs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "profile": {
+              "$ref": "#/$defs/ids"
+            },
+            "contracts": {
+              "$ref": "#/$defs/ids"
+            }
+          },
+          "description": "The profile entries and contract sections this step reads, and nothing else."
+        }
+      }
+    },
+    "addition": {
+      "type": "object",
+      "required": [
+        "id",
+        "after",
+        "inputs",
+        "outputs",
+        "check",
+        "approve",
+        "feedback"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "scope": {
+          "enum": [
+            "part",
+            "slice"
+          ]
+        },
+        "depends_on": {
+          "$ref": "#/$defs/ids"
+        },
+        "inputs": {
+          "$ref": "#/$defs/ids"
+        },
+        "outputs": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "$ref": "#/$defs/id"
+          },
+          "additionalProperties": {
+            "enum": [
+              "image/png",
+              "audio/wav",
+              "sample",
+              "receipt",
+              "application/octet-stream",
+              "application/json"
+            ]
+          }
+        },
+        "check": {
+          "type": "string",
+          "minLength": 1
+        },
+        "approve": {
+          "enum": [
+            "tool",
+            "independent",
+            "owner"
+          ]
+        },
+        "feedback": {
+          "$ref": "#/$defs/id"
+        },
+        "skip": {
+          "type": "string",
+          "minLength": 1
+        },
+        "when": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The condition under which an optional step applies. A step may only be skipped when it has one, or when its whole group is dropped."
+        },
+        "group": {
+          "enum": [
+            "core",
+            "creative",
+            "engine",
+            "game",
+            "feel",
+            "code"
+          ]
+        },
+        "stop": {
+          "enum": [
+            "direction",
+            "target",
+            "playable",
+            "finished"
+          ],
+          "description": "The owner stop an owner step is."
+        },
+        "ladder": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "program",
+              "small",
+              "large"
+            ]
+          },
+          "description": "Methods in the order they are tried; one is left after patience flat rounds and the goal never changes."
+        },
+        "program": {
+          "type": "string",
+          "description": "A program of tools/golden_path/programs.py which can only refuse the delivery."
+        },
+        "needs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "profile": {
+              "$ref": "#/$defs/ids"
+            },
+            "contracts": {
+              "$ref": "#/$defs/ids"
+            }
+          },
+          "description": "The profile entries and contract sections this step reads, and nothing else."
+        },
+        "after": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "additionalProperties": false
+    },
+    "track": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "id",
+        "needs",
+        "joins",
+        "steps"
+      ],
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "needs": {
+          "$ref": "#/$defs/id",
+          "description": "The step which starts the track. First steps depend on $in."
+        },
+        "joins": {
+          "$ref": "#/$defs/id",
+          "description": "The step where the track ends and which waits for its last step."
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/step"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "use"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "use": {
+                    "$ref": "#/$defs/id"
+                  }
+                }
+              }
+            ]
+          }
+        }
       }
     }
-  }
+  },
+  "description": "A path definition. Version 1 files keep their original meaning; version 2 adds tracks, conditions for optional steps, owner stops, a method ladder and limits. A track file (paths/tracks) is described by $defs/track."
 }

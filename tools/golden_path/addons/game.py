@@ -4,13 +4,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import delivery
-from .common import HERE, local, read, require
-from .evidence import artifact
+from ..common import HERE, local, read, require
+from ..evidence import artifact
 
 ROOT = HERE.parents[1]
 HOME = "tools/golden_path"
 CATALOGUE = "data/common/items/items.json"
 CONTRACT = "tools/assets/item_contract.schema.json"
+TEXT = (".json", ".md", ".py", ".h", ".cpp", ".toml", ".glsl", ".yaml", ".txt")
+BINARY = (".glb", ".gltf", ".lmesh", ".wav", ".png", ".jpg", ".lanim", ".ltex", ".blend", ".ogg")
 SOURCES = {
     "data": "keep", "parts-library": "reuse", "docs": "keep", "tools": "reuse",
     "src": "reuse", "include": "reuse", "res": "reuse", "test/fixtures": "keep",
@@ -36,6 +38,8 @@ class Game:
     sources: tuple = tuple(SOURCES.items())
     exclude: tuple = (f"{HOME}/", "docs/golden-path.")
     schema: str = CONTRACT
+    text: tuple = TEXT
+    binary: tuple = BINARY
     glb_check: object = validate_glb_asset
 
     def medium(self, path):
