@@ -1173,7 +1173,9 @@ TEST(TerrainPresetLoaderTest, AllShippedPresetsLoadWithoutErrorsOrWarnings) {
                              "temperate_forest",
                              "amplified",
                              "caverns",
-                             "cave_dense"}) {
+                             "cave_dense",
+                             "green_karst",
+                             "stepped_rivers"}) {
         std::ifstream input(PresetDir() / (std::string(name) + ".json"));
         ASSERT_TRUE(input.good()) << name;
         EXPECT_EQ(nlohmann::json::parse(input).at("schema_rev"), 9) << name;

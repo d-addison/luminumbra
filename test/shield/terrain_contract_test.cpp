@@ -21,9 +21,40 @@ const auto fixtures = root / "test/fixtures/worldgen";
 struct Limits {
     double steep, jaggedness, connected;
 };
+using Habitats = std::map<std::string, Limits>;
 struct Bounds {
     Limits terrain;
     double landMin, landMax, boundary;
+    // Habitat limits of a preset that is meant to be steeper than the shared table below allows;
+    // null means the shared table, which every other preset keeps.
+    const Habitats* habitats = nullptr;
+};
+
+// Green karst: steep towers over calm ground, so the steep and rough shares of its upland
+// habitats sit above the shared table. Each limit is the worst of the three seeds plus a margin
+// of about a tenth; a preset that turns steeper or more broken than this fails.
+const Habitats karstHabitats{
+    {"alpine", {.14, .50, .80}},
+    {"badlands", {.13, .47, .80}},
+    {"desert", {.10, .31, .85}},
+    {"highlands", {.34, .72, .62}},
+    {"plains", {.04, .19, .90}},
+    {"strand", {.075, .22, .88}},
+    {"tundra", {.105, .37, .85}},
+    {"wetland", {.065, .22, .88}},
+    {"woodland", {.07, .28, .88}},
+};
+// Stepped rivers: benches and carved channels make every habitat rougher than the shared table.
+const Habitats steppedHabitats{
+    {"alpine", {.25, .65, .68}},
+    {"badlands", {.18, .50, .78}},
+    {"desert", {.16, .48, .78}},
+    {"highlands", {.32, .75, .66}},
+    {"plains", {.14, .43, .82}},
+    {"strand", {.06, .41, .90}},
+    {"tundra", {.13, .52, .82}},
+    {"wetland", {.06, .39, .90}},
+    {"woodland", {.17, .56, .78}},
 };
 
 const std::map<std::string, Bounds> worlds{
@@ -36,6 +67,8 @@ const std::map<std::string, Bounds> worlds{
     {"mountains", {{.06, .32, .90}, .80, .98, .65}},
     {"mountains_band_limited", {{.05, .27, .90}, .80, .98, .65}},
     {"amplified", {{.06, .32, .90}, .80, .98, .65}},
+    {"green_karst", {{.10, .36, .88}, .90, .98, 1.00, &karstHabitats}},
+    {"stepped_rivers", {{.16, .50, .80}, .88, .98, 1.20, &steppedHabitats}},
 };
 const std::map<std::string, Limits> biomes{
     {"alpine", {.16, .45, .80}},
@@ -76,9 +109,10 @@ std::string Violation(const Json& row, const Bounds& bounds) {
     if (!(row.at("dominance").get<double>() <= .30))
         return "dominance";
     for (const auto& [name, stats] : row.at("biomes").items()) {
-        if (!biomes.contains(name))
+        const auto& table = bounds.habitats ? *bounds.habitats : biomes;
+        if (!table.contains(name))
             return "unbounded biome " + name;
-        const auto problem = check(stats, biomes.at(name), bounds.landMax < .5);
+        const auto problem = check(stats, table.at(name), bounds.landMax < .5);
         if (!problem.empty())
             return name + " " + problem;
     }

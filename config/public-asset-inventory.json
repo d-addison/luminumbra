@@ -162,10 +162,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 10366,
+      "bytes": 10810,
       "license": "MIT",
       "path": "data/common/ecotopes/ground.json",
-      "sha256": "2a9a7e79d5f8946f8a89b1d8d484f73e37929ad7d10c25eaf2cdcfd7a53f1a6b",
+      "sha256": "2f00dbcab978eeabfe69e5c390ecbe65ff7fd7dd6729181dd8a99cf42fe1e92b",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1268,10 +1268,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 10649,
+      "bytes": 10843,
       "license": "MIT",
       "path": "test/fixtures/extraction/presets.json",
-      "sha256": "0b4a79dfb785264b3485c8d48dd2e0f78c89e9f60fd5fbff614a83466f1a377a",
+      "sha256": "04b541f5fc0d42ada5806ce42b7bb72100575cecb9cbcc3049ebd9e33c8f8230",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1688,10 +1688,17 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 1121,
+      "bytes": 1372,
       "license": "MIT",
       "path": "test/fixtures/worldgen/digests.json",
-      "sha256": "7df9d9d303bb9a75c2f46f6eb6eac179f9f86f880f2e8b6d7fc17bd945cbaaf9",
+      "sha256": "4a4dfef8399a5bfae83d7acbf840f694638251a88c6d0f4f75db3de0b1f06099",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1907,
+      "license": "MIT",
+      "path": "test/fixtures/worldgen/look_limits.json",
+      "sha256": "0e93c6333e6bed0c4eb5341ec46ac19a17e3a9f1003ded4a6a4871988b393166",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1884,6 +1891,13 @@
       "source": "Luminumbra authored worlds"
     },
     {
+      "bytes": 3033,
+      "license": "MIT",
+      "path": "worlds/atlas/presets/green_karst.json",
+      "sha256": "fe7d36ac1d1e4288cd7e3b5a4d8859270c26801d3fc0b16d06a7cf7dfa57d27c",
+      "source": "Luminumbra authored worlds"
+    },
+    {
       "bytes": 1844,
       "license": "MIT",
       "path": "worlds/atlas/presets/mountains.json",
@@ -1895,6 +1909,13 @@
       "license": "MIT",
       "path": "worlds/atlas/presets/mountains_band_limited.json",
       "sha256": "3d965860d4164546e271bcf0915b3371a9357d6f18fa70eea83379c252898ed7",
+      "source": "Luminumbra authored worlds"
+    },
+    {
+      "bytes": 3045,
+      "license": "MIT",
+      "path": "worlds/atlas/presets/stepped_rivers.json",
+      "sha256": "9870025426f465c5ad634c645330cd0e5816eb05ab375a5ad1c54fd34ffe9118",
       "source": "Luminumbra authored worlds"
     },
     {

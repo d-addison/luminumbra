@@ -157,9 +157,27 @@
         {
           "pass": 5,
           "pool": "low_shrubs",
-          "attempts": 7,
+          "attempts": 4,
           "density": 0.85,
           "requires": [],
+          "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
+          "falloff": [],
+          "writes": []
+        }
+      ]
+    },
+    {
+      "id": "wetland_bank_shrubs",
+      "biome": "wetland",
+      "channel": 1,
+      "cultures": [],
+      "rules": [
+        {
+          "pass": 5,
+          "pool": "low_shrubs",
+          "attempts": 3,
+          "density": 0.85,
+          "requires": [{"pool": "small_stones", "radius_m": 10}],
           "excludes": [{"pool": "wild_scenes", "radius_m": 6}],
           "falloff": [],
           "writes": []

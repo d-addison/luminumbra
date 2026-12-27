@@ -128,7 +128,11 @@ target_compile_definitions(world_generation_test PRIVATE
     LUMINUMBRA_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/test-artifacts"
 )
 
-add_library(terrain_analysis STATIC diagnostics/TerrainAnalysis.cpp)
+add_library(terrain_analysis STATIC
+    diagnostics/TerrainAnalysis.cpp
+    diagnostics/LandLook.cpp
+    diagnostics/LandLookWorld.cpp
+)
 target_link_libraries(terrain_analysis PUBLIC luminumbra_common nlohmann_json)
 target_include_directories(terrain_analysis PUBLIC ../src ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(terrain_analysis PUBLIC LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
@@ -160,14 +164,25 @@ add_executable(terrain_report diagnostics/terrain_report.cpp)
 target_link_libraries(terrain_report PRIVATE terrain_analysis stb_headers)
 luminumbra_configure_first_party_target(terrain_report)
 
-add_executable(terrain_contract_test shield/terrain_contract_test.cpp shield/terrain_settings_test.cpp)
+add_executable(land_look_report diagnostics/land_look_report.cpp)
+target_link_libraries(land_look_report PRIVATE terrain_analysis)
+luminumbra_configure_first_party_target(land_look_report)
+
+add_executable(terrain_contract_test
+    shield/terrain_contract_test.cpp
+    shield/terrain_settings_test.cpp
+    shield/land_look_test.cpp
+    shield/land_look_world_test.cpp
+)
 target_link_libraries(terrain_contract_test PRIVATE terrain_analysis gtest_main)
 luminumbra_configure_first_party_target(terrain_contract_test)
-foreach(suite IN ITEMS TerrainSettings TerrainPlayability TerrainDeterminism)
+foreach(suite IN ITEMS TerrainSettings TerrainPlayability TerrainDeterminism TerrainLook)
     add_test(NAME ${suite} COMMAND terrain_contract_test --gtest_filter=${suite}.*)
 endforeach()
 add_test(NAME TerrainSettingsCompleteness
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/test_terrain_settings.py")
+add_test(NAME TerrainLookLimits
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/test_land_look_limits.py")
 
 add_executable(preset_schema_rev_test shield/preset_schema_rev_test.cpp)
 target_include_directories(preset_schema_rev_test PRIVATE ../src)

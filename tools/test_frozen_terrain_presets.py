@@ -12,6 +12,12 @@ SHIPPING = ROOT / "worlds/atlas/presets"
 FIXTURE = ROOT / "test/fixtures/saves/revision6-hills"
 
 
+# Presets added after the revision-6 catalog was frozen. They have no historical copy.
+NEW_PRESETS = {"mountains_band_limited.json", "green_karst.json", "stepped_rivers.json"}
+# Presets that sample climate terrain (surface sampling revision 4); every other one stays at 3.
+CLIMATE_PRESETS = {"default.json", "green_karst.json", "stepped_rivers.json"}
+
+
 def preset_checksum(preset):
     """Identity of authored/resolved preset bytes, shared with fixture regeneration."""
     canonical = json.dumps(preset, sort_keys=True, separators=(",", ":")).encode()
@@ -24,7 +30,7 @@ def preset_checksum(preset):
 class FrozenTerrainPresetsTests(unittest.TestCase):
     def test_original_bytes_match_manifest(self):
         manifest = json.loads((FROZEN / "sha256.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(manifest) | {"mountains_band_limited.json"},
+        self.assertEqual(set(manifest) | NEW_PRESETS,
                          {p.name for p in SHIPPING.glob("*.json")})
         self.assertEqual(len(manifest), 8)
         self.assertEqual(set(manifest), {p.name for p in FROZEN.glob("*.json")} -
@@ -90,7 +96,7 @@ class FrozenTerrainPresetsTests(unittest.TestCase):
             with self.subTest(preset=path.name):
                 self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["schema_rev"], 9)
                 self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["generation_params"]["terrain"]["surface_sampling_revision"],
-                                 4 if path.name == "default.json" else 3)
+                                 4 if path.name in CLIMATE_PRESETS else 3)
         manifest = json.loads((FROZEN / "sha256.json").read_text(encoding="utf-8"))
         for name in manifest:
             with self.subTest(historical_preset=name):

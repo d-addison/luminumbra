@@ -26,15 +26,17 @@ using Luminumbra::IVec3;
 using Luminumbra::Vec3;
 using Luminumbra::Systems::SHIELD_WorldSystem;
 
-constexpr std::array<const char*, 9> kShippingPresets{"amplified",
-                                                      "archipelago",
-                                                      "cave_dense",
-                                                      "caverns",
-                                                      "default",
-                                                      "flat_lands",
-                                                      "mountains",
-                                                      "mountains_band_limited",
-                                                      "temperate_forest"};
+constexpr std::array<const char*, 11> kShippingPresets{"amplified",
+                                                       "archipelago",
+                                                       "cave_dense",
+                                                       "caverns",
+                                                       "default",
+                                                       "flat_lands",
+                                                       "green_karst",
+                                                       "mountains",
+                                                       "mountains_band_limited",
+                                                       "stepped_rivers",
+                                                       "temperate_forest"};
 
 std::filesystem::path PresetPath(const char* name) {
     return std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "worlds/atlas/presets" /

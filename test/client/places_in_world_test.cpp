@@ -10,11 +10,13 @@
 #include "luminumbra_common/world/PlaceDiscovery.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -126,6 +128,60 @@ TEST(GroundDressing, HabitatDecidesWhatLiesOnTheGround) {
     };
     const auto wet = CountOver(dressing, flooded);
     EXPECT_EQ(wet.stones + wet.shrubs, 0u);
+
+    // Wetland shrubs lie both on open mud and among stones, and the split spends the same
+    // attempts as one rule did.
+    const auto wetland = BiomeId(biomes, "wetland");
+    const auto stones = [](const auto& placements) {
+        std::vector<glm::vec3> found;
+        for (const auto& p : placements) {
+            if (p.part < kFirstShrub)
+                found.push_back(p.position);
+        }
+        return found;
+    };
+    std::size_t among = 0, open = 0;
+    for (int z = -2; z < 2; ++z) {
+        for (int x = -2; x < 2; ++x) {
+            // A shrub is judged against stones of its own and the cells around it.
+            std::vector<glm::vec3> near;
+            for (int dz = -1; dz <= 1; ++dz) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const auto around = stones(dressing.cell(
+                        7, {ScatterLayer::Dressing, x + dx, z + dz}, Plain(wetland, 0.8f)));
+                    near.insert(near.end(), around.begin(), around.end());
+                }
+            }
+            for (const auto& p :
+                 dressing.cell(7, {ScatterLayer::Dressing, x, z}, Plain(wetland, 0.8f))) {
+                if (p.part < kFirstShrub)
+                    continue;
+                const bool close = std::ranges::any_of(near, [&](const glm::vec3& stone) {
+                    return glm::distance(glm::vec2(stone.x, stone.z),
+                                         glm::vec2(p.position.x, p.position.z)) <= 10.0f;
+                });
+                ++(close ? among : open);
+            }
+        }
+    }
+    EXPECT_GT(among, 0u);
+    EXPECT_GT(open, 0u);
+    std::ifstream file(Data() / "ecotopes/ground.json");
+    ASSERT_TRUE(file.good());
+    unsigned attempts = 0, dependent = 0;
+    for (const auto& ecotope : nlohmann::json::parse(file).at("ecotopes")) {
+        if (ecotope.at("biome") != "wetland")
+            continue;
+        for (const auto& rule : ecotope.at("rules")) {
+            if (rule.at("pool") != "low_shrubs")
+                continue;
+            attempts += rule.at("attempts").get<unsigned>();
+            dependent += rule.at("requires").empty() ? 0 : rule.at("attempts").get<unsigned>();
+        }
+    }
+    EXPECT_EQ(attempts, 7u);
+    EXPECT_GT(dependent, 0u);
+    EXPECT_LT(dependent, attempts);
 }
 
 TEST(GroundDressing, CellsArePureAndBounded) {
@@ -133,6 +189,9 @@ TEST(GroundDressing, CellsArePureAndBounded) {
     const auto first = GroundDressing::Load(Data(), biomes, Parts(), {});
     const auto second = GroundDressing::Load(Data(), biomes, Parts(), {});
     const auto limit = static_cast<std::size_t>(ScatterRule(ScatterLayer::Dressing).max_per_cell);
+    // Splitting a rule must not widen what a cell may hold or how far it is wanted.
+    EXPECT_EQ(limit, 240u);
+    EXPECT_FLOAT_EQ(ScatterRule(ScatterLayer::Dressing).reach_m, 160.0f);
     for (const auto& biome : biomes.biomes()) {
         auto q = Plain(biome.id, 1.0f);
         std::size_t reads = 0;
