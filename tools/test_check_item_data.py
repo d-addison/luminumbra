@@ -2,6 +2,7 @@
 C++ readers refuse. The first fault is the one that once stopped the whole catalogue from
 loading: a recipe that used up food."""
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -12,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_item_data as check  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
-FILES = (check.ITEMS_PATH, check.COOKING_PATH, check.MAKING_PATH)
+FILES = (check.ITEMS_PATH, check.COOKING_PATH, check.MAKING_PATH, check.CONTAINERS_PATH)
 
 
 class ItemDataTest(unittest.TestCase):
@@ -109,6 +110,105 @@ class ItemDataTest(unittest.TestCase):
                 shutil.copyfile(REPO / check.ITEMS_PATH, self.dir / check.ITEMS_PATH)
                 self.edit(check.ITEMS_PATH, change)
                 self.refused(check.ITEMS_PATH)
+
+    def write_raw(self, relative, replace_text, with_text):
+        path = self.dir / relative
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(replace_text, text)
+        path.write_text(text.replace(replace_text, with_text, 1), encoding="utf-8")
+
+    def test_minus_zero_is_refused_as_the_cpp_reader_refuses_it(self):
+        self.write_raw(check.ITEMS_PATH, '"payload": 0', '"payload": -0')
+        self.assertIn("-0", " ".join(self.refused(check.ITEMS_PATH)))
+
+    def test_half_a_surrogate_pair_is_refused_and_a_whole_pair_is_not(self):
+        self.write_raw(check.ITEMS_PATH, '"id": "knife"', '"id": "knife", "render": "\\ud800"')
+        self.refused(check.ITEMS_PATH)
+        shutil.copyfile(REPO / check.ITEMS_PATH, self.dir / check.ITEMS_PATH)
+        with self.assertRaises(check.Refused):
+            check.parse_json(b'{"a": "\\udc00x"}')
+        self.assertEqual(check.parse_json(b'{"a": "\\ud83d\\ude00"}'), {"a": "\U0001F600"})
+
+    def test_every_limit_is_the_number_in_the_cpp_headers(self):
+        """The checker copies numbers that the C++ readers own. Read them from the headers, so
+        a change on one side that is not made on the other fails here."""
+        game = REPO / "src" / "luminumbra_common"
+
+        def constant(relative, owner, name):
+            text = (game / relative).read_text(encoding="utf-8")
+            if owner:
+                start = text.index(owner)
+                text = text[start:]
+            found = re.search(r"\b" + name + r"\s*=\s*([0-9'*\s]+?)\s*;", text)
+            self.assertIsNotNone(found, f"{name} not found in {relative}")
+            value = 1
+            for factor in found.group(1).replace("'", "").split("*"):
+                value *= int(factor)
+            return value
+
+        cat, cook, make = "game/ItemCatalogue.h", "game/CookingTable.h", "game/MakingTable.h"
+        pairs = (
+            (check.MAX_BYTES, constant(cat, "class ItemCatalogue", "kMaxBytes")),
+            (check.MAX_ITEMS, constant(cat, "class ItemCatalogue", "kMaxItems")),
+            (check.MAX_STACK, constant("containers/ContainerTypes.h", None, "kMaxStackCount")),
+            (check.FOOD_MILLI_MAX, constant(cat, None, "kMaxFoodMilli")),
+            (check.COOK_PLACES, constant(cook, None, "kCookPlaces")),
+            (check.COOK_INPUTS, constant(cook, None, "kCookInputs")),
+            (check.COOK_MAX_SECONDS, constant(cook, None, "kMaxCookSeconds")),
+            (check.HEAT_UNITS_PER_SECOND, constant(cook, None, "kHeatUnitsPerSecond")),
+            (check.COOK_MAX_FUELS, constant(cook, "class CookingTable", "kMaxFuels")),
+            (check.COOK_MAX_RECIPES, constant(cook, "class CookingTable", "kMaxRecipes")),
+            (check.LOG_FUEL, constant("systems/FuelBedSystem.h", None, "log_fuel")),
+            (check.MAKE_MAX_RECIPES, constant(make, None, "kMaxRecipes")),
+            (check.MAKE_MAX_INPUTS, constant(make, None, "kMaxInputs")),
+            (check.MAKE_MAX_COUNT, constant(make, None, "kMaxCount")),
+            (check.MAKE_MAX_TICKS, constant(make, None, "kMaxTicks")),
+        )
+        for in_checker, in_header in pairs:
+            with self.subTest(value=in_checker):
+                self.assertEqual(in_checker, in_header)
+
+    def sources_refused(self):
+        errors = check.check_root(self.dir)
+        self.assertTrue(any(line.startswith("item sources:") for line in errors), errors)
+        return " ".join(errors)
+
+    def test_an_item_that_nothing_gives_is_refused_as_stalk_once_was(self):
+        # The data of the earlier round: twist-fibre used stalks, and no recipe, harvest or loot
+        # gave a stalk, so no tool could be made in play.
+        def stalks(document):
+            document["items"].append({"id": "stalk", "mass_g": 60, "volume_ml": 400,
+                                      "despawn_after": 18000, "payload": 0, "stack": 10})
+            document["items"].sort(key=lambda entry: entry["id"])
+        self.edit(check.ITEMS_PATH, stalks)
+        self.edit(check.MAKING_PATH, lambda d: self.recipe(d, "twist-fibre")["inputs"][0]
+                  .update(item="stalk"))
+        message = self.sources_refused()
+        self.assertIn("stalk", message)
+
+    def test_a_chain_with_no_start_is_refused_and_loot_starts_it(self):
+        self.edit(check.CONTAINERS_PATH, lambda d: d["places"][0]["loot"]
+                  .__setitem__(slice(None), [e for e in d["places"][0]["loot"]
+                                             if e["item"] != "log"]))
+        self.assertIn("log", self.sources_refused())
+
+    def test_a_tool_that_nothing_gives_is_refused(self):
+        self.edit(check.MAKING_PATH, lambda d: d["recipes"]
+                  .__setitem__(slice(None), [r for r in d["recipes"] if r["id"] != "make-knife"]))
+        self.assertIn("cut", self.sources_refused())
+
+    def test_an_exception_that_is_no_longer_needed_is_refused(self):
+        saved = dict(check.NO_SOURCE_YET)
+        self.addCleanup(lambda: (check.NO_SOURCE_YET.clear(), check.NO_SOURCE_YET.update(saved)))
+        check.NO_SOURCE_YET["stone"] = "has loot, so this must be refused"
+        self.assertIn("stone", self.sources_refused())
+
+    def test_the_harvest_items_are_the_ones_in_the_cpp_harvest(self):
+        text = (REPO / "src" / "luminumbra_common" / "game" / "HarvestItems.cpp").read_text(
+            encoding="utf-8")
+        found = re.findall(r'FindByName\(tree \? "([a-z-]+)" : "([a-z-]+)"\)', text)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(sorted(found[0]), sorted(check.HARVEST_ITEMS))
 
 
 if __name__ == "__main__":

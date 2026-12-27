@@ -423,62 +423,6 @@ TEST_F(BodyPacksTest, MakingWithoutRoomOrFireChangesNothing) {
     EXPECT_EQ(Do(1, {PackAct::Make, 0, 0, 9000}), Result::NothingThere) << "no such recipe";
 }
 
-// A player alone in a world makes by command, and is busy as long as a player of a shared world.
-class AlonePackTest : public BodyPacksTest {
-protected:
-    void SetUp() override {
-        jobs.startup(1);
-        session = Support::SessionBodyWorld(root.root_string(), jobs, players, {}, WithItems);
-        session->ConfigureOwnerContinuation(avatars, 0, false, false);
-        ASSERT_TRUE(Tick({Support::Arrival(1, Support::StandingEye(*session, 100.0f, 100.0f))}));
-        ASSERT_TRUE(Wait(10));
-    }
-    void Command(const PackRequest& request) {
-        const auto sent = session->SubmitCommand(PackCommand(request),
-                                                 {Luminumbra::Commands::EntryPoint::Headless,
-                                                  Luminumbra::Commands::Authority::Authoritative,
-                                                  Luminumbra::Commands::Permission::Modify});
-        ASSERT_EQ(sent.status, Luminumbra::Commands::Status::Queued) << sent.message;
-        ASSERT_TRUE(Wait(2));
-    }
-    bool WaitUntil(std::uint64_t tick) {
-        while (session->GetSimulationTickCount() < tick)
-            if (!Tick())
-                return false;
-        return true;
-    }
-    std::uint32_t Knives() const {
-        std::uint32_t knives = 0;
-        for (const auto& stack : Packs().Of(SessionBodyKey(1).id).slots)
-            if (stack.item_id == "knife")
-                knives += stack.count;
-        return knives;
-    }
-};
-
-TEST_F(AlonePackTest, MakingKeepsTheSamePlayerBusyAsInASharedWorld) {
-    ASSERT_NO_FATAL_FAILURE(Give(1, 0, "stone", 2));
-    ASSERT_NO_FATAL_FAILURE(Give(1, 1, "stick", 2));
-    ASSERT_NO_FATAL_FAILURE(Give(1, 2, "fibre", 2));
-    const PackRequest make{PackAct::Make, 0, 0, RecipeNumber("make-knife")};
-    // The same number the shared world turns into the player's ready tick.
-    const auto busy = Packs().WorkEnd(make, 0);
-    ASSERT_EQ(busy, 90u) << "the recipe's time is the longer one";
-    ASSERT_NO_FATAL_FAILURE(Command(make));
-    const auto start = session->GetSimulationTickCount();
-    ASSERT_EQ(Knives(), 1u);
-    ASSERT_NO_FATAL_FAILURE(Command(make)); // asked again at once
-    EXPECT_EQ(Knives(), 1u);
-    EXPECT_EQ(Place(1, 0).count, 1u) << "a refused act uses up nothing";
-    ASSERT_TRUE(WaitUntil(start + busy - 10));
-    ASSERT_NO_FATAL_FAILURE(Command(make)); // just before the player is free
-    EXPECT_EQ(Knives(), 1u);
-    ASSERT_TRUE(WaitUntil(start + busy + 5));
-    ASSERT_NO_FATAL_FAILURE(Command(make));
-    EXPECT_EQ(Knives(), 2u);
-    EXPECT_EQ(Place(1, 0).count, 0u);
-}
-
 TEST_F(BodyPacksTest, AWornToolIsMendedAndNeverLost) {
     // Four stones, a knife at 10 and a repair of 40 points a stone: 50, 90, then 100 (the cap)
     // with the third stone; the fourth repair finds the knife whole and keeps the last stone.

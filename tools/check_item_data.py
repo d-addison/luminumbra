@@ -6,6 +6,9 @@ of the C++ readers: ItemCatalogue::parse (src/luminumbra_common/game/ItemCatalog
 CookingTable::parse (CookingTable.cpp) and MakingTable::parse (MakingTable.cpp). A file
 that one of them refuses stops the game from loading, so it must not reach a commit.
 
+It also checks that every item a recipe needs can be had: chest loot, a harvest, or made by
+a recipe whose inputs can be had (see check_sources).
+
 Usage: python3 tools/check_item_data.py [--root DIR]
 Exit 0 when every file is accepted, 1 with one line per refusal otherwise. Python 3.10.
 Not checked here: the container trait limits of ItemContainers (containers.json) and the
@@ -23,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ITEMS_PATH = "data/common/items/items.json"
 COOKING_PATH = "data/common/items/cooking.json"
 MAKING_PATH = "data/common/items/making.json"
+CONTAINERS_PATH = "data/common/items/containers.json"
 
 ITEMS_SCHEMA = "luminumbra.game.items.v1"
 COOKING_SCHEMA = "luminumbra.game.cooking.v1"
@@ -48,6 +52,15 @@ MAKE_MAX_INPUTS = 6
 MAKE_MAX_COUNT = 99
 MAKE_MAX_TICKS = 1800
 
+# What plants give when harvested. The names are fixed in game/HarvestItems.cpp (a test reads
+# that file, so the two cannot differ).
+HARVEST_ITEMS = ("berries", "garden-greens")
+# Items that a recipe needs although nothing in the data or the harvest gives them yet. Each
+# entry needs a reason, and an entry that is no longer needed is an error.
+NO_SOURCE_YET = {
+    "raw-fish": "fishing is not in the engine yet; no rule gives raw fish",
+}
+
 OPTIONAL_ITEM_KEYS = ("render", "sound", "fallback", "food_milli", "stack", "kind", "tool_action",
                       "wear_per_use", "repair_material", "food_state", "keep_ticks",
                       "spoils_into")
@@ -70,13 +83,37 @@ def unique_keys(pairs):
     return dict(pairs)
 
 
+def refuse_number(text: str):
+    # "-0" is a whole number to Python and a refused one to the C++ reader's JSON library.
+    if text == "-0":
+        raise Refused("bad number: -0")
+    return int(text)
+
+
+def refuse_lone_surrogates(value) -> None:
+    """A string escape such as "\\ud800" loads in Python; the C++ reader refuses it."""
+    if isinstance(value, str):
+        require(not any("\ud800" <= c <= "\udfff" for c in value),
+                "a string holds half of a surrogate pair")
+    elif isinstance(value, list):
+        for entry in value:
+            refuse_lone_surrogates(entry)
+    elif isinstance(value, dict):
+        for key, entry in value.items():
+            refuse_lone_surrogates(key)
+            refuse_lone_surrogates(entry)
+
+
 def parse_json(data: bytes):
     require(0 < len(data) <= MAX_BYTES, "empty or oversized")
     try:
-        return json.loads(data.decode("utf-8"), object_pairs_hook=unique_keys,
-                          parse_constant=lambda c: (_ for _ in ()).throw(Refused("bad number")))
+        document = json.loads(data.decode("utf-8"), object_pairs_hook=unique_keys,
+                              parse_int=refuse_number,
+                              parse_constant=lambda c: (_ for _ in ()).throw(Refused("bad number")))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise Refused(f"not valid JSON: {error}") from error
+    refuse_lone_surrogates(document)
+    return document
 
 
 def is_uint(value, least=0, most=U32_MAX) -> bool:
@@ -350,6 +387,53 @@ def check_making(data: bytes, items: dict) -> None:
                     f"recipe {recipe} needs a tool that no item is")
 
 
+def check_sources(root: Path, items: dict) -> None:
+    """Every item that a recipe, a fuel, a repair or a recipe's tool needs can be had: it is
+    chest loot, a harvest, or made by a recipe whose own inputs can be had (another recipe,
+    and so on), or it is listed with a reason in NO_SOURCE_YET."""
+    making = parse_json((root / MAKING_PATH).read_bytes())
+    cooking = parse_json((root / COOKING_PATH).read_bytes())
+    containers = parse_json((root / CONTAINERS_PATH).read_bytes())
+    loot = set()
+    for place in containers["places"]:
+        for entry in place["loot"]:
+            require(entry["item"] in items, f"loot of an unknown item {entry['item']}")
+            loot.add(entry["item"])
+    # (who, what it uses, what it gives)
+    rules = [(f"recipe {row['id']}", [e["item"] for e in row["inputs"]], [row["output"]["item"]])
+             for row in making["recipes"]]
+    rules += [(f"recipe {row['id']}", list(row["inputs"]), [row["output"], row["burnt"]])
+              for row in cooking["recipes"]]
+    needs = []  # (what, item)
+    for name, inputs, _ in rules:
+        needs += [(name, item) for item in inputs]
+    needs += [(f"the fire (fuel {row['item']})", row["item"]) for row in cooking["fuels"]]
+    needs += [(f"the repair of {name}", item["repair_material"])
+              for name, item in items.items() if item.get("repair_material")]
+    for name in NO_SOURCE_YET:
+        require(name in items, f"NO_SOURCE_YET names an unknown item {name}")
+    can_be_had = set(loot) | set(HARVEST_ITEMS) | set(NO_SOURCE_YET)
+    changed = True
+    while changed:
+        changed = False
+        for _, inputs, outputs in rules:
+            if all(item in can_be_had for item in inputs) and not set(outputs) <= can_be_had:
+                can_be_had |= set(outputs)
+                changed = True
+    for who, item in needs:
+        require(item in can_be_had, f"{who} needs {item}, which nothing in the data gives")
+    for row in making["recipes"]:
+        tool = row.get("tool")
+        if tool:
+            tools = [n for n, i in items.items() if i.get("tool_action") == tool]
+            require(any(n in can_be_had for n in tools),
+                    f"recipe {row['id']} needs a {tool} tool, which nothing in the data gives")
+    needed = {item for _, item in needs}
+    for name in NO_SOURCE_YET:
+        require(name in needed and name not in loot and name not in HARVEST_ITEMS,
+                f"NO_SOURCE_YET lists {name}, which is not needed or already has a source")
+
+
 def check_root(root: Path) -> list:
     """One line per refusal; empty when all three files are accepted."""
     errors = []
@@ -362,6 +446,11 @@ def check_root(root: Path) -> list:
             check((root / path).read_bytes(), items)
         except (Refused, OSError, TypeError, KeyError, AttributeError) as error:
             errors.append(f"{path}: {error}")
+    if not errors:
+        try:
+            check_sources(root, items)
+        except (Refused, OSError, TypeError, KeyError, AttributeError) as error:
+            errors.append(f"item sources: {error}")
     return errors
 
 

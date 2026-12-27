@@ -16,6 +16,16 @@
       "stack": 10
     },
     {
+      "id": "bark-strip",
+      "mass_g": 25,
+      "volume_ml": 150,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "wood_dry",
+      "fallback": "log",
+      "stack": 20
+    },
+    {
       "id": "basket",
       "mass_g": 400,
       "volume_ml": 3000,
@@ -244,16 +254,6 @@
       "payload": 0,
       "sound": "wood_dry",
       "fallback": "log"
-    },
-    {
-      "id": "stalk",
-      "mass_g": 60,
-      "volume_ml": 400,
-      "despawn_after": 18000,
-      "payload": 0,
-      "sound": "grass",
-      "fallback": "greens",
-      "stack": 10
     },
     {
       "id": "stick",

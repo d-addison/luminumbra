@@ -198,8 +198,6 @@ std::string_view PackRefusalText(Result result) {
             return "That is made at a fire";
         case Result::Whole:
             return "That needs no repair";
-        case Result::TooSoon:
-            return "You are still busy";
         default:
             return "That does not work here";
     }
@@ -594,9 +592,7 @@ SessionModule BodyPacks::Module() {
         return true;
     };
     module.stop = [](void* state, GameSession&) noexcept {
-        auto& own = *static_cast<BodyPacks*>(state);
-        own.m_session = nullptr;
-        own.m_busy_until.clear();
+        static_cast<BodyPacks*>(state)->m_session = nullptr;
     };
     // The component holds all state, and a checkpoint already carries that.
     module.checkpoint = SessionModuleState{.version = 1,
@@ -643,20 +639,16 @@ SessionModule BodyPacks::Module() {
             return static_cast<std::uint32_t>(std::get<float>(call.arguments[i]));
         };
         const auto act = std::ranges::find(kActNames, std::get<std::string>(call.arguments[0]));
-        const PackRequest request{static_cast<PackAct>(std::distance(kActNames.begin(), act)),
-                                  whole(1),
-                                  whole(2),
-                                  whole(3)};
-        // Making and mending keep a player busy as they do in a shared world (WorkEnd).
-        const bool works = request.act == PackAct::Make || request.act == PackAct::Repair;
-        const auto busy = own.m_busy_until.find(people.front().id);
-        if (works && busy != own.m_busy_until.end() && call.tick < busy->second)
-            return {Commands::Status::Failed, std::string(PackRefusalText(Result::TooSoon))};
-        const auto result = own.Use(people.front(), request, call.tick);
+        // A player alone in a world has no saved state to keep a busy tick in, so making and
+        // mending are not timed here; a shared world times them (WorkEnd, SessionActions).
+        const auto result = own.Use(people.front(),
+                                    {static_cast<PackAct>(std::distance(kActNames.begin(), act)),
+                                     whole(1),
+                                     whole(2),
+                                     whole(3)},
+                                    call.tick);
         if (result != Result::Done)
             return {Commands::Status::Failed, std::string(PackRefusalText(result))};
-        if (works)
-            own.m_busy_until[people.front().id] = own.WorkEnd(request, call.tick);
         return {Commands::Status::Ok, "Pack"};
     };
     module.commands = {use};

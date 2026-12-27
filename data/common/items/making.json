@@ -27,7 +27,7 @@
       "level": 1,
       "inputs": [
         {
-          "item": "stalk",
+          "item": "bark-strip",
           "count": 2
         }
       ],
@@ -186,6 +186,39 @@
         "count": 1
       },
       "ticks": 150
+    },
+    {
+      "id": "peel-stick",
+      "place": "hand",
+      "level": 1,
+      "inputs": [
+        {
+          "item": "stick",
+          "count": 1
+        }
+      ],
+      "output": {
+        "item": "bark-strip",
+        "count": 2
+      },
+      "ticks": 150
+    },
+    {
+      "id": "peel-stick-with-knife",
+      "place": "hand",
+      "level": 1,
+      "inputs": [
+        {
+          "item": "stick",
+          "count": 1
+        }
+      ],
+      "output": {
+        "item": "bark-strip",
+        "count": 2
+      },
+      "ticks": 60,
+      "tool": "cut"
     }
   ]
 }
