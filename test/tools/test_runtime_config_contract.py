@@ -795,7 +795,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertEqual(self.client.count("window_host.shutdown();"), 1)
         self.assertEqual(self.host.count("glfwDestroyWindow(m_window);"), 1)
         self.assertEqual(self.host.count("glfwTerminate();"), 1)
-        self.assertEqual(self.client.count("startup.teardown_client("), 2)
+        self.assertIn("startup.teardown_client();returnplayed?0:2;", self.client)
+        self.assertEqual(self.client.count("startup.teardown_client("), 3)
 
     def test_client_loads_runtime_defaults_before_explicit_override(self):
         load = ("g_systemConfig=luminumbra::core::SystemConfig::LoadFromRuntimeRoot("

@@ -48,7 +48,7 @@ struct PlacedThing {
     int yaw_deg = 0;
     int scale_permille = 1000;
     int radius_mm = 0, height_mm = 0;
-    bool small = false, hidden = false, on_surface = false, placeholder = false;
+    bool is_small = false, hidden = false, on_surface = false, placeholder = false;
     std::int64_t support_y_mm = 0, ground_min_mm = 0, ground_max_mm = 0;
     int sink_mm = 0;
     int age = 0;      // 0..255, UNORM8 like the prop story state

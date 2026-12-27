@@ -150,11 +150,11 @@ ParseLifeStageRules(const nlohmann::json& j, LifeStageRules& out, std::string& e
             return Fail(err, "change_seconds " + name + " must be 0.5 to 120");
         rules.growSeconds[i] = value;
     }
-    const auto& near = j.at("animate_within_m");
-    if (!near.is_number() || !std::isfinite(near.get<float>()) || near.get<float>() <= 0.f ||
-        near.get<float>() > 1000.f)
+    const auto& within = j.at("animate_within_m");
+    if (!within.is_number() || !std::isfinite(within.get<float>()) || within.get<float>() <= 0.f ||
+        within.get<float>() > 1000.f)
         return Fail(err, "animate_within_m must be above 0 and at most 1000");
-    rules.animateWithinMetres = near.get<float>();
+    rules.animateWithinMetres = within.get<float>();
     out = std::move(rules);
     return true;
 }

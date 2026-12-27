@@ -655,8 +655,13 @@ class PlantGrowthTests(unittest.TestCase):
             processor = tool_dir / "decode_stub.cmd"
             processor.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
         else:
+            script = tool_dir / "decode_stub.py"
+            script.write_text(body, encoding="utf-8")
             processor = tool_dir / "decode_stub"
-            processor.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
+            processor.write_text(
+                f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n',
+                encoding="utf-8",
+            )
             processor.chmod(0o755)
         return processor, calls
 

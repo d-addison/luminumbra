@@ -322,26 +322,26 @@ std::vector<WorldSound> StructureSounds::Wind(std::span<const StructureSurface> 
     constexpr float breeze = 5.0f;
     const float wind = glm::length(weather.wind_mps);
     const float force = Unit((wind - breeze) / (kFullWindMps - breeze));
-    std::vector<std::pair<float, const StructureSurface*>> near;
+    std::vector<std::pair<float, const StructureSurface*>> nearby;
     if (force > 0.0f) {
         for (const auto& surface : surfaces) {
             if (surface.material.empty() || !glm::all(glm::greaterThan(surface.high, surface.low)))
                 continue;
             const auto at = glm::clamp(listener, surface.low, surface.high);
             if (const float distance = glm::distance(listener, at); distance <= range)
-                near.emplace_back(distance, &surface);
+                nearby.emplace_back(distance, &surface);
         }
     }
-    std::stable_sort(near.begin(), near.end(), [](const auto& a, const auto& b) {
+    std::stable_sort(nearby.begin(), nearby.end(), [](const auto& a, const auto& b) {
         return a.first != b.first ? a.first < b.first : a.second->key < b.second->key;
     });
     std::map<std::uint64_t, std::uint64_t> next;
-    for (const auto& [distance, face] : near)
+    for (const auto& [distance, face] : nearby)
         if (const auto old = m_next.find(face->key); old != m_next.end())
             next.emplace(face->key, old->second);
     std::set<std::uint64_t> counted;
     std::vector<WorldSound> out;
-    for (const auto& [distance, face] : near) {
+    for (const auto& [distance, face] : nearby) {
         const auto key = face->key;
         if (!counted.insert(key).second)
             continue;
@@ -486,11 +486,10 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
             if (!event.empty() && distance <= range && (threatens || now.rest_s <= 0.0f)) {
                 now.rest_s = kVoiceRestS;
                 const float intensity = kVoiceIntensity * animal.voice;
-                voices.push_back(
-                    {threatens,
-                     distance,
-                     animal.key,
-                     Named(event, animal.position, threatens ? 1.0f : intensity)});
+                voices.push_back({threatens,
+                                  distance,
+                                  animal.key,
+                                  Named(event, animal.position, threatens ? 1.0f : intensity)});
             }
         }
         seen.emplace(animal.key, now);

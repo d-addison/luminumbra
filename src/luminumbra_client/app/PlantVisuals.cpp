@@ -513,11 +513,11 @@ enum class GrowthStart {
 bool CanPlay(const PlantVisuals& visuals,
              const PlantSnapshot& plant,
              const GrowthContext& context) {
-    const bool near = context.camera && glm::distance(*context.camera, plant.position) <=
-                                            visuals.lifeStages.animateWithinMetres;
+    const bool in_range = context.camera && glm::distance(*context.camera, plant.position) <=
+                                                visuals.lifeStages.animateWithinMetres;
     const bool room = visuals.growing.contains(plant.id) ||
                       visuals.growing.size() < Rendering::Rhi::PlantDraw::kMaxChanges;
-    return context.dt >= 0.f && context.kernel && near && room && visuals.jobs;
+    return context.dt >= 0.f && context.kernel && in_range && room && visuals.jobs;
 }
 
 // Starts, keeps or ends the growth of one plant whose model is replaced. The

@@ -372,7 +372,7 @@ bool ParseTable(std::string_view text, Table& out, Errors& errors, const Limits&
         reader.Int("radius_mm", 10, 2000, entry.radius_mm);
         reader.Int("height_mm", 10, 8000, entry.height_mm);
         reader.Enum("layer", kLayers, entry.layer);
-        reader.Bool("small", entry.small);
+        reader.Bool("small", entry.is_small);
         reader.Enum("support", kSupports, entry.support);
         reader.Int("level", 0, 3, entry.level);
         reader.Strings("regions", entry.regions, true, false);
@@ -388,7 +388,7 @@ bool ParseTable(std::string_view text, Table& out, Errors& errors, const Limits&
             reader.Fail("a kit needs 'bundle' and 'part'");
         if (entry.kind == ThingKind::Plant && entry.plant.empty())
             reader.Fail("a plant needs 'plant'");
-        if (entry.kind == ThingKind::Plant && entry.small)
+        if (entry.kind == ThingKind::Plant && entry.is_small)
             reader.Fail("a plant is not a small thing");
         reader.Finish();
         out.entries.push_back(std::move(entry));
@@ -549,7 +549,7 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors, const Limits&
                     inner.Enum("kind", kReactions, reaction.kind);
                     if (reaction.kind == Reaction::None)
                         inner.Fail("kind must name a reaction");
-                    inner.String("near", reaction.near);
+                    inner.String("near", reaction.near_id);
                     inner.Int("radius_mm", 200, 8000, reaction.radius_mm);
                     inner.Int("permille", 1, 1000, reaction.permille);
                     inner.Finish();
@@ -639,12 +639,14 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors, const Limits&
                  " groups in one place");
     for (const auto& pg : out.plant_groups) {
         for (const auto& r : pg.reactions) {
-            const bool spot = std::any_of(
-                out.spots.begin(), out.spots.end(), [&](const Spot& s) { return s.id == r.near; });
-            const bool line = std::any_of(
-                out.lines.begin(), out.lines.end(), [&](const Line& l) { return l.id == r.near; });
+            const bool spot = std::any_of(out.spots.begin(), out.spots.end(), [&](const Spot& s) {
+                return s.id == r.near_id;
+            });
+            const bool line = std::any_of(out.lines.begin(), out.lines.end(), [&](const Line& l) {
+                return l.id == r.near_id;
+            });
             if (!spot && !line)
-                top.Fail("reaction near '" + r.near + "' is not a spot or line");
+                top.Fail("reaction near '" + r.near_id + "' is not a spot or line");
         }
     }
     for (const auto& w : out.wear) {

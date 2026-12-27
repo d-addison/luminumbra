@@ -300,7 +300,7 @@ private:
         thing.kind = entry.kind;
         thing.entry = entry.id;
         thing.layer = entry.layer;
-        thing.small = entry.small;
+        thing.is_small = entry.is_small;
         thing.placeholder = entry.placeholder;
         switch (entry.kind) {
             case ThingKind::Item:
@@ -431,11 +431,11 @@ private:
         for (const auto& reaction : group.reactions) {
             std::int64_t d2 = -1;
             for (const auto& spot : m_place.spots) {
-                if (spot.id == reaction.near)
+                if (spot.id == reaction.near_id)
                     d2 = DistSq(at, {spot.x_mm, spot.z_mm});
             }
             for (const auto& line : m_place.lines) {
-                if (line.id == reaction.near)
+                if (line.id == reaction.near_id)
                     d2 = DistSqToLine(at, line);
             }
             // Each reaction draws once until one applies; the first that reaches the plant wins
@@ -654,7 +654,7 @@ std::string ToJson(const Arrangement& arrangement) {
                         {"scale_permille", t.scale_permille},
                         {"radius_mm", t.radius_mm},
                         {"height_mm", t.height_mm},
-                        {"small", t.small},
+                        {"small", t.is_small},
                         {"hidden", t.hidden},
                         {"support", t.on_surface ? "surface" : "ground"},
                         {"support_y_mm", t.support_y_mm},

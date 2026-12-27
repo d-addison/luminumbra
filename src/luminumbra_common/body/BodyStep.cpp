@@ -705,12 +705,12 @@ static BodyStepResult RunStep(BodyRegistry& registry,
                     for (std::size_t i = 0; i < work.size(); ++i) {
                         if (work[i].pinned)
                             continue;
-                        bool near = pairs.faulted.empty();
+                        bool nearby = pairs.faulted.empty();
                         const auto mine = reach(i);
                         for (const std::size_t k : pairs.faulted)
-                            if (!near && k < bodies.size())
-                                near = touch(mine, reach(k));
-                        if (!near)
+                            if (!nearby && k < bodies.size())
+                                nearby = touch(mine, reach(k));
+                        if (!nearby)
                             continue;
                         isolate(work[i], f, Isolation::Held, RefusalReason::Pairs);
                         refresh(i);

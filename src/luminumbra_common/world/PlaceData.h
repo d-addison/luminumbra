@@ -98,7 +98,7 @@ struct TableEntry {
     int radius_mm = 100;
     int height_mm = 100;
     Layer layer = Layer::Now;
-    bool small = true;
+    bool is_small = true;
     Support support = Support::Any;
     int level = 0;                    // 0 fits every making level
     std::vector<std::string> regions; // empty fits every region
@@ -155,7 +155,7 @@ struct Hidden {
 
 struct PlantReaction {
     Reaction kind = Reaction::None;
-    std::string near; // a spot or line id
+    std::string near_id; // a spot or line id
     int radius_mm = 0, permille = 0;
 };
 

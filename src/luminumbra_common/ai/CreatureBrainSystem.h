@@ -254,8 +254,8 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
                 const auto* older = reg.try_get<Comp::MortalComponent>(genes->parent);
                 if (parent && at && !parent->eaten && (!older || !older->dead)) {
                     const auto delta = at->position - tf.position;
-                    const float near = static_cast<float>(kind->growth->follow_m);
-                    if (delta.x * delta.x + delta.z * delta.z > near * near) {
+                    const float follow_dist = static_cast<float>(kind->growth->follow_m);
+                    if (delta.x * delta.x + delta.z * delta.z > follow_dist * follow_dist) {
                         dx = delta.x;
                         dz = delta.z;
                     }

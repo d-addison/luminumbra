@@ -614,8 +614,8 @@ inline void StepCoarseCreatures(entt::registry& registry,
         const auto dx = static_cast<std::int64_t>(at.x * 1000.0) - step.next.x_mm;
         const auto dz = static_cast<std::int64_t>(at.z * 1000.0) - step.next.z_mm;
         const auto gap = std::max(std::abs(dx), std::abs(dz));
-        const auto near = static_cast<std::int64_t>(kind->growth->follow_m) * 1000;
-        step.distance = std::min(step.distance, std::max<std::int64_t>(0, gap - near / 2));
+        const auto follow_mm = static_cast<std::int64_t>(kind->growth->follow_m) * 1000;
+        step.distance = std::min(step.distance, std::max<std::int64_t>(0, gap - follow_mm / 2));
         step.direction = std::abs(dx) >= std::abs(dz) ? (dx >= 0 ? 0u : 1u) : (dz >= 0 ? 2u : 3u);
     }
     // Births reserve their mother's previous location first. Both reservation
