@@ -137,6 +137,7 @@ namespace Luminumbra::world {
 class DrinkingPlaces;
 class RegionConsumerGate;
 struct Hearth;
+class Hearths;
 class LooseProps;
 class BodyNeedsModule;
 class BodyPacks;
@@ -1360,6 +1361,8 @@ public:
                                           std::uint64_t tick);
     // The fires of this world, by ascending id. Empty without the play modules.
     [[nodiscard]] std::span<const Hearth> PlacedHearths() const;
+    // The same fires, to light, feed and cook on. Null without the play modules.
+    [[nodiscard]] Hearths* Fires() const;
     // What players have thrown and still flies. Null without the play modules.
     [[nodiscard]] ThrownItems* Thrown() const;
     // The loose props of the world. Null without the play modules.

@@ -13,10 +13,16 @@
 
 namespace Luminumbra::world {
 class GameSession;
+struct GroundObject;
 struct SessionHands;
 } // namespace Luminumbra::world
 
 namespace Luminumbra::Client::App {
+
+// The item in the hand of this body: the hand of the body itself, else what a visitor carries
+// in hand. Null when the hand is empty.
+[[nodiscard]] const world::GroundObject*
+ItemAtHand(const world::GameSession& session, std::uint64_t body, const world::SessionHands* hands);
 
 // The name of the food that this body could eat now, such as "cooked fish". Nothing while the
 // body is well fed. `hands` is what a visitor carries besides what the body holds.

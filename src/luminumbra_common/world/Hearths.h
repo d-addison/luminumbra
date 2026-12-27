@@ -9,7 +9,10 @@
 // A world without a hearth keeps the bytes and the hash it had without this module. A world
 // with one is refused by a build that does not know kComponentVersion.
 
+#include "../body/BodyState.h"
 #include "../components/FuelBedComponent.h"
+#include "../containers/ItemState.h"
+#include "../game/CookingTable.h"
 #include "../systems/FuelBedSystem.h"
 #include "SessionModule.h"
 
@@ -18,6 +21,7 @@
 #include <cstdint>
 #include <functional>
 #include <glm/vec3.hpp>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -28,9 +32,33 @@ namespace Luminumbra::Systems {
 class WeatherSystem;
 }
 
+namespace luminumbra::game {
+class ItemCatalogue;
+}
+
 namespace Luminumbra::world {
 
+class GameSession;
+
 inline constexpr std::size_t kWoodpileLogs = 8;
+
+// What lies on one place of a hearth: raw food that heat turns into a dish.
+struct CookItem {
+    std::uint32_t type = 0;
+    std::uint64_t made_tick = 0; // when the food was made, as an item state has it
+
+    bool operator==(const CookItem&) const = default;
+};
+
+// A place over the heat. Place `i` of a hearth is holder `i` of the cooking table. The items
+// make one dish together; `progress` is the heat they have had, in heat units.
+struct CookPlace {
+    std::uint8_t count = 0; // 0..luminumbra::game::kCookInputs
+    std::uint32_t progress = 0;
+    std::array<CookItem, luminumbra::game::kCookInputs> items{};
+
+    bool operator==(const CookPlace&) const = default;
+};
 
 struct Hearth {
     std::uint32_t id = 0; // 1..Hearths::kMaxHearths
@@ -40,6 +68,8 @@ struct Hearth {
     Components::FuelBedComponent bed{};
     // Wood kept dry beside the hearth. Zero fuel is an empty place; filled ones come first.
     std::array<Components::FuelLog, kWoodpileLogs> pile{};
+    // The food over the heat. Empty in a world without a cooking table.
+    std::array<CookPlace, luminumbra::game::kCookPlaces> cook{};
 
     [[nodiscard]] glm::vec3 Position() const;
     [[nodiscard]] std::size_t PileLogs() const;
@@ -61,6 +91,9 @@ enum class HearthAction : std::uint8_t {
     Take, // the last log that is not alight back to the pile
     Light,
     PutOut,
+    // These two move an item. The hearth alone cannot do them: see Hearths::Give and Collect.
+    Give,
+    Collect,
 };
 
 enum class HearthRefusal : std::uint8_t {
@@ -71,7 +104,16 @@ enum class HearthRefusal : std::uint8_t {
     PileEmpty, // add
     PileFull,  // take: no place for the log
     NothingToTake,
-    Bed, // the fuel bed refused; see HearthResult::bed
+    NeedsItem,      // give and collect move an item, so Apply cannot do them
+    NotForTheFire,  // give: the item is neither fuel nor food for a place
+    NoPlace,        // give: no place takes it, or the one asked for does not
+    PlaceBusy,      // give: the dish there is done or its place is full
+    GoneOff,        // give: the food is spoiled or from the future
+    NothingCooking, // collect
+    HandsFull,      // collect: the hand holds something
+    NoPlayer,       // give and collect for a player alone: nobody, or several, are here
+    NoCookingTable, // the world has no cooking table
+    Bed,            // the fuel bed refused; see HearthResult::bed
 };
 
 struct HearthResult {
@@ -83,6 +125,21 @@ struct HearthResult {
         return refusal == HearthRefusal::None;
     }
 };
+
+// What a place gives back.
+struct CookOutput {
+    std::uint32_t type = 0;
+    Containers::ItemState state{};
+    // The dish was cooked (or burnt) and not just taken back from the heat.
+    bool dish = false;
+};
+
+// The command lines for a player alone in a world, as for Tend. Shared worlds use the session
+// action, which knows who asks.
+[[nodiscard]] std::string
+HearthGiveCommand(std::uint32_t id, std::uint8_t place, const std::array<std::int32_t, 3>& at_mm);
+[[nodiscard]] std::string HearthCollectCommand(std::uint32_t id,
+                                               const std::array<std::int32_t, 3>& at_mm);
 
 // The command line for Hearths::Tend.
 [[nodiscard]] std::string
@@ -99,7 +156,10 @@ public:
     static constexpr std::string_view kComponent = "engine.hearth";
     // The scoped revision of everything a hearth does. Raise it when the record or any rule
     // or tuning number changes, so that saves and peers with a fire refuse the other build.
-    static constexpr std::uint32_t kComponentVersion = 2;
+    static constexpr std::uint32_t kComponentVersion = 3; // 3: the food over the heat
+
+    // A place for the food: any of them, or the nth from 1.
+    static constexpr std::uint8_t kAnyPlace = 0;
 
     // Reserves all storage, so restoring never allocates.
     Hearths();
@@ -146,11 +206,70 @@ public:
         return Apply(id, HearthAction::PutOut);
     }
 
+    // --- Things on the fire. Without a catalogue that has a cooking table there are none. ---
+
+    // The items that the fires know. Set it as often as the session's catalogue changes.
+    void SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue> items);
+    // Whether a saved record only holds things that this catalogue can cook. For loading,
+    // after the record itself has decoded.
+    [[nodiscard]] static bool Admit(const ComponentRecord& record,
+                                    const luminumbra::game::ItemCatalogue* items,
+                                    std::uint64_t tick,
+                                    std::string& error);
+    // Fuel goes onto the bed. Raw food goes onto a place: `place` is kAnyPlace, or the nth from
+    // 1. A refusal changes nothing, and the caller keeps the item.
+    static HearthResult Give(Hearth& hearth,
+                             const luminumbra::game::ItemCatalogue& items,
+                             std::uint32_t type,
+                             Containers::ItemState state,
+                             std::uint64_t tick,
+                             std::uint8_t place);
+    // What the place that is ready, or else the first one with food, gives back. `apply`: take
+    // it off the fire as well. A refusal changes nothing.
+    static HearthResult Collect(Hearth& hearth,
+                                const luminumbra::game::ItemCatalogue& items,
+                                std::uint64_t tick,
+                                CookOutput& out,
+                                bool apply);
+    // As above for the hearth of this id that stands at `at`, like Tend.
+    HearthResult Give(std::uint32_t id,
+                      const glm::vec3& at,
+                      std::uint32_t type,
+                      Containers::ItemState state,
+                      std::uint64_t tick,
+                      std::uint8_t place);
+    HearthResult Peek(std::uint32_t id, const glm::vec3& at, std::uint64_t tick, CookOutput& out);
+    HearthResult
+    Collect(std::uint32_t id, const glm::vec3& at, std::uint64_t tick, CookOutput& out);
+
+    // The item in the hand of `owner` onto the fire, in this tick's body step. The hand keeps
+    // it unless the fire takes it then. Done here means the hand was found and the fire
+    // would take it now; that the item went is seen in the hand.
+    HearthResult GiveFromHand(GameSession& session,
+                              const ::luminumbra::body::BodyKey& owner,
+                              std::uint32_t id,
+                              const glm::vec3& at,
+                              std::uint8_t place);
+    // What a place gives back, into the free hand of `owner`. It is taken off the fire only
+    // after it exists in the world, and it lies by the fire if the hand fills meanwhile.
+    HearthResult CollectToHand(GameSession& session,
+                               const ::luminumbra::body::BodyKey& owner,
+                               std::uint32_t id,
+                               const glm::vec3& at);
+
+    // The same for the one player of a world: the body that is the only avatar. Refused with
+    // NoPlayer when nobody, or several, are there.
+    HearthResult GiveAlone(std::uint32_t id, const glm::vec3& at, std::uint8_t place);
+    HearthResult CollectAlone(std::uint32_t id, const glm::vec3& at);
+
     // --- Time ---
 
     // Burns one hearth through every span in order. The result depends only on the weather
-    // of each tick, not on how the ticks are divided into spans or calls.
-    static void Advance(Hearth& hearth, std::span<const HearthWeatherSpan> spans);
+    // of each tick, not on how the ticks are divided into spans or calls. With a table, the
+    // food on the places takes the heat too.
+    static void Advance(Hearth& hearth,
+                        std::span<const HearthWeatherSpan> spans,
+                        const luminumbra::game::CookingTable* table = nullptr);
 
     using Sampler = std::function<HearthWeatherSpan(const glm::vec3&)>;
     // Completes `tick`. If ticks were skipped since the last call, they pass first under
@@ -162,7 +281,14 @@ private:
     [[nodiscard]] ComponentCodec Codec();
     void MeasureSky(const std::function<std::uint32_t(const glm::vec3&)>& sky_open_milli);
 
+    [[nodiscard]] const luminumbra::game::CookingTable* Table() const;
+
+    [[nodiscard]] std::optional<::luminumbra::body::BodyKey> Alone() const;
+
     std::vector<Hearth> m_hearths;
+    // While its world is open.
+    GameSession* m_session = nullptr;
+    std::shared_ptr<const luminumbra::game::ItemCatalogue> m_items;
     // From PlaceMeasured. Empty between ticks.
     std::vector<std::uint32_t> m_unmeasured;
     // Not state: a restored world continues at its own tick.

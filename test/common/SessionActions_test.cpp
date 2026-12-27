@@ -215,7 +215,7 @@ TEST_F(SessionFiresTest, AFireOutOfReachOrElsewhereStaysAsItIs) {
     EXPECT_EQ(Do(1, Kind::TendFire, hearths.Find(2)->Position(), add(2)), Result::TooFar);
     // The aim is in reach, but the hearth with that id stands somewhere else.
     (void)Do(1, Kind::TendFire, near, add(2));
-    for (const std::uint32_t bad : {0u, 65u, 1u | 4u << 8, 1u | 1u << 16})
+    for (const std::uint32_t bad : {0u, 65u, 1u | 6u << 8, 1u | 1u << 16})
         EXPECT_EQ(Do(1, Kind::TendFire, near, bad), Result::Unsupported) << bad;
     ASSERT_TRUE(Tick());
     EXPECT_EQ(hearths.Find(1)->PileLogs(), 4u);

@@ -93,7 +93,11 @@ public:
     // Asks the host to change the world in front of the eye. `species` is for planting. False
     // when there is nothing to ask for or enough requests wait.
     // Asks the host to tend a fire of the visited world.
-    bool TendFire(std::uint32_t fire, const Vec3& at, world::HearthAction action);
+    // `place`: for Give, the place of the fire to put food on, or 0 to let the rules choose.
+    bool TendFire(std::uint32_t fire,
+                  const Vec3& at,
+                  world::HearthAction action,
+                  std::uint8_t place = 0);
     // Something at a known place, such as a container. `subject` says which and what of it.
     bool AskAt(world::SessionActionKind kind, const Vec3& at, std::uint32_t subject);
     bool Act(world::SessionActionKind kind,

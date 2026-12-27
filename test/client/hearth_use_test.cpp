@@ -2,11 +2,15 @@
 #include "luminumbra_client/app/HearthUse.h"
 #include "luminumbra_client/player/BindingRules.h"
 #include "luminumbra_client/player/InputActions.h"
+#include "luminumbra_common/core/FilesystemPath.h"
+#include "luminumbra_common/game/ItemCatalogue.h"
 
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -21,6 +25,28 @@ using Luminumbra::world::Hearths;
 using Luminumbra::world::HearthWeatherSpan;
 
 constexpr double kFrame = 1.0 / 60.0;
+
+const luminumbra::game::ItemCatalogue& Items() {
+    static const auto items = [] {
+        std::string error;
+        auto read = luminumbra::game::ItemCatalogue::Installed(
+            Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT), error);
+        if (!read)
+            throw std::runtime_error("Items: " + error);
+        return read;
+    }();
+    return *items;
+}
+
+// What the hand holds: the named item, new at `made`, with the world at `tick`.
+HearthHands Holding(const char* name, std::uint64_t tick = 0, std::uint64_t made = 0) {
+    const auto* item = Items().FindByName(name);
+    EXPECT_NE(item, nullptr) << name;
+    return {&Items(),
+            item ? item->type : 0u,
+            item ? item->NewState(made) : Luminumbra::Containers::ItemState{},
+            tick};
+}
 
 void Pass(Hearth& hearth, std::uint32_t rain_milli, std::uint64_t ticks) {
     const HearthWeatherSpan span{.rain_milli = rain_milli, .ticks = ticks};
@@ -225,6 +251,74 @@ TEST(HearthUseTest, UseOwnsItsKeysByDefault) {
                 << body.name;
         }
     }
+}
+
+TEST(HearthUseTest, RawFishOffersTheSpitFirstAndThePotNext) {
+    const auto offer = OfferAt(Lit(1, 1), Holding("raw-fish"));
+    EXPECT_EQ(offer.tap, HearthAction::Give);
+    EXPECT_EQ(offer.tap_place, 1u);
+    EXPECT_EQ(offer.tap_noun, "spit");
+    EXPECT_EQ(offer.other, HearthAction::Give);
+    EXPECT_EQ(offer.other_place, 3u);
+    EXPECT_EQ(offer.other_noun, "pot");
+}
+
+TEST(HearthUseTest, ARootOffersTheEmbersFirstAndThePotNext) {
+    const auto offer = OfferAt(Lit(1, 1), Holding("wild-root"));
+    EXPECT_EQ(offer.tap, HearthAction::Give);
+    EXPECT_EQ(offer.tap_noun, "embers");
+    EXPECT_EQ(offer.other_noun, "pot");
+}
+
+TEST(HearthUseTest, ALogInTheHandGoesOnTheBedAndHasNoPlace) {
+    const auto offer = OfferAt(Lit(1, 1), Holding("log"));
+    EXPECT_EQ(offer.tap, HearthAction::Give);
+    EXPECT_EQ(offer.tap_place, 0u);
+    EXPECT_TRUE(offer.tap_noun.empty());
+    EXPECT_EQ(offer.other, HearthAction::PutOut) << "the second key keeps its meaning";
+
+    const auto full = OfferAt(Lit(4, 1), Holding("log"));
+    EXPECT_FALSE(full.tap);
+    EXPECT_EQ(full.reason, OfferAt(Lit(4, 1)).reason)
+        << "the same reason as for a log from the pile";
+}
+
+TEST(HearthUseTest, WhatTheFireDoesNotTakeOffersNothingAndSaysNothing) {
+    const auto offer = OfferAt(Lit(1, 1), Holding("cooked-fish"));
+    EXPECT_EQ(offer.tap, HearthAction::Add) << "the hand's item is none of the fire's business";
+    EXPECT_TRUE(offer.reason.empty());
+}
+
+TEST(HearthUseTest, FoodThatHasGoneOffIsRefusedWithAReason) {
+    const auto offer = OfferAt(Lit(1, 1), Holding("raw-fish", 2'000'000, 0));
+    EXPECT_NE(offer.tap, HearthAction::Give);
+    EXPECT_FALSE(offer.reason.empty());
+}
+
+TEST(HearthUseTest, AnEmptyHandTakesTheDishOffTheFireAndNamesIt) {
+    Hearth hearth = Lit(2, 0);
+    const auto& items = Items();
+    ASSERT_TRUE(Hearths::Give(hearth, items, items.FindByName("raw-fish")->type, {}, 0, 0).ok());
+    // Nothing is done yet: the second key still puts the fire out. The raw fish can be taken back.
+    auto offer = OfferAt(hearth, HearthHands{&items, 0, {}, 0});
+    EXPECT_EQ(offer.other, HearthAction::Collect);
+
+    const HearthWeatherSpan span{.ticks = 100 * 30};
+    Hearths::Advance(hearth, std::span(&span, 1), items.Cooking().get());
+    offer = OfferAt(hearth, HearthHands{&items, 0, {}, 100 * 30});
+    EXPECT_EQ(offer.other, HearthAction::Collect);
+    EXPECT_EQ(offer.dish, "cooked-fish");
+
+    // Without the catalogue the keys are what they were.
+    EXPECT_EQ(OfferAt(hearth).other, HearthAction::PutOut);
+}
+
+TEST(HearthUseTest, TheCommandsForALoneWorldNameTheHearthAndThePlace) {
+    const Hearth hearth = Lit(1, 1);
+    const auto give = HearthItemCommand(hearth, HearthAction::Give, 3);
+    EXPECT_EQ(give.rfind("hearth.give 1 3 ", 0), 0u) << give;
+    const auto collect = HearthItemCommand(hearth, HearthAction::Collect, 0);
+    EXPECT_EQ(collect.rfind("hearth.collect 1 ", 0), 0u) << collect;
 }
 
 } // namespace

@@ -281,14 +281,75 @@ struct Actor {
         return Result::Done;
     }
 
+    static Result Answer(const HearthResult& result) {
+        switch (result.refusal) {
+            case HearthRefusal::None:
+                return Result::Done;
+            case HearthRefusal::NoHearth:
+            case HearthRefusal::NothingCooking:
+                return Result::NothingThere;
+            case HearthRefusal::NeedsItem:
+                return Result::NothingHeld;
+            case HearthRefusal::NotForTheFire:
+            case HearthRefusal::NoPlace:
+                return Result::NotAccepted;
+            case HearthRefusal::PlaceBusy:
+                return Result::NoRoom;
+            case HearthRefusal::HandsFull:
+                return Result::HandsFull;
+            case HearthRefusal::GoneOff:
+                return Result::Spoiled;
+            case HearthRefusal::NoCookingTable:
+                return Result::Unsupported;
+            default:
+                break;
+        }
+        return Result::Unavailable;
+    }
+
+    // The thing in the hand goes onto the fire: fuel onto the bed, raw food onto a place. What
+    // the body holds comes first, then what the player carries. A refusal leaves it in the hand.
+    Result
+    FeedFire(Hearths& fires, std::uint32_t id, std::uint8_t place, const glm::vec3& at) const {
+        if (const auto* held = session.HeldItemOf(self.body)) {
+            Handled(*held);
+            const auto given = fires.GiveFromHand(session, self.body, id, at, place);
+            if (given.refusal != HearthRefusal::NotForTheFire)
+                return Answer(given);
+        }
+        auto& carried = player.items[player.in_hand];
+        if (!carried)
+            return Result::NothingHeld;
+        Handled(*carried);
+        const auto given = fires.Give(id, at, carried->type, carried->state, tick, place);
+        if (given.ok())
+            carried.reset();
+        return Answer(given);
+    }
+
     // The hearths are a module of their own, so the fire answers in the tick that comes next.
-    // Done says that the player reached it.
+    // Done says that the player reached it. Only feeding and collecting answer at once, because
+    // they move an item and must not lose it.
     Result TendFire() const {
         const std::uint32_t id = action.subject & 255u;
-        const std::uint32_t act = action.subject >> 8;
-        if (id == 0 || id > Hearths::kMaxHearths ||
-            act > static_cast<std::uint32_t>(HearthAction::PutOut))
+        const std::uint32_t act = (action.subject >> 8) & 255u;
+        const std::uint32_t place = (action.subject >> 16) & 255u;
+        const bool feeds = act == static_cast<std::uint32_t>(HearthAction::Give);
+        if (id == 0 || id > Hearths::kMaxHearths || (action.subject >> 24) != 0 ||
+            act > static_cast<std::uint32_t>(HearthAction::Collect) || (place != 0 && !feeds) ||
+            place > luminumbra::game::kCookPlaces)
             return Result::Unsupported;
+        if (feeds || act == static_cast<std::uint32_t>(HearthAction::Collect)) {
+            auto* const fires = session.Fires();
+            if (!fires)
+                return Result::Unsupported;
+            const glm::vec3 at = glm::vec3(static_cast<float>(action.aim_mm[0]),
+                                           static_cast<float>(action.aim_mm[1]),
+                                           static_cast<float>(action.aim_mm[2])) *
+                                 0.001f;
+            return feeds ? FeedFire(*fires, id, static_cast<std::uint8_t>(place), at)
+                         : Answer(fires->CollectToHand(session, self.body, id, at));
+        }
         const auto sent = session.SubmitCommand(
             HearthTendCommand(id, static_cast<HearthAction>(act), action.aim_mm),
             {Commands::EntryPoint::Headless, Commands::Authority::Authoritative});

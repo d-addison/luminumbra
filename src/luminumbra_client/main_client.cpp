@@ -138,6 +138,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/systems/WindFieldSystem.h"
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/HearthSites.h"
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
 #include "luminumbra_common/world/LooseProps.h"
 #include "luminumbra_common/world/RockSites.h"
@@ -1455,9 +1456,12 @@ PlaceHearthAhead(Luminumbra::world::GameSession& session,
 }
 
 // Use the hearth in reach, and write the prompt for it. Returns whether one is in reach.
-// In a visited world the host decides.
-static bool
-HandleHearthVerbs(const PlayerVerbs& verbs, double now, Luminumbra::Client::VisitClient* visit) {
+// In a visited world the host decides. `body` and `hands` say what the player holds.
+static bool HandleHearthVerbs(const PlayerVerbs& verbs,
+                              double now,
+                              Luminumbra::Client::VisitClient* visit,
+                              std::uint64_t body,
+                              const Luminumbra::world::SessionHands* hands) {
     using IA = Luminumbra::Client::InputAction;
     namespace App = Luminumbra::Client::App;
     auto& game = *verbs.app.hud.game;
@@ -1471,14 +1475,23 @@ HandleHearthVerbs(const PlayerVerbs& verbs, double now, Luminumbra::Client::Visi
         game.hearthUse.Leave(use, other);
         return false;
     }
-    const auto offer = App::OfferAt(*hearth);
+    App::HearthHands held{.items = verbs.session.Items(),
+                          .tick = verbs.session.GetSimulationTickCount()};
+    if (const auto* item = App::ItemAtHand(verbs.session, body, hands)) {
+        held.type = item->type;
+        held.state = item->state;
+    }
+    const auto offer = App::OfferAt(*hearth, held);
     if (const auto action = game.hearthUse.Update(offer, use, other, now); action && visit) {
-        (void)visit->TendFire(hearth->id, hearth->Position(), *action);
+        (void)visit->TendFire(hearth->id, hearth->Position(), *action, game.hearthUse.Place());
     } else if (action) {
-        const auto result =
-            verbs.session.SubmitCommand(App::HearthCommand(offer.id, *action),
-                                        {Luminumbra::Commands::EntryPoint::Shortcut,
-                                         Luminumbra::Commands::Authority::Authoritative});
+        const bool item_action = *action == Luminumbra::world::HearthAction::Give ||
+                                 *action == Luminumbra::world::HearthAction::Collect;
+        const auto result = verbs.session.SubmitCommand(
+            item_action ? App::HearthItemCommand(*hearth, *action, game.hearthUse.Place())
+                        : App::HearthCommand(offer.id, *action),
+            {Luminumbra::Commands::EntryPoint::Shortcut,
+             Luminumbra::Commands::Authority::Authoritative});
         if (result.status != Luminumbra::Commands::Status::Queued &&
             result.status != Luminumbra::Commands::Status::Ok)
             LUMINUMBRA_CORE_WARN("Hearth: {}", result.message);
@@ -1813,7 +1826,7 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
     auto& hud = verbs.app.hud;
     auto& held = verbs.app.interactions;
     CycleFarmSpecies(verbs);
-    const bool at_hearth = HandleHearthVerbs(verbs, now, &visit);
+    const bool at_hearth = HandleHearthVerbs(verbs, now, &visit, visit.body_id(), visit.hands());
     using Luminumbra::Client::App::PropVerb;
     const bool at_prop =
         HandlePropVerbs(verbs,
@@ -1965,7 +1978,8 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
         HandleVisitVerbs(verbs, *visit, ui, frame_seconds);
         return;
     }
-    const bool at_hearth = HandleHearthVerbs(verbs, frame_seconds, nullptr);
+    const bool at_hearth = HandleHearthVerbs(
+        verbs, frame_seconds, nullptr, Luminumbra::Client::App::LoneAvatar(*gameSession), nullptr);
     using Luminumbra::Client::App::PropVerb;
     const bool at_prop =
         HandlePropVerbs(verbs,
@@ -4343,6 +4357,26 @@ int main(int argc, char* argv[]) {
         }
         if (benchmark_v4)
             benchmark_created_world_id = gameSession->GetMetadata().worldId;
+        // A world a player makes by hand gets its riverside hearths. Scripted, benchmark and
+        // restored runs, and the golden world, stay as they were made. The sites are found
+        // from the terrain and the data in hearth_sites.json; see HearthSites.h.
+        const bool by_hand = !scenario_config.active() && !scenario_config.auto_create_world &&
+                             !runtime_boot_recorder.enabled() && !benchmark_v4 &&
+                             !scenario_config.restores_session_directory() &&
+                             !HasCommandLineFlag(argc, argv, "--auto-create-world");
+        if (by_hand) {
+            Luminumbra::world::HearthSiteRules site_rules;
+            std::string site_error;
+            if (Luminumbra::world::HearthSiteRules::Load(
+                    std::filesystem::path(root_path_str), site_rules, site_error)) {
+                const auto start = gameSession->GetMetadata().spawnPoint;
+                const auto laid =
+                    Luminumbra::world::LayHearthSites(*gameSession, site_rules, start.x, start.z);
+                LUMINUMBRA_CORE_INFO("Riverside hearths laid: {}", laid);
+            } else {
+                LUMINUMBRA_CORE_WARN("No riverside hearths: {}", site_error);
+            }
+        }
         finish_world_entry();
     };
 
@@ -9102,8 +9136,8 @@ int main(int argc, char* argv[]) {
                                                observedFrame);
                         // Hearths share the cave's place in the frame, not its audio.
                         const bool caveInFrame = cave != nullptr;
-                        g_app.hud.game->hearthDraws.Frame(gameSession->PlacedHearths(),
-                                                          g_camera->Position);
+                        g_app.hud.game->hearthDraws.Frame(
+                            gameSession->PlacedHearths(), g_camera->Position, gameSession->Items());
                         cave = g_app.hud.game->hearthDraws.AddTo(std::move(cave));
                         g_app.hud.game->containerDraws.Frame(gameSession->PlacedContainers(),
                                                              g_camera->Position);

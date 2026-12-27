@@ -27,7 +27,8 @@ enum class SessionActionKind : std::uint8_t {
     Throw = 8,     // the carried item in the hand flies towards the aim
     Equip = 9,     // subject: the place of the carried item, from 0
     Strike = 10,   // no longer does anything: a swing is body input
-    TendFire = 11, // aim: the hearth; subject: its id, plus the HearthAction times 256
+    TendFire = 11, // aim: the hearth; subject: its id, the HearthAction times 256, for Give the
+                   // place times 65536
     Eat = 12,      // the item in the hand
     // Aim: the container; subject: ContainerSubject of world/WorldContainers.h.
     OpenContainer = 13,

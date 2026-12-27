@@ -119,6 +119,11 @@ Commands run at the next tick in order, so the second player to reach for the
 last log is refused. Session commands do not name the player, so the simulation
 does not check who stands beside the hearth. Run `hearths_test`.
 
+Food on a hearth is the same module: each hearth holds three cooking places (version 3 of
+the component), and `hearth.give id place x y z mm`, `hearth.collect id x y z mm` and the
+`Give` and `Collect` hearth actions move food between the hand and the fire. What can be
+cooked is data (`CookingTable`, see @ref hearth-cooking). Run `cooking_test`.
+
 ### Fire and sickness among plants
 
 `world/LivingDanger.h` runs the fire and disease systems on the live plants. It

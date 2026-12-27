@@ -1,5 +1,8 @@
 #include "app/HearthDraws.h"
 
+#include "luminumbra_common/game/CookingTable.h"
+#include "luminumbra_common/game/ItemCatalogue.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -124,6 +127,43 @@ MeshPtr AshMesh() {
     return Finish(std::move(mesh), "hearth/standin/ash");
 }
 
+// A round pot, open at the top: wall, base and inner wall.
+MeshPtr PotMesh() {
+    constexpr int kSides = 12;
+    constexpr float kRadius = 0.17f;
+    constexpr float kHeight = 0.2f;
+    StaticMesh mesh;
+    const glm::vec3 inside(0.0f, 0.5f * kHeight, 0.0f);
+    const auto rim = [&](int side, float radius, float y) {
+        const float angle = 2.0f * std::numbers::pi_v<float> * static_cast<float>(side % kSides) /
+                            static_cast<float>(kSides);
+        return glm::vec3(radius * std::cos(angle), y, radius * std::sin(angle));
+    };
+    for (int side = 0; side < kSides; ++side) {
+        const auto a = rim(side, kRadius, 0.0f), b = rim(side + 1, kRadius, 0.0f);
+        const auto c = rim(side, kRadius, kHeight), d = rim(side + 1, kRadius, kHeight);
+        Triangle(mesh, inside, {a, b, c});
+        Triangle(mesh, inside, {b, d, c});
+        Triangle(mesh, inside, {a, {0.0f, 0.0f, 0.0f}, b});
+        // The inner wall faces the axis: wound away from a point outside the pot.
+        const auto outside = 3.0f * (a + b);
+        Triangle(mesh,
+                 outside,
+                 {a * 0.9f + glm::vec3(0, 0.02f, 0), b * 0.9f + glm::vec3(0, 0.02f, 0), c * 0.9f});
+        Triangle(mesh, outside, {b * 0.9f + glm::vec3(0, 0.02f, 0), d * 0.9f, c * 0.9f});
+        // The floor inside.
+        Triangle(mesh,
+                 glm::vec3(0.0f, -1.0f, 0.0f),
+                 {a * 0.9f + glm::vec3(0, 0.02f, 0),
+                  b * 0.9f + glm::vec3(0, 0.02f, 0),
+                  {0.0f, 0.02f, 0.0f}});
+        // The rim joins the two walls.
+        Triangle(mesh, glm::vec3(0.0f, -1.0f, 0.0f), {c, d, c * 0.9f});
+        Triangle(mesh, glm::vec3(0.0f, -1.0f, 0.0f), {d, d * 0.9f, c * 0.9f});
+    }
+    return Finish(std::move(mesh), "hearth/standin/pot");
+}
+
 MaterialPtr Material(const char* identity,
                      std::array<double, 3> color,
                      double roughness,
@@ -146,6 +186,13 @@ struct Parts {
     MeshPtr log = LogMesh();
     MeshPtr ring = RingMesh();
     MeshPtr ash = AshMesh();
+    MeshPtr pot = PotMesh();
+    MaterialPtr iron = Material("hearth/standin/pot", {0.07, 0.07, 0.075}, 0.55, StaticGrain::None);
+    // Food as it cooks: raw, done, burnt.
+    std::array<MaterialPtr, 3> food{
+        Material("hearth/standin/food_raw", {0.62, 0.36, 0.32}, 0.5, StaticGrain::None),
+        Material("hearth/standin/food_done", {0.46, 0.27, 0.12}, 0.6, StaticGrain::None),
+        Material("hearth/standin/food_burnt", {0.03, 0.027, 0.025}, 0.95, StaticGrain::None)};
     MaterialPtr stone =
         Material("hearth/standin/stone", {0.24, 0.235, 0.225}, 0.92, StaticGrain::Stone);
     MaterialPtr dry = Material("hearth/standin/wood", {0.3, 0.19, 0.11}, 0.85, StaticGrain::Wood);
@@ -216,7 +263,80 @@ glm::dmat4 LogPlace(const glm::dvec3& at, double yaw, double thickness) {
     return glm::scale(turned, glm::dvec3(1.0, thickness, thickness));
 }
 
-StaticDrawSnapshot Shapes(const world::Hearth& hearth) {
+// A log shape turned about z, so that it stands, or lies along x.
+glm::dmat4 Put(const glm::dvec3& at, double yaw, double tilt, double length, double thickness) {
+    auto place = glm::rotate(glm::translate(glm::dmat4(1.0), at), yaw, glm::dvec3(0.0, 1.0, 0.0));
+    place = glm::rotate(place, tilt, glm::dvec3(0.0, 0.0, 1.0));
+    return glm::scale(place, glm::dvec3(length, thickness, thickness));
+}
+
+constexpr double kHalfTurn = 0.5 * std::numbers::pi;
+
+// How far the food of one place has cooked: 0 raw, 1 done, 2 burnt.
+std::size_t StageIndex(const world::CookPlace& place,
+                       std::size_t holder,
+                       const luminumbra::game::CookingTable* table) {
+    if (table == nullptr || place.count == 0)
+        return 0;
+    std::vector<std::uint32_t> types;
+    for (std::size_t i = 0; i < place.count; ++i)
+        types.push_back(place.items[i].type);
+    std::ranges::sort(types);
+    const auto* recipe = table->Complete(holder, types);
+    return recipe == nullptr ? 0
+                             : static_cast<std::size_t>(luminumbra::game::CookingTable::StageOf(
+                                   *recipe, place.progress));
+}
+
+// A rig over the flames whenever the spit or the pot holds something, then the food on it.
+void AddCooking(StaticDrawSnapshot& out,
+                const world::Hearth& hearth,
+                const luminumbra::game::CookingTable* table) {
+    const auto& parts = SharedParts();
+    const auto& cook = hearth.cook;
+    if (cook[0].count == 0 && cook[2].count == 0 && cook[1].count == 0)
+        return;
+    if (cook[0].count != 0 || cook[2].count != 0) {
+        Add(out,
+            "rig_stake_0",
+            parts.log,
+            parts.dry,
+            Put({-0.45, 0.32, 0.0}, 0.0, kHalfTurn, 1.0, 1.3));
+        Add(out,
+            "rig_stake_1",
+            parts.log,
+            parts.dry,
+            Put({0.45, 0.32, 0.0}, 0.0, kHalfTurn, 1.0, 1.3));
+        Add(out, "rig_bar", parts.log, parts.dry, Put({0.0, 0.64, 0.0}, 0.0, 0.0, 1.6, 0.7));
+    }
+    for (std::size_t holder = 0; holder < cook.size(); ++holder) {
+        const auto& place = cook[holder];
+        if (place.count == 0)
+            continue;
+        const auto& material = parts.food[StageIndex(place, holder, table)];
+        const std::string base = "cook_" + std::to_string(holder);
+        if (holder == 2)
+            Add(out,
+                base + "_pot",
+                parts.pot,
+                parts.iron,
+                glm::translate(glm::dmat4(1.0), {-0.2, 0.3, 0.0}));
+        for (std::size_t i = 0; i < place.count; ++i) {
+            const double n = static_cast<double>(i);
+            glm::dmat4 at(1.0);
+            if (holder == 0) // hung from the bar
+                at = Put({0.2, 0.44, 0.0}, 0.0, kHalfTurn, 0.7, 1.6);
+            else if (holder == 1) // lying in the embers
+                at = Put({-0.12 + 0.24 * n, 0.07, 0.3}, 0.3 * n, 0.0, 0.7, 1.6);
+            else // in the pot, showing over the rim
+                at = Put({-0.2 + 0.09 * (n - 1.5), 0.47, 0.03 * (n - 1.5)}, 0.8 * n, 0.0, 0.3, 1.5);
+            Add(out, base + "_" + std::to_string(i), parts.log, material, at);
+        }
+    }
+}
+
+StaticDrawSnapshot Shapes(const world::Hearth& hearth,
+                          const luminumbra::game::CookingTable* table) {
     const auto& parts = SharedParts();
     const auto bed = world::Hearths::Rules().Read(hearth.bed);
     StaticDrawSnapshot out;
@@ -257,10 +377,13 @@ StaticDrawSnapshot Shapes(const world::Hearth& hearth) {
                      1.0));
         ++stacked;
     }
+    AddCooking(out, hearth, table);
     return out;
 }
 
-void AppendKey(const world::Hearth& hearth, std::vector<std::int64_t>& key) {
+void AppendKey(const world::Hearth& hearth,
+               const luminumbra::game::CookingTable* table,
+               std::vector<std::int64_t>& key) {
     key.push_back(hearth.id);
     key.insert(key.end(), hearth.position_mm.begin(), hearth.position_mm.end());
     key.push_back(Glow(world::Hearths::Rules().Read(hearth.bed)));
@@ -271,18 +394,28 @@ void AppendKey(const world::Hearth& hearth, std::vector<std::int64_t>& key) {
     }
     for (const auto& log : hearth.pile)
         key.push_back(log.fuel == 0 ? 0 : (Wet(log) ? 2 : 1));
+    for (std::size_t holder = 0; holder < hearth.cook.size(); ++holder) {
+        const auto& place = hearth.cook[holder];
+        key.push_back(place.count);
+        key.push_back(static_cast<std::int64_t>(StageIndex(place, holder, table)));
+        for (std::size_t i = 0; i < place.count; ++i)
+            key.push_back(place.items[i].type);
+    }
 }
 
 } // namespace
 
-HearthSnapshot HearthDraws::Frame(std::span<const world::Hearth> hearths, const glm::vec3& eye) {
+HearthSnapshot HearthDraws::Frame(std::span<const world::Hearth> hearths,
+                                  const glm::vec3& eye,
+                                  const luminumbra::game::ItemCatalogue* items) {
+    const auto* table = items != nullptr ? items->Cooking().get() : nullptr;
     std::vector<const world::Hearth*> shown;
     std::vector<std::int64_t> key;
     for (const auto& hearth : hearths) {
         if (glm::distance(hearth.Position(), eye) > kReachMetres)
             continue;
         shown.push_back(&hearth);
-        AppendKey(hearth, key);
+        AppendKey(hearth, table, key);
     }
     if (shown.empty()) {
         m_key.clear();
@@ -303,7 +436,7 @@ HearthSnapshot HearthDraws::Frame(std::span<const world::Hearth> hearths, const 
                 matrix[static_cast<std::size_t>(column * 4 + row)] = place[column][row];
         }
         const auto placed = Rendering::PlaceStaticDraws(
-            Shapes(*hearth), "hearth_" + std::to_string(hearth->id), matrix, m_revision);
+            Shapes(*hearth, table), "hearth_" + std::to_string(hearth->id), matrix, m_revision);
         next->draws.insert(next->draws.end(), placed->draws.begin(), placed->draws.end());
     }
     m_key = std::move(key);

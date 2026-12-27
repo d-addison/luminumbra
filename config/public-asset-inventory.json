@@ -190,6 +190,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 295,
+      "license": "MIT",
+      "path": "data/common/game/hearth_sites.json",
+      "sha256": "a56acd566c1acdd26dde8a07f6a9d9a4bec9d6b1f9c9178e5b09d0554330c948",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 921,
       "license": "MIT",
       "path": "data/common/game/races.json",
@@ -211,10 +218,17 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1806,
+      "bytes": 1076,
+      "license": "MIT",
+      "path": "data/common/items/cooking.json",
+      "sha256": "91658cb1b02e7fa1207eea5234eb65f2c36537fa8625d1ed9e86920126e08193",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 3092,
       "license": "MIT",
       "path": "data/common/items/items.json",
-      "sha256": "fe1def3c1128506f64d5fd379cfe990385edf57d25dc9c6b0d4249fae693a018",
+      "sha256": "181421b5ef94d006fd8a50fa67104953a58ce888445d010d6f4c951a01982733",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1247,10 +1261,10 @@
       "source": "documented DEM fixtures"
     },
     {
-      "bytes": 1453,
+      "bytes": 1576,
       "license": "MIT",
       "path": "test/fixtures/deterministic-work-budgets.json",
-      "sha256": "8cc85c61945827476eb877278fd36b117d6006fc09cb999a2aeeddd1bceb67fc",
+      "sha256": "0d0648d3553258af575c553b90d282422c5c80c5cd1ea6c89f425a3a846287c4",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1692,6 +1706,27 @@
       "license": "MIT",
       "path": "test/fixtures/worldgen/digests.json",
       "sha256": "7df9d9d303bb9a75c2f46f6eb6eac179f9f86f880f2e8b6d7fc17bd945cbaaf9",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1823,
+      "license": "MIT",
+      "path": "test/fixtures/worldgen/mountains/balanced.json",
+      "sha256": "8a30ae5e7cff178adaea312b401c8e9a3ec73ea1adac95f0c2457b5a1f432f2b",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1829,
+      "license": "MIT",
+      "path": "test/fixtures/worldgen/mountains/bold.json",
+      "sha256": "f8ea959238be29c0d6b95c14275a0fc1a1ae6490dd85cdc554ee468c323a78f5",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1833,
+      "license": "MIT",
+      "path": "test/fixtures/worldgen/mountains/cautious.json",
+      "sha256": "071718d1fcac2f097319990bfc219be51f8fdcb0b3b33c30b9883d79dda70d7a",
       "source": "Luminumbra test fixtures"
     },
     {

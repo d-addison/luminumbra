@@ -5,6 +5,7 @@
 #include "luminumbra_client/app/HearthSounds.h"
 #include "luminumbra_client/audio/WorldSounds.h"
 #include "luminumbra_client/rendering/EffectAnchors.h"
+#include "luminumbra_common/game/ItemCatalogue.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -12,8 +13,11 @@
 #include <algorithm>
 #include <cmath>
 #include <entt/entt.hpp>
+#include <filesystem>
 #include <fstream>
+#include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -358,6 +362,89 @@ TEST(HearthSoundsTest, TheSoundFollowsTheBed) {
     fire = heard(hearth);
     EXPECT_EQ(fire.phase, FirePhase::Burnt);
     EXPECT_GT(fire.embers, 0.0f);
+}
+
+std::shared_ptr<const luminumbra::game::ItemCatalogue> ShippedItems() {
+    std::string error;
+    auto items = luminumbra::game::ItemCatalogue::Installed(LUMINUMBRA_SOURCE_ROOT, error);
+    if (!items)
+        throw std::runtime_error("Items: " + error);
+    return items;
+}
+
+TEST(HearthDrawsTest, FoodOnTheFireIsDrawnRawDoneAndBurnt) {
+    const auto items = ShippedItems();
+    const auto fish = luminumbra::game::ItemTypeId("raw-fish");
+    const glm::vec3 at{5.0f, 2.0f, -4.0f};
+    Hearths hearths;
+    hearths.SetItems(items);
+    ASSERT_TRUE(hearths.Place(at, 1000, 3).ok());
+    ASSERT_TRUE(hearths.Add(1).ok());
+    ASSERT_TRUE(hearths.Add(1).ok());
+    ASSERT_TRUE(hearths.Light(1).ok());
+    std::uint64_t tick = 0;
+    const auto pass = [&](std::uint64_t seconds) {
+        for (std::uint64_t i = 0; i < seconds * 30; ++i)
+            hearths.AdvanceTo(++tick, [](const glm::vec3&) { return HearthWeatherSpan{}; });
+    };
+    pass(1);
+    HearthDraws draws;
+    const auto bare = draws.Frame(hearths.All(), glm::vec3(0.0f), items.get());
+    ASSERT_TRUE(bare);
+    EXPECT_FALSE(Node(*bare, "rig_bar")) << "no rig without food";
+
+    ASSERT_TRUE(hearths.Give(1, at, fish, items->FindByType(fish)->NewState(tick), tick, 0).ok());
+    const auto raw = draws.Frame(hearths.All(), glm::vec3(0.0f), items.get());
+    ASSERT_NE(raw, bare);
+    ASSERT_TRUE(Node(*raw, "rig_bar"));
+    ASSERT_TRUE(Node(*raw, "cook_0_0"));
+    const auto rawColour = Node(*raw, "cook_0_0")->material->base_color;
+    EXPECT_EQ(draws.Frame(hearths.All(), glm::vec3(0.0f), items.get()), raw) << "nothing changed";
+
+    pass(100); // more than the 90 s that the fish needs, less than the 150 s that burn it
+    const auto done = draws.Frame(hearths.All(), glm::vec3(0.0f), items.get());
+    ASSERT_NE(done, raw);
+    const auto doneColour = Node(*done, "cook_0_0")->material->base_color;
+    EXPECT_NE(doneColour, rawColour);
+
+    pass(60);
+    const auto burnt = draws.Frame(hearths.All(), glm::vec3(0.0f), items.get());
+    ASSERT_NE(burnt, done);
+    const auto burntColour = Node(*burnt, "cook_0_0")->material->base_color;
+    EXPECT_NE(burntColour, doneColour);
+    EXPECT_NE(burntColour, rawColour);
+    for (const auto& draw : burnt->draws) {
+        EXPECT_NEAR(draw.world_bounds.minimum[0], 5.0, 2.0) << draw.key.node_id;
+        EXPECT_NEAR(draw.world_bounds.minimum[1], 2.0, 0.6) << draw.key.node_id;
+    }
+    // Without the catalogue nothing says how far the food has cooked.
+    HearthDraws blind;
+    const auto unknown = blind.Frame(hearths.All(), glm::vec3(0.0f));
+    ASSERT_TRUE(Node(*unknown, "cook_0_0"));
+    EXPECT_EQ(Node(*unknown, "cook_0_0")->material->base_color, rawColour);
+}
+
+TEST(HearthDrawsTest, ThePotAndTheEmbersShowTheirFood) {
+    const auto items = ShippedItems();
+    const auto root = luminumbra::game::ItemTypeId("wild-root");
+    const auto fish = luminumbra::game::ItemTypeId("raw-fish");
+    const glm::vec3 at{0.0f, 0.0f, 0.0f};
+    Hearths hearths;
+    hearths.SetItems(items);
+    ASSERT_TRUE(hearths.Place(at, 1000, 3).ok());
+    ASSERT_TRUE(hearths.Add(1).ok());
+    ASSERT_TRUE(hearths.Light(1).ok());
+    hearths.AdvanceTo(1, [](const glm::vec3&) { return HearthWeatherSpan{}; });
+    ASSERT_TRUE(hearths.Give(1, at, root, items->FindByType(root)->NewState(1), 1, 1).ok());
+    ASSERT_TRUE(hearths.Give(1, at, fish, items->FindByType(fish)->NewState(1), 1, 2).ok());
+    HearthDraws draws;
+    const auto shown = draws.Frame(hearths.All(), glm::vec3(0.0f), items.get());
+    ASSERT_TRUE(shown);
+    EXPECT_TRUE(Node(*shown, "cook_1_0")) << "a root lies in the embers";
+    EXPECT_TRUE(Node(*shown, "cook_2_pot")) << "the fish waits in a pot";
+    EXPECT_TRUE(Node(*shown, "cook_2_0"));
+    EXPECT_TRUE(Node(*shown, "rig_bar")) << "the pot hangs from the rig";
+    EXPECT_FALSE(Node(*shown, "cook_0_0")) << "nothing hangs on the spit";
 }
 
 } // namespace

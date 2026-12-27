@@ -15,6 +15,7 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/BodyPacks.h"
+#include "luminumbra_common/world/Hearths.h"
 #include "luminumbra_common/world/PlaceDiscovery.h"
 #include "luminumbra_common/world/StructurePlacement.h"
 #include "luminumbra_common/world/WorldContainers.h"
@@ -1469,6 +1470,113 @@ TEST_F(WorldContainersTest, ASaveKeepsContainersAndWhatIsInThem) {
     EXPECT_EQ(Everything(*session), before);
     EXPECT_EQ(State(id).store.slots[2].count, 2u);
     EXPECT_EQ(State(id).lid, Box::LidState::Open);
+}
+
+// --- Food on a fire, from and to the hand ---
+
+namespace {
+
+std::uint32_t TypeOf(const char* name) {
+    return Shipped()->FindByName(name)->type;
+}
+
+} // namespace
+
+TEST_F(WorldContainersTest, FoodGoesFromTheHandOntoTheFireAndAFailureLosesNothing) {
+    using Luminumbra::world::HearthRefusal;
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f, 8.0f));
+    auto* fires = session->Fires();
+    ASSERT_NE(fires, nullptr) << "play modules include the hearths";
+    const auto key = SessionBodyKey(1);
+    const auto feet = session->BodyParticipantMotion(key);
+    ASSERT_TRUE(feet);
+    ASSERT_TRUE(fires->Place(feet->position + Luminumbra::Vec3(2.0f, 0.0f, 0.0f), 1000, 3).ok());
+    const auto at = fires->Find(1)->Position();
+    const auto fish = TypeOf("raw-fish");
+
+    const auto take_into_hand = [&](std::uint32_t type) {
+        ASSERT_NE(session->SpawnGroundObject(type, feet->position, 0, 0), 0u);
+        ASSERT_TRUE(
+            session->GiveGroundItem(key, session->GetGroundObjects().objects().rbegin()->first));
+        ASSERT_TRUE(Wait(2));
+        ASSERT_NE(Held(1), nullptr);
+    };
+    ASSERT_NO_FATAL_FAILURE(take_into_hand(fish));
+
+    // The first fish goes on the spit, and the hand is empty afterwards.
+    ASSERT_TRUE(fires->GiveFromHand(*session, key, 1, at, 0).ok());
+    ASSERT_TRUE(Wait(2));
+    EXPECT_EQ(Held(1), nullptr);
+    EXPECT_EQ(fires->Find(1)->cook[0].count, 1u);
+
+    // A second one asked for the busy spit is refused, and stays in the hand.
+    ASSERT_NO_FATAL_FAILURE(take_into_hand(fish));
+    const auto before = fires->Find(1)->cook;
+    EXPECT_EQ(fires->GiveFromHand(*session, key, 1, at, 1).refusal, HearthRefusal::PlaceBusy);
+    ASSERT_TRUE(Wait(2));
+    ASSERT_NE(Held(1), nullptr);
+    EXPECT_EQ(Held(1)->type, fish);
+    EXPECT_EQ(fires->Find(1)->cook, before);
+    // A hand that is full cannot take the food back, and the fire keeps it.
+    EXPECT_EQ(fires->CollectToHand(*session, key, 1, at).refusal, HearthRefusal::HandsFull);
+    EXPECT_EQ(fires->Find(1)->cook, before);
+    // Nothing that is not on the fire's side, and nothing far from it.
+    EXPECT_EQ(fires->GiveFromHand(*session, key, 1, at + glm::vec3(5.0f, 0.0f, 0.0f), 0).refusal,
+              HearthRefusal::NoHearth);
+    EXPECT_NE(Held(1), nullptr);
+
+    // Without an explicit place it goes to the pot, which still takes half a stew.
+    ASSERT_TRUE(fires->GiveFromHand(*session, key, 1, at, 0).ok());
+    ASSERT_TRUE(Wait(2));
+    EXPECT_EQ(Held(1), nullptr);
+    EXPECT_EQ(fires->Find(1)->cook[2].count, 1u);
+
+    // The last thing put on comes back to the free hand, as the food that went on.
+    ASSERT_TRUE(fires->CollectToHand(*session, key, 1, at).ok());
+    ASSERT_TRUE(Wait(2));
+    ASSERT_NE(Held(1), nullptr);
+    EXPECT_EQ(Held(1)->type, fish);
+    EXPECT_EQ(fires->Find(1)->cook[0].count, 0u);
+    EXPECT_EQ(fires->Find(1)->cook[2].count, 1u);
+    EXPECT_TRUE(session->GetGroundObjects().objects().empty())
+        << "one fish in the hand and one on the fire: none lies about";
+}
+
+TEST_F(WorldContainersTest, ADoneDishComesIntoTheHandAsANewItem) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f, 8.0f));
+    auto* fires = session->Fires();
+    ASSERT_NE(fires, nullptr);
+    const auto key = SessionBodyKey(1);
+    const auto feet = session->BodyParticipantMotion(key);
+    ASSERT_TRUE(feet);
+    ASSERT_TRUE(fires->Place(feet->position + Luminumbra::Vec3(2.0f, 0.0f, 0.0f), 1000, 3).ok());
+    const auto at = fires->Find(1)->Position();
+    ASSERT_TRUE(
+        fires->Give(1, at, TypeOf("raw-fish"), {}, session->GetSimulationTickCount(), 0).ok());
+
+    // Heat takes 90 seconds; a saved record that has had it is the quick way to a done dish.
+    auto codec = fires->Module().components.front();
+    std::vector<Luminumbra::ComponentRecord> records;
+    const entt::registry none;
+    ASSERT_TRUE(codec.encode(fires, none, records));
+    ASSERT_EQ(records.size(), 1u);
+    constexpr std::size_t kPlaceBytes = 1 + 4 + 4 * 12;
+    const std::size_t spit = records[0].bytes.size() - luminumbra::game::kCookPlaces * kPlaceBytes;
+    const std::uint32_t units = Shipped()->Cooking()->Recipes()[0].cook_units;
+    for (int i = 0; i < 4; ++i)
+        records[0].bytes[spit + 1 + i] = static_cast<char>((units >> (8 * i)) & 0xff);
+    std::string reason;
+    ASSERT_TRUE(codec.validate(records, reason)) << reason;
+    entt::registry entities;
+    codec.decode(fires, entities, records);
+
+    ASSERT_TRUE(fires->CollectToHand(*session, key, 1, at).ok());
+    ASSERT_TRUE(Wait(2));
+    ASSERT_NE(Held(1), nullptr);
+    EXPECT_EQ(Held(1)->type, TypeOf("cooked-fish"));
+    EXPECT_GT(Held(1)->state.made_tick, 0u) << "a dish is as old as the moment it was taken";
+    EXPECT_EQ(fires->Find(1)->cook[0], Luminumbra::world::CookPlace{});
+    EXPECT_TRUE(session->GetGroundObjects().objects().empty());
 }
 
 } // namespace

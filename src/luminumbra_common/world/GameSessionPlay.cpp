@@ -65,6 +65,12 @@ bool GameSession::AdmitItemRecords(std::span<const ComponentBlock> blocks,
                     return false;
                 }
             }
+        } else if (block.id == Hearths::kComponent) {
+            for (const auto& record : block.records) {
+                if (!Hearths::Admit(record, items, tick, error)) {
+                    return false;
+                }
+            }
         } else if (block.id == ThrownItems::kComponent) {
             for (const auto& record : block.records) {
                 ThrownItem thrown;
@@ -125,6 +131,7 @@ bool GameSession::RegisterPlayModules(std::string& error, World::PropKinds prop_
     // Kept after a refusal: a part that joined still refers to it.
     m_playModules = std::make_shared<PlayModules>();
     m_playModules->props.SetKinds(std::move(prop_kinds));
+    m_playModules->hearths.SetItems(m_items);
     return m_playModules->hearths.Register(*this, error) &&
            m_playModules->danger.Register(*this, error) &&
            m_playModules->needs.Register(*this, error) &&
@@ -141,6 +148,8 @@ bool GameSession::IsPlayContent(std::string_view package) {
 
 void GameSession::SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue> items) {
     m_items = std::move(items);
+    if (m_playModules)
+        m_playModules->hearths.SetItems(m_items);
     if (m_items && m_items->Containers())
         SetContainerTables(m_items->Containers()->tables);
 }
@@ -230,6 +239,10 @@ LooseProps* GameSession::Props() const {
 std::span<const Hearth> GameSession::PlacedHearths() const {
     return m_playModules ? std::span<const Hearth>(m_playModules->hearths.All())
                          : std::span<const Hearth>();
+}
+
+Hearths* GameSession::Fires() const {
+    return m_playModules ? &m_playModules->hearths : nullptr;
 }
 
 bool GameSession::PlaceLitHearth(const glm::vec3& position,
