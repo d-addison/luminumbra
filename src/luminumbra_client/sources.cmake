@@ -50,8 +50,15 @@ set(CLIENT_AUDIO_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/audio/SoundEvents.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/SoundFileDecoder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/SoundMixer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SpeechClock.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SpeechPlayback.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SpeechSound.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/SteamAudioBackend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/ThunderPropagation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/VoiceMaskFilter.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/VoicePackStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/VoicePerformance.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/VoiceTakeChooser.cpp
 )
 
 # Rendering, audio, input and UI that need no game code. The boundary check refuses

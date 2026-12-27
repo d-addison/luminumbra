@@ -81,6 +81,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [LAN Discovery and Public Directory](@ref server-discovery) | Beacon limits, host leases and standalone directory deployment |
 | [Audio Release Policy](audio-release-policy.md) | Shipping audio defaults, `--no-audio` capture contract, and device behavior |
 | [Sound Engine](audio-sound-engine.md) | Sound events, default mix, placement, device recovery, and tests without a device |
+| [Voice Packs](audio-voice-packs.md) | Spoken-line packs: manifests, binary performance format, loudness, export and memory limit |
 | [Developer Console](developer-console.md) | Commands, bindings, and diagnostics ([UI & Input Services](@ref ui-input-services)) |
 | [Recovery & Durability](recovery-durability-qualification.md) | Crash recovery, save verification, and regional admission contracts |
 

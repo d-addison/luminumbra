@@ -1035,7 +1035,14 @@ add_library(sound_engine_test_support STATIC
     ../src/luminumbra_client/audio/SoundClips.cpp
     ../src/luminumbra_client/audio/SoundEvents.cpp
     ../src/luminumbra_client/audio/SoundFileDecoder.cpp
-    ../src/luminumbra_client/audio/SoundMixer.cpp)
+    ../src/luminumbra_client/audio/SoundMixer.cpp
+    ../src/luminumbra_client/audio/SpeechClock.cpp
+    ../src/luminumbra_client/audio/SpeechPlayback.cpp
+    ../src/luminumbra_client/audio/SpeechSound.cpp
+    ../src/luminumbra_client/audio/VoicePackStore.cpp
+    ../src/luminumbra_client/audio/VoiceMaskFilter.cpp
+    ../src/luminumbra_client/audio/VoiceTakeChooser.cpp
+    ../src/luminumbra_client/audio/VoicePerformance.cpp)
 target_include_directories(sound_engine_test_support PUBLIC
     ../include
     ../src
@@ -1190,6 +1197,23 @@ add_test(NAME SteamAudioStaging COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/audio/test_stage_steam_audio.py")
 set_tests_properties(AudioDependencyRecord AudioDependencyGate SteamAudioStaging PROPERTIES
     LABELS "audio;tools" TIMEOUT 60)
+add_test(NAME VoicePerformanceFormat COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/audio/test_voice_perf.py")
+add_test(NAME VoicePackValidator COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/audio/test_voice_pack.py")
+add_test(NAME VoicePackExport COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/audio/test_voice_export.py")
+set_tests_properties(VoicePerformanceFormat VoicePackValidator VoicePackExport PROPERTIES
+    LABELS "audio;tools" TIMEOUT 180 ENVIRONMENT "OPENBLAS_NUM_THREADS=1;OMP_NUM_THREADS=1")
+# The guard that speech code knows no name of any pack (slice 8 of #3055); the pack is made by the test.
+add_test(NAME SpeechNoNamesGuard COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/audio/test_check_speech_no_names.py")
+set_tests_properties(SpeechNoNamesGuard PROPERTIES LABELS "audio;tools" TIMEOUT 60)
+# The mask filter fit (slice 9 of #3055), on a pair made by a known transform.
+add_test(NAME VoiceMaskFit COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/audio/test_voice_mask_fit.py")
+set_tests_properties(VoiceMaskFit PROPERTIES LABELS "audio;tools" TIMEOUT 120
+    ENVIRONMENT "OPENBLAS_NUM_THREADS=1;OMP_NUM_THREADS=1")
 add_test(NAME WorldContentKitDetail COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/assets/test_asset_kit.py" --checker "$<TARGET_FILE:world_content_kit_test>"
     --processor "$<TARGET_FILE:asset_processor>")
@@ -1856,6 +1880,19 @@ add_executable(audio_output_test
 target_include_directories(audio_output_test PRIVATE ../include ../src ../src/luminumbra_client)
 target_link_libraries(audio_output_test PRIVATE gtest_main sound_engine_test_support)
 luminumbra_configure_first_party_target(audio_output_test)
+
+# Spoken-line packs: the performance reader and the memory-limited line store, on a
+# synthetic pack the tests build themselves (CPU-only, no audio device).
+add_executable(voice_pack_test
+    audio/voice_performance_test.cpp
+    audio/voice_pack_store_test.cpp
+    audio/speech_test.cpp
+    audio/voice_take_chooser_test.cpp
+    audio/voice_mask_filter_test.cpp
+)
+target_include_directories(voice_pack_test PRIVATE ../include ../src ../src/luminumbra_client)
+target_link_libraries(voice_pack_test PRIVATE gtest_main sound_engine_test_support physical_material_test_support)
+luminumbra_configure_first_party_target(voice_pack_test)
 
 # Deterministic offline/real-time HRTF binaural spatializer (CPU-only, GL-free, no audio device).
 add_executable(hrtf_spatializer_test
@@ -4906,6 +4943,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     sound_engine_test
     world_sounds_test
     audio_output_test
+    voice_pack_test
     acoustic_paths_test
     acoustic_spatializer_test
     soundscape_space_test
@@ -5126,6 +5164,7 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
     elseif(_lum_gtest_target STREQUAL voice_mix_policy_test OR
            _lum_gtest_target STREQUAL sound_engine_test OR
            _lum_gtest_target STREQUAL world_sounds_test OR
+           _lum_gtest_target STREQUAL voice_pack_test OR
            _lum_gtest_target STREQUAL thunder_propagation_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS

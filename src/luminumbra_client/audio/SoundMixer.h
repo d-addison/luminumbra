@@ -109,6 +109,14 @@ struct SoundMixerCounters {
     std::uint64_t displaced = 0;  // Rendered layers that lost their place to others.
 };
 
+// How far a sound has played. `from_audio`: the number is where the audio thread is in the
+// recording, which is what the ear hears (up to the output delay, see docs); otherwise it
+// is the control thread's estimate, used while the sound is not rendered or waits to start.
+struct SoundClock {
+    double seconds = 0.0;
+    bool from_audio = false;
+};
+
 class SoundMixer {
 public:
     explicit SoundMixer(SoundMixerConfig config);
@@ -167,6 +175,23 @@ public:
     // Layers rendered since the last update, by slot. Valid until the next one.
     [[nodiscard]] std::span<const VoiceInfo> Rendered() const noexcept;
     [[nodiscard]] std::size_t PlayingCount() const noexcept;
+    // Control thread. Empty once the handle no longer names a sound. Looks at the first layer.
+    [[nodiscard]] std::optional<SoundClock> PlayClock(SoundHandle handle) const noexcept;
+
+    // Lent recordings (see SoundClipStore::Lend), kept alive until the audio thread cannot
+    // read them. The audio thread keeps a plain pointer to a clip until it has taken a newer
+    // target in which the sound is gone, and renders one more block with the old one. So
+    // RecallClip does not free: the recording goes to a list that Update empties once
+    // the audio thread has rendered kRetireBlocks blocks past an update that no longer names
+    // it, counted in blocks the audio thread really rendered, never in time. A stalled or
+    // stopped device keeps them until the mixer is destroyed. Control thread.
+    static constexpr std::uint64_t kRetireBlocks = 3;
+    void LendClip(std::size_t index, std::shared_ptr<const SoundClip> clip);
+    void RecallClip(std::size_t index);
+    // Recalled recordings the audio thread may still read.
+    [[nodiscard]] std::size_t RetiredClips() const noexcept;
+    // Blocks the audio thread has rendered, from the start of the mixer.
+    [[nodiscard]] std::uint64_t AudioBlocks() const noexcept;
     [[nodiscard]] const SoundMixerCounters& Counters() const noexcept;
     [[nodiscard]] float DuckDb() const noexcept;
     // Lowest gain the limiter used in the last block, and the guard's reduction.

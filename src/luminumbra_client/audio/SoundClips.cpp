@@ -25,8 +25,13 @@ SoundClipStore::SoundClipStore(std::vector<std::string> paths, SoundClipDecoder 
     : m_entries(std::make_unique<Entry[]>(paths.size()))
     , m_count(paths.size())
     , m_decoder(std::move(decoder)) {
-    for (std::size_t i = 0; i < m_count; ++i)
+    for (std::size_t i = 0; i < m_count; ++i) {
         m_entries[i].path = std::move(paths[i]);
+        m_entries[i].is_lent = IsLentPath(m_entries[i].path);
+        // Failed, not pending: nothing waits for a slot that nobody has lent yet.
+        if (m_entries[i].is_lent)
+            m_entries[i].state.store(State::Failed, std::memory_order_relaxed);
+    }
     if (m_count > 0)
         m_worker = std::thread([this] { DecodeAll(m_stop); });
 }
@@ -40,6 +45,8 @@ SoundClipStore::~SoundClipStore() {
 void SoundClipStore::DecodeAll(const std::atomic<bool>& stop) {
     for (std::size_t i = 0; i < m_count && !stop.load(std::memory_order_relaxed); ++i) {
         Entry& entry = m_entries[i];
+        if (entry.is_lent)
+            continue;
         SoundClip clip;
         bool ok = false;
         try {
@@ -62,8 +69,27 @@ void SoundClipStore::DecodeAll(const std::atomic<bool>& stop) {
     }
 }
 
+void SoundClipStore::Lend(std::size_t index, const SoundClip* clip) noexcept {
+    if (index >= m_count || !m_entries[index].is_lent)
+        return;
+    Entry& entry = m_entries[index];
+    entry.lent.store(clip, std::memory_order_relaxed);
+    entry.state.store(clip ? State::Ready : State::Failed, std::memory_order_release);
+}
+
+void SoundClipStore::Recall(std::size_t index) noexcept {
+    if (index >= m_count || !m_entries[index].is_lent)
+        return;
+    Entry& entry = m_entries[index];
+    entry.state.store(State::Failed, std::memory_order_release);
+    entry.lent.store(nullptr, std::memory_order_relaxed);
+}
+
 const SoundClip* SoundClipStore::Get(std::size_t index) const noexcept {
-    return StateOf(index) == State::Ready ? &m_entries[index].clip : nullptr;
+    if (StateOf(index) != State::Ready)
+        return nullptr;
+    const Entry& entry = m_entries[index];
+    return entry.is_lent ? entry.lent.load(std::memory_order_relaxed) : &entry.clip;
 }
 
 SoundClipStore::State SoundClipStore::StateOf(std::size_t index) const noexcept {

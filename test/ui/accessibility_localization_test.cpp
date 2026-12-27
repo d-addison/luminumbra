@@ -337,6 +337,39 @@ TEST(AccessibilityModelTest, SubtitleQueueEnforcesBoundsPriorityAndExpiry) {
     EXPECT_TRUE(queue.ActiveCues().empty());
 }
 
+TEST(AccessibilityModelTest, TimedSubtitleRevealsWordsInOrderAndUntimedStaysWhole) {
+    SubtitleQueue queue;
+    // Four words, timing for three: the fourth appears together with the third.
+    ASSERT_NE(queue.PushTimed(CueCategory::Dialogue, "", "aa bb cc dd", 2.0, {0.0, 0.5, 1.0}), 0u);
+    ASSERT_NE(queue.Push(CueCategory::Dialogue, "", "aa bb cc dd", 2.0), 0u);
+    const auto shown = [&](std::size_t index) {
+        return FormatSubtitleCue(queue.ActiveCues()[index], false);
+    };
+    EXPECT_EQ(shown(0), "[Dialogue] aa");
+    EXPECT_TRUE(queue.ActiveCues()[1].word_reveal_s.empty());
+    EXPECT_EQ(shown(1), "[Dialogue] aa bb cc dd");
+
+    queue.Advance(0.6);
+    EXPECT_EQ(shown(0), "[Dialogue] aa bb");
+    queue.Advance(0.5);
+    EXPECT_EQ(shown(0), "[Dialogue] aa bb cc dd");
+    EXPECT_EQ(shown(1), "[Dialogue] aa bb cc dd");
+}
+
+TEST(AccessibilityModelTest, TimedSubtitleEndsWithItsWindowEvenWhenShorterThanTheUntimedMinimum) {
+    SubtitleQueue queue;
+    EXPECT_EQ(queue.PushTimed(CueCategory::Dialogue, "", "aa bb", 0.0, {0.0, 0.1}), 0u);
+    EXPECT_EQ(queue.PushTimed(CueCategory::Dialogue, "", "aa bb", -1.0, {0.0, 0.1}), 0u);
+    ASSERT_NE(queue.PushTimed(CueCategory::Dialogue, "", "aa bb", 0.4, {0.0, 9.0}), 0u);
+    EXPECT_DOUBLE_EQ(queue.ActiveCues()[0].duration_s, 0.4);
+    // A time past the window is pulled back into it, so the last word still shows before the end.
+    EXPECT_LE(queue.ActiveCues()[0].word_reveal_s.back(), 0.4);
+    queue.Advance(0.39);
+    ASSERT_EQ(queue.ActiveCues().size(), 1u);
+    queue.Advance(0.02);
+    EXPECT_TRUE(queue.ActiveCues().empty());
+}
+
 TEST(AccessibilityModelTest, RebindableControlsVerificationRejectsConflictsAndMissingActions) {
     std::map<std::string, int> bindings = {
         {"MoveForward", 87},
