@@ -73,8 +73,10 @@ struct PlantVisuals {
         std::uint32_t orderFirst = 0;
         std::uint32_t startFirst = GrowthMotion::kNoStream;
     };
-    // Points of new models that may be matched to the old ones in one frame.
-    static constexpr std::size_t kGrowthMatchBudget = 8000;
+    // Points of models that may be matched to the old ones in one frame. A
+    // change that does not fit in what is left waits for the next frame, and a
+    // plant with more points than this shows its new model at once.
+    static constexpr std::size_t kGrowthMatchBudget = 2000;
     std::map<std::uint64_t, Growth> growing;
     bool growthStreamsStale = false;
     struct GrowthStats {

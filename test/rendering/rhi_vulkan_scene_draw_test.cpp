@@ -1,5 +1,6 @@
 #include "rhi_vulkan_lockstep.h"
 
+#include "luminumbra_client/app/PlantGrowthMotion.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/GBufferTargets.h"
 #include "luminumbra_client/rendering/Mesh.h"
@@ -143,6 +144,88 @@ TEST_F(RhiVulkanSceneDraw, MatchesPlantsThatGrowShrinkAndSway) {
     pass.set_plants(one.vertices, one.indices, 3);
     frame();
     EXPECT_EQ(scene_draws(), 3u);
+    pass.destroy_buffers();
+}
+
+// The kernel that plays a stage change. Vulkan must write what OpenGL writes, and both
+// must write what the CPU reference says. A kernel that cannot be built or dispatched
+// on one backend leaves every plant snapping to its new model, with no other sign.
+class RhiVulkanPlantGrowth : public VulkanLockstep {};
+
+TEST_F(RhiVulkanPlantGrowth, MatchesTheReferenceAtEveryProgressAndEndsWhereTheScaleKernelPuts) {
+    namespace M = Luminumbra::Client::App::GrowthMotion;
+    ASSERT_NO_FATAL_FAILURE(compute_source("shader.plant_scale", "plant_scale.comp"));
+    ASSERT_NO_FATAL_FAILURE(compute_source("shader.plant_grow", "plant_grow.comp"));
+    buffer_tolerance = 1e-5f;
+    PlantProcgenPass pass;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_buffers();
+    ASSERT_TRUE(pass.has_growth_kernel());
+
+    // Three plants of one quad each. The middle one is not changing.
+    const std::array<glm::vec3, 3> roots{{{-1.47f, .02f, -2}, {0, .5f, -9}, {1.8f, -.3f, -3}}};
+    Branches all;
+    for (const auto& root : roots)
+        all.add(root, {.5f, .5f, .5f}, false);
+    std::vector<Luminumbra::Vec3> offsets;
+    for (std::size_t i = 0; i < all.vertices.size(); ++i)
+        offsets.push_back(all.vertices[i].pos - roots[i / 4]);
+    pass.set_plants(all.vertices, all.indices, 1, offsets);
+
+    // The first plant has start places (rounded to halves, as the client packs them). The
+    // third has none and grows out of its root.
+    const std::array<float, 8> order{0.f, .3f, .7f, 1.f, .1f, .5f, .9f, 1.f};
+    const std::array<glm::vec3, 4> starts{
+        {{.3f, -.2f, .9f}, {-.6f, .4f, .1f}, {1.1f, .7f, -.3f}, {0.f, -1.3f, .5f}}};
+    std::vector<std::uint32_t> words;
+    for (const auto& start : starts) {
+        const auto packed = M::PackStart(start);
+        words.insert(words.end(), {packed.xy, packed.zw});
+    }
+    ASSERT_TRUE(pass.set_growth_streams(order, words));
+
+    constexpr float scale = 1.4f;
+    const auto records = [&](float progress) {
+        return std::array<Rhi::PlantGrow, 2>{
+            {{0, 4, roots[0], 1.f, progress, 0, 0},
+             {8, 4, roots[2], scale, progress, 4, Rhi::PlantGrow::kNoStart}}};
+    };
+    const auto expected = [&](std::size_t vertex, float progress) {
+        const bool second = vertex >= 8;
+        const auto point = vertex - (second ? 8 : 0);
+        const auto start = second ? M::CollapsedStart(offsets[vertex])
+                                  : M::UnpackStart(M::PackStart(starts[point]));
+        return M::Pose(offsets[vertex],
+                       start,
+                       order[(second ? 4 : 0) + point],
+                       progress,
+                       roots[second ? 2 : 0],
+                       second ? scale : 1.f);
+    };
+
+    std::vector<PlantProcgenPass::Vertex> done;
+    for (const float progress : {0.f, .5f, 1.f}) {
+        const auto plants = records(progress);
+        lockstep([&] { EXPECT_TRUE(pass.grow_plants(plants)); });
+        EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+        done = pass.read_vertex_store();
+        ASSERT_GE(done.size(), all.vertices.size());
+        for (std::size_t v = 0; v < all.vertices.size(); ++v) {
+            const glm::vec3 want =
+                v >= 4 && v < 8 ? glm::vec3(all.vertices[v].pos) : expected(v, progress);
+            EXPECT_LT(glm::distance(glm::vec3(done[v].pos), want), 1e-5f)
+                << "vertex " << v << " at progress " << progress;
+        }
+    }
+
+    // The end of a change is the pose the scale kernel gives, so the next rebuild does not jump.
+    const std::array changes{Rhi::PlantScale{0, 4, roots[0], 1.f},
+                             Rhi::PlantScale{8, 4, roots[2], scale}};
+    lockstep([&] { EXPECT_TRUE(pass.scale_plants(changes, 2)); });
+    const auto scaled = pass.read_vertex_store();
+    ASSERT_GE(scaled.size(), done.size());
+    for (std::size_t v = 0; v < all.vertices.size(); ++v)
+        EXPECT_LT(glm::distance(glm::vec3(scaled[v].pos), glm::vec3(done[v].pos)), 4e-6f) << v;
     pass.destroy_buffers();
 }
 

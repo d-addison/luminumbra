@@ -59,6 +59,9 @@ public:
     std::size_t growth_stream_bytes() const {
         return m_draw.growth_stream_bytes();
     }
+    void release_growth_streams() {
+        m_draw.release_growth_streams();
+    }
     [[nodiscard]] bool grow_plants(std::span<const Rhi::PlantGrow> plants) {
         return m_draw.grow_plants(m_grow_program.handle(), plants);
     }

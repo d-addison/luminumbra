@@ -208,6 +208,8 @@ bool PlantDraw::set_growth_streams(std::span<const float> order, std::span<const
         order.size() > storage_->live_count ||
         order.size() * sizeof(float) > static_cast<std::size_t>(storage_->block_limit))
         return false;
+    if (start_words.size_bytes() > static_cast<std::size_t>(storage_->block_limit))
+        return false;
     // The kernel binds both streams, so an absent start stream is one unread place.
     constexpr std::array<u32, 2> unread{};
     const auto words = start_words.empty() ? std::span<const u32>(unread) : start_words;
@@ -223,6 +225,16 @@ std::size_t PlantDraw::growth_stream_bytes() const {
     if (!storage_ || !storage_->order_count)
         return 0;
     return storage_->order_count * sizeof(float) + storage_->start_count * 2 * sizeof(u32);
+}
+
+void PlantDraw::release_growth_streams() {
+    if (!storage_)
+        return;
+    for (auto* store : {&storage_->orders, &storage_->starts}) {
+        store->buffer.reset();
+        store->capacity = 0;
+    }
+    storage_->order_count = storage_->start_count = 0;
 }
 
 bool PlantDraw::grow_plants(ProgramHandle program, std::span<const PlantGrow> plants) {

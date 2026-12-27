@@ -28,33 +28,37 @@ void PlantProcgenPass::init_shader(const std::filesystem::path& root_path) {
 
     m_scale_program.reset();
     m_grow_program.reset();
-    // Each kernel is optional: without it the plants are composed on the CPU.
-    const auto compile = [&](const char* file, const char* label, Rhi::ComputeLayout layout) {
-        Filesystem::ContentInput input(root_path / "res/shaders" / file);
-        if (!input) {
-            LUMINUMBRA_CORE_WARN("Missing {} kernel, using CPU composition", label);
-            return Rhi::Program{};
-        }
-        std::ostringstream source;
-        source << input.rdbuf();
-        auto result = CreateCachedComputeProgram(source.str());
-        layout.name = label;
-        if (!result.program || !Rhi::prepare_compute(result.program.handle(), std::move(layout))) {
-            LUMINUMBRA_CORE_WARN(
-                "{} kernel unavailable, using CPU composition: {}", label, result.log);
-            return Rhi::Program{};
-        }
-        result.program.label(std::string("shader.") + label);
-        return std::move(result.program);
-    };
+    // Each kernel is optional. Without the scale kernel the plants are composed on
+    // the CPU; without the growth kernel a stage change shows at once.
+    const auto compile =
+        [&](const char* file, const char* label, const char* without, Rhi::ComputeLayout layout) {
+            Filesystem::ContentInput input(root_path / "res/shaders" / file);
+            if (!input) {
+                LUMINUMBRA_CORE_WARN("Missing {} kernel, {}", label, without);
+                return Rhi::Program{};
+            }
+            std::ostringstream source;
+            source << input.rdbuf();
+            auto result = CreateCachedComputeProgram(source.str());
+            layout.name = label;
+            if (!result.program ||
+                !Rhi::prepare_compute(result.program.handle(), std::move(layout))) {
+                LUMINUMBRA_CORE_WARN("{} kernel unavailable, {}: {}", label, without, result.log);
+                return Rhi::Program{};
+            }
+            result.program.label(std::string("shader.") + label);
+            return std::move(result.program);
+        };
     m_scale_program = compile("plant_scale.comp",
                               "plant_scale",
+                              "using CPU composition",
                               {.buffers = {{0, Rhi::Access::Read, sizeof(Vec3)},
                                            {1, Rhi::Access::Read, sizeof(Rhi::PlantScale)},
                                            {2, Rhi::Access::Write, sizeof(Vertex)}},
                                .constants = {{"u_liveBase", Rhi::ValueType::Uint}}});
     m_grow_program = compile("plant_grow.comp",
                              "plant_grow",
+                             "stage changes show at once",
                              {.buffers = {{0, Rhi::Access::Read, sizeof(Vec3)},
                                           {1, Rhi::Access::Read, sizeof(Rhi::PlantGrow)},
                                           {2, Rhi::Access::Write, sizeof(Vertex)},

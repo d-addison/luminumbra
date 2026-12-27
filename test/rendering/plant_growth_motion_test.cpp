@@ -288,6 +288,7 @@ TEST_F(PlantGrowthTest, AStageChangeGrowsFromTheShownModelToTheExactFinalPose) {
     ASSERT_NO_FATAL_FAILURE(Frame(1.f, &nearby));
     EXPECT_EQ(state.live.growthStats.dispatchedPlants, 0u);
     EXPECT_EQ(state.live.growthStats.streamBytes, 0u);
+    EXPECT_EQ(pass.growth_stream_bytes(), 0u); // the streams of a finished change are freed
 }
 
 TEST_F(PlantGrowthTest, AFieldAtRestNeverUploadsOrDispatchesAnyGrowthData) {
@@ -356,13 +357,16 @@ TEST_F(PlantGrowthTest, ASecondChangeStartsFromTheModelThatIsShownMidGrowth) {
     }
 }
 
-TEST_F(PlantGrowthTest, AFrameThatChangesManyPlantsPlaysOnlyWhatTheMatchBudgetAllows) {
+TEST_F(PlantGrowthTest, ManyChangesInOneFrameSpreadOverFramesAndAllOfThemPlay) {
+    using Luminumbra::Client::App::PlantVisuals;
     // One plant first, to learn what the new model costs.
     Plant(registry, "annual", C::PlantStage::Fruiting);
     ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
     const auto points = state.live.applied.begin()->second.vertices.size();
     ASSERT_GT(points, 0u);
-    const auto count = Luminumbra::Client::App::PlantVisuals::kGrowthMatchBudget / points + 3;
+    // A plant above the frame budget shows at once and never plays.
+    ASSERT_LE(points, PlantVisuals::kGrowthMatchBudget);
+    const auto count = PlantVisuals::kGrowthMatchBudget / points + 3;
     ASSERT_LT(count, 200u);
     std::vector<entt::entity> plants;
     for (std::size_t i = 1; i < count; ++i) {
@@ -375,9 +379,29 @@ TEST_F(PlantGrowthTest, AFrameThatChangesManyPlantsPlaysOnlyWhatTheMatchBudgetAl
     for (const auto plant : plants)
         registry.get<C::PlantGrowthComponent>(plant).stage =
             static_cast<std::uint8_t>(C::PlantStage::Fruiting);
-    ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
-    EXPECT_GE(state.live.growing.size(), 1u);
-    EXPECT_LT(state.live.growing.size(), plants.size()); // the rest took their model at once
+    const auto waiting = [&] {
+        std::size_t result = 0;
+        for (const auto& [id, mesh] : state.live.applied)
+            result += (mesh.stageKey & 0xFFu) == static_cast<unsigned>(C::PlantStage::Mature);
+        return result;
+    };
+    std::size_t before = 0;
+    int frames = 0;
+    while (state.live.growing.size() < plants.size() && frames < 100) {
+        ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
+        const auto now = state.live.growing.size();
+        // A frame matches no more than the budget, and a frame always moves on.
+        EXPECT_LE((now - before) * points, PlantVisuals::kGrowthMatchBudget) << frames;
+        EXPECT_GT(now, before) << "the queue stalled at frame " << frames;
+        if (frames++ == 0) {
+            EXPECT_LT(now, plants.size());             // some had to wait ...
+            EXPECT_EQ(waiting(), plants.size() - now); // ... and still show their old model
+        }
+        before = now;
+    }
+    EXPECT_EQ(state.live.growing.size(), plants.size());
+    EXPECT_EQ(waiting(), 0u);
+    EXPECT_GE(frames, 2);
     EXPECT_EQ(state.live.growthStats.dispatchedPlants, state.live.growing.size());
 }
 
@@ -389,16 +413,31 @@ TEST_F(PlantGrowthTest, AgeAndDeathChangeTheLifeStageAndWildPlantsStayAtTheCap) 
     ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
     EXPECT_TRUE(state.live.growing.empty());
     const auto young = state.live.applied.begin()->second.stageKey;
+    const auto colours = [&] {
+        std::vector<glm::vec3> result;
+        for (const auto& vertex : state.live.applied.begin()->second.vertices)
+            result.push_back(vertex.color);
+        return result;
+    };
+    const auto adultColours = colours();
     mortal.age_ticks = 800; // past three quarters of the span
     ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
     EXPECT_NE(state.live.applied.begin()->second.stageKey, young);
-    EXPECT_EQ(state.live.growing.size(), 1u);
     EXPECT_EQ(state.live.applied.begin()->second.stageKey >> 8,
               static_cast<unsigned>(F::LifeStage::Old));
+    // A generated plant keeps its points when it turns old or dies and only
+    // changes colour. There is nothing to move, so nothing plays.
+    EXPECT_NE(colours(), adultColours);
+    EXPECT_TRUE(state.live.growing.empty());
+    EXPECT_EQ(state.live.growthStats.dispatchedPlants, 0u);
+    EXPECT_EQ(pass.growth_stream_bytes(), 0u);
+    const auto oldColours = colours();
     mortal.dead = 1;
     ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
     EXPECT_EQ(state.live.applied.begin()->second.stageKey >> 8,
               static_cast<unsigned>(F::LifeStage::Dead));
+    EXPECT_NE(colours(), oldColours);
+    EXPECT_TRUE(state.live.growing.empty());
 
     // A wild plant that carries only a crop clock never gets past the cap.
     entt::registry wild;
@@ -414,6 +453,63 @@ TEST_F(PlantGrowthTest, AgeAndDeathChangeTheLifeStageAndWildPlantsStayAtTheCap) 
               1u);
     EXPECT_EQ(other.live.applied.begin()->second.stageKey >> 8,
               static_cast<unsigned>(F::LifeStage::Adult));
+}
+
+TEST_F(PlantGrowthTest, AColourChangeDuringGrowthLeavesTheGrowthRunning) {
+    const auto plant = Plant(registry, "annual", C::PlantStage::Sprout);
+    auto& mortal = registry.emplace<C::MortalComponent>(plant);
+    mortal.lifespan_ticks = 1000;
+    mortal.age_ticks = 100;
+    ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
+    registry.get<C::PlantGrowthComponent>(plant).stage =
+        static_cast<std::uint8_t>(C::PlantStage::Mature);
+    ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
+    ASSERT_NO_FATAL_FAILURE(Frame(2.f, &nearby));
+    ASSERT_EQ(state.live.growing.size(), 1u);
+    const auto progress = state.live.growing.begin()->second.progress;
+    const auto order = state.live.growing.begin()->second.order;
+    ASSERT_GT(progress, 0.f);
+    ASSERT_LT(progress, 1.f);
+
+    mortal.age_ticks = 800; // turns old: the points stay, the colours change
+    ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
+    EXPECT_EQ(state.live.applied.begin()->second.stageKey >> 8,
+              static_cast<unsigned>(F::LifeStage::Old));
+    ASSERT_EQ(state.live.growing.size(), 1u);
+    EXPECT_EQ(state.live.growing.begin()->second.progress, progress); // not restarted
+    EXPECT_EQ(state.live.growing.begin()->second.order, order);
+}
+
+TEST_F(PlantGrowthTest, AGrowthGoesOnWhenAnotherPlantAppearsAndTheBatchIsRebuilt) {
+    const auto plant = Plant(registry, "annual", C::PlantStage::Sprout);
+    ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
+    registry.get<C::PlantGrowthComponent>(plant).stage =
+        static_cast<std::uint8_t>(C::PlantStage::Mature);
+    ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
+    ASSERT_EQ(state.live.growing.size(), 1u);
+    const auto id = state.live.growing.begin()->first;
+    // A plant at rest arrives, so the whole batch is uploaded again while the growth plays.
+    const auto other = Plant(registry, "annual", C::PlantStage::Mature);
+    registry.get<C::TransformComponent>(other).position = {9, 0, 0};
+    ASSERT_NO_FATAL_FAILURE(Frame(1.f, &nearby));
+    ASSERT_EQ(state.live.applied.size(), 2u);
+    ASSERT_EQ(state.live.growing.size(), 1u);
+    EXPECT_EQ(state.live.growthStats.dispatchedPlants, 1u);
+    const auto& growth = state.live.growing.at(id);
+    const auto& mesh = state.live.applied.at(id);
+    const auto store = pass.read_vertex_store();
+    // The live plants follow the scatter points. `first` counts in the live part.
+    const auto base = state.scatter.vertices.size();
+    ASSERT_GE(store.size(), base + mesh.first + mesh.vertices.size());
+    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+        const auto expect = M::Pose(mesh.vertices[i].pos,
+                                    M::UnpackStart(growth.start[i]),
+                                    growth.order[i],
+                                    growth.progress,
+                                    mesh.root,
+                                    mesh.scale);
+        EXPECT_LT(glm::distance(store[base + mesh.first + i].pos, expect), 1e-4f) << i;
+    }
 }
 
 // Three stage models for a part, each a fan whose height tells them apart.
@@ -466,9 +562,10 @@ TEST_F(PlantGrowthTest, AuthoredStageModelsFollowTheLifeStageWithoutTheGrowthSca
     mortal.age_ticks = 800;
     ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
     ASSERT_EQ(state.live.growing.size(), 1u);
-    // The authored order of the old model is what the plan uses.
+    // Turning old withers: the point that grew last leaves first, by the authored
+    // order of the model that was drawn.
     ASSERT_TRUE(state.live.applied.begin()->second.growthOrder);
-    EXPECT_EQ(state.live.growing.begin()->second.order, (std::vector<float>{0.f, 0.f, 1.f}));
+    EXPECT_EQ(state.live.growing.begin()->second.order, (std::vector<float>{1.f, 1.f, 0.f}));
     int frames = 0;
     while (!state.live.growing.empty() && frames++ < 60)
         ASSERT_NO_FATAL_FAILURE(Frame(1.f, &nearby));
@@ -481,6 +578,13 @@ TEST_F(PlantGrowthTest, AuthoredStageModelsFollowTheLifeStageWithoutTheGrowthSca
     while (!state.live.growing.empty() && frames++ < 60)
         ASSERT_NO_FATAL_FAILURE(Frame(1.f, &nearby));
     EXPECT_NEAR(height(), authored.height[4] * unit, 1e-4f);
+
+    // A plant that recovers from dead grows again, in the order of its own model.
+    mortal.dead = 0;
+    mortal.age_ticks = 100;
+    ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
+    ASSERT_EQ(state.live.growing.size(), 1u);
+    EXPECT_EQ(state.live.growing.begin()->second.order, (std::vector<float>{0.f, 0.f, 1.f}));
 }
 
 TEST_F(PlantGrowthTest, AStageManifestWithAMissingOrUnknownStageIsRefusedWhole) {

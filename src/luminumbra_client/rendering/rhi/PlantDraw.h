@@ -65,6 +65,9 @@ public:
                                           std::span<const u32> start_words);
     // Bytes held by the growth streams and the records, zero for a field at rest.
     std::size_t growth_stream_bytes() const;
+    // Frees both streams once no plant is changing, so a burst of changes does
+    // not leave its high-water memory behind.
+    void release_growth_streams();
     [[nodiscard]] bool grow_plants(ProgramHandle, std::span<const PlantGrow>);
     u64 signature() const {
         return signature_;

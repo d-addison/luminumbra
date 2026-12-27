@@ -435,47 +435,88 @@ struct GrowthContext {
     float dt = -1.f;
     const glm::vec3* camera = nullptr;
     bool kernel = false;
-    // Points left to match this frame. The match costs about a millisecond for
-    // two thousand points, so a frame that changes many plants plays only some.
+    // Points left to match this frame. A standalone host check measured 1.1 ms
+    // for 2000 points and 6.5 ms for 8000 (not in the game, not for every plant
+    // size). The frame budget keeps the main-thread cost near the first figure.
+    // A plant that does not fit in what is left waits for the next frame.
     mutable std::size_t* budget = nullptr;
+};
+
+// Whether the new model has the same points as the one drawn, so a change of
+// stage has nothing to move. A colour change alone is not growth.
+bool SamePoints(const PlantVisuals::LiveMesh& old, const PlantVisuals::LiveMesh& next) {
+    constexpr float kSame = 1e-4f; // metres
+    if (old.vertices.size() != next.vertices.size())
+        return false;
+    for (std::size_t i = 0; i < old.vertices.size(); ++i) {
+        const auto from = old.vertices[i].pos * old.scale + old.root;
+        const auto to = next.vertices[i].pos * next.scale + next.root;
+        if (glm::dot(from - to, from - to) > kSame * kSame)
+            return false;
+    }
+    return true;
+}
+
+// A change that withers: an earlier simulation stage (a harvest), or the same
+// stage turned old or dead. The simulation stage decides first; the life stage
+// only breaks a tie, and a plant that recovers from old or dead grows again.
+bool Withers(std::uint16_t from, std::uint16_t to) {
+    const auto simFrom = from & 0xFFu, simTo = to & 0xFFu;
+    if (simFrom != simTo)
+        return simTo < simFrom;
+    return (to >> 8) > (from >> 8);
+}
+
+enum class GrowthStart {
+    Settled,
+    Wait
 };
 
 // Starts, keeps or ends the growth of one plant whose model is replaced. The
 // pose on screen (the old model, or its growth in progress) is where the new
-// model's points start, so a stage change never jumps.
-void BeginGrowth(PlantVisuals& visuals,
-                 const PlantSnapshot& plant,
-                 const PlantVisuals::LiveMesh& old,
-                 const PlantVisuals::LiveMesh& next,
-                 const GrowthContext& context) {
+// model's points start, so a stage change never jumps. `Wait` means the plant
+// should be tried again next frame, with the old model still in place.
+GrowthStart BeginGrowth(PlantVisuals& visuals,
+                        const PlantSnapshot& plant,
+                        const PlantVisuals::LiveMesh& old,
+                        const PlantVisuals::LiveMesh& next,
+                        const GrowthContext& context) {
     namespace M = GrowthMotion;
     auto& growing = visuals.growing;
     const auto current = growing.find(plant.id);
     const bool had = current != growing.end();
     const bool sameModel = had && current->second.order.size() == next.vertices.size();
-    if (old.stageKey == next.stageKey) {
-        // A rebake for another reason keeps the change going if the points still match.
-        if (had && !sameModel) {
-            growing.erase(current);
-            visuals.growthStreamsStale = true;
-        }
-        return;
-    }
-    const bool near = context.camera && glm::distance(*context.camera, plant.position) <=
-                                            visuals.lifeStages.animateWithinMetres;
-    const bool room = had || growing.size() < Rendering::Rhi::PlantDraw::kMaxChanges;
-    const bool affordable = context.budget && next.vertices.size() <= *context.budget;
-    const bool eligible = context.dt >= 0.f && context.kernel && near && room && affordable &&
-                          !old.vertices.empty() && !next.vertices.empty() &&
-                          (!had || current->second.order.size() == old.vertices.size());
-    if (!eligible) {
+    const auto stop = [&] {
         if (had) {
             growing.erase(current);
             visuals.growthStreamsStale = true;
         }
-        return;
-    }
-    *context.budget -= next.vertices.size();
+        return GrowthStart::Settled;
+    };
+    if (old.stageKey == next.stageKey)
+        // A rebake for another reason keeps the change going if the points still match.
+        return sameModel || !had ? GrowthStart::Settled : stop();
+    // The points are the same and only the colours differ: nothing to move. A
+    // change that is already playing goes on towards the same points.
+    if (SamePoints(old, next))
+        return sameModel || !had ? GrowthStart::Settled : stop();
+    const bool near = context.camera && glm::distance(*context.camera, plant.position) <=
+                                            visuals.lifeStages.animateWithinMetres;
+    const bool room = had || growing.size() < Rendering::Rhi::PlantDraw::kMaxChanges;
+    const bool eligible = context.dt >= 0.f && context.kernel && near && room && context.budget &&
+                          !old.vertices.empty() && !next.vertices.empty() &&
+                          (!had || current->second.order.size() == old.vertices.size());
+    if (!eligible)
+        return stop();
+    // The match costs by the larger of the two models. A plant larger than a
+    // whole frame's budget would never fit, so it shows at once. One that fits
+    // a fresh frame but not what is left waits.
+    const auto cost = std::max(old.vertices.size(), next.vertices.size());
+    if (cost > PlantVisuals::kGrowthMatchBudget)
+        return stop();
+    if (cost > *context.budget)
+        return GrowthStart::Wait;
+    *context.budget -= cost;
     const auto* before = had ? &current->second : nullptr;
     const auto count = old.vertices.size();
     std::vector<glm::vec3> pose(count), local(count);
@@ -507,7 +548,7 @@ void BeginGrowth(PlantVisuals& visuals,
                               outgoingOrder,
                               incoming,
                               next.growthOrder ? *next.growthOrder : none,
-                              next.stageKey < old.stageKey,
+                              Withers(old.stageKey, next.stageKey),
                               next.scale);
     PlantVisuals::Growth growth;
     growth.order = std::move(plan.order);
@@ -516,6 +557,7 @@ void BeginGrowth(PlantVisuals& visuals,
     growth.seconds = visuals.lifeStages.growSeconds[life];
     growing.insert_or_assign(plant.id, std::move(growth));
     visuals.growthStreamsStale = true;
+    return GrowthStart::Settled;
 }
 
 // Merge in stable order, resuming at the first deferred ID. Reconcile against
@@ -561,8 +603,13 @@ void ApplyChanges(PlantVisuals& visuals,
                         mesh.scale};
                 } else {
                     auto next = Bake(*plant, shape);
-                    if (exists)
-                        BeginGrowth(visuals, *plant, current->second, next, growth);
+                    if (exists && BeginGrowth(visuals, *plant, current->second, next, growth) ==
+                                      GrowthStart::Wait) {
+                        // The old model stays up. This plant is the first one
+                        // of the next frame, which has the whole budget.
+                        visuals.nextId = plant->id;
+                        return false;
+                    }
                     applied.insert_or_assign(current, plant->id, std::move(next));
                     changes.rebuild = true;
                 }
@@ -646,6 +693,9 @@ void StepGrowth(ProcgenPlantState& state, PlantProcgenPass& pass, float dt) {
     stats.dispatchedPlants = 0;
     if (visuals.growing.empty()) {
         stats = {};
+        // The streams of a change that is over give their memory back.
+        if (pass.growth_stream_bytes())
+            pass.release_growth_streams();
         return;
     }
     // A failed upload or dispatch leaves the final pose that the batch already
