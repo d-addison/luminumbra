@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
@@ -86,6 +87,30 @@ protected:
     [[nodiscard]] fs::path Embers(const char* file) const {
         return m_root / "a_embers" / file;
     }
+    // Adds a folder with a package that holds one component and, if asked, scripts. The
+    // folder name sorts as given, and "dependencies" is the text inside the manifest list.
+    void AddPackage(const std::string& folder,
+                    const std::string& id,
+                    const std::string& tier,
+                    const std::string& dependencies = "") const {
+        const fs::path root = m_root / folder;
+        fs::create_directories(root / "components");
+        WriteText(root / "mod.json",
+                  R"({"schema": "luminumbra.mod.manifest.v1", "id": ")" + id +
+                      R"(", "version": "1.0.0", "tier": ")" + tier + R"(", "dependencies": [)" +
+                      dependencies + "]}");
+        WriteText(root / "components/data.json",
+                  R"({"schema": "luminumbra.component.v1", "id": ")" + id +
+                      R"(", "version": 1, "required": true, "max_entities": 8, "fields": [)"
+                      R"({"name": "level", "type": "integer", "min": 0, "max": 100, )"
+                      R"("default": 5}]})");
+        WriteText(root / "scripts.json",
+                  R"({"schema": "luminumbra.script_package.v1", )"
+                  R"("components": ["components/data.json"], "scripts": []})");
+    }
+    [[nodiscard]] fs::path Package(const char* folder, const char* file) const {
+        return m_root / folder / file;
+    }
     [[nodiscard]] std::string Refusal() const {
         std::string error;
         EXPECT_FALSE(ScriptPackages::Load(m_root, error).has_value());
@@ -141,7 +166,7 @@ ScriptPackageSource LargePackage(const std::string& id, std::size_t entities) {
     ScriptPackageSource source;
     source.manifest.id = id;
     source.manifest.version = "1.0.0";
-    source.manifest.tier = luminumbra::mods::ModTier::SimScript;
+    source.manifest.tier = luminumbra::mods::ModTier::SimData;
     if (component) {
         source.package.components.push_back(std::move(*component));
     }
@@ -251,7 +276,8 @@ TEST_F(ScriptPackagesTest, BadFilesAreRefusedByName) {
         {"scripts/cool.luau", "local M = {}", "local M = {", "scripts/cool.luau"},
         {"components/ember.json", "\"max_entities\": 64", "\"max_entities\": 0", "max_entities"},
         {"mod.json", "\"tier\"", "\"tiers\"", "mod.json"},
-        {"mod.json", "sim_script", "sim_data", "sim_script"},
+        {"mod.json", "sim_script", "sim_data", "cannot hold scripts"},
+        {"mod.json", "sim_script", "sim_native", "sim_script or sim_data"},
         {"mod.json", "^1.0.0", "^2.0.0", "test.breeze"},
     };
     for (const Case& test : cases) {
@@ -268,6 +294,137 @@ TEST_F(ScriptPackagesTest, BadFilesAreRefusedByName) {
     Reset();
     fs::remove(Embers("mod.json"));
     ExpectRefusal("a_embers", "no file 'mod.json'");
+}
+
+TEST_F(ScriptPackagesTest, ADataPackageIsAdmittedAndLoadsAfterWhatItNeeds) {
+    AddPackage("c_data", "test.data", "sim_data");
+    AddPackage(
+        "a_first", "test.data.first", "sim_data", R"({"id": "test.data", "version": "^1.0.0"})");
+    const auto packages = Load(m_root);
+    ASSERT_EQ(packages.modules().size(), 4u);
+    std::vector<std::string> order;
+    for (const auto& module : packages.modules()) {
+        order.push_back(module->id());
+    }
+    const auto at = [&](const char* id) {
+        return std::find(order.begin(), order.end(), id) - order.begin();
+    };
+    EXPECT_LT(at("test.data"), at("test.data.first"));
+    EXPECT_LT(at("test.breeze"), at("test.embers"));
+
+    // It only adds its component: no script task, so no failure counter either.
+    for (const auto& module : packages.modules()) {
+        if (module->id() == "test.data") {
+            EXPECT_EQ(module->component_ids(), (std::vector<std::string>{"test.data"}));
+        }
+    }
+    std::string error;
+    GameSession session;
+    ASSERT_TRUE(RegisterScriptPackages(session, packages, error)) << error;
+    EXPECT_EQ(session.PackageIdentities(), packages.identities());
+    EXPECT_EQ(session.PackageIdentities().size(), 4u);
+    for (const auto& module : packages.modules()) {
+        if (module->id() == "test.data") {
+            ASSERT_TRUE(module->Component("test.data")->Add(3));
+            EXPECT_EQ(module->Component("test.data")->rows().at(3)[0], 5);
+        }
+    }
+    ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+}
+
+TEST_F(ScriptPackagesTest, ADataPackageHashCoversItsMeaning) {
+    AddPackage("c_data", "test.data", "sim_data");
+    const auto hash = [&] {
+        const auto packages = Load(m_root);
+        for (const auto& module : packages.modules()) {
+            if (module->id() == "test.data") {
+                return module->content_hash();
+            }
+        }
+        return std::string();
+    };
+    const std::string original = hash();
+    ASSERT_EQ(original.size(), 64u);
+    Replace(Package("c_data", "components/data.json"), "{\"schema\"", "{ \"schema\"");
+    EXPECT_EQ(hash(), original);
+    Replace(Package("c_data", "components/data.json"), "\"default\": 5", "\"default\": 6");
+    EXPECT_NE(hash(), original);
+}
+
+TEST_F(ScriptPackagesTest, ATierIsRefusedThatDoesNotFitWhatThePackageHolds) {
+    // Scripts need sim_script, and sim_script needs at least one script.
+    AddPackage("c_data", "test.data", "sim_data");
+    WriteText(Package("c_data", "scripts.json"), ReadText(Package("b_breeze", "scripts.json")));
+    fs::copy(m_root / "b_breeze/scripts", m_root / "c_data/scripts", fs::copy_options::recursive);
+    Replace(Package("c_data", "scripts.json"), "components/breeze.json", "components/data.json");
+    ExpectRefusal("test.data", "cannot hold scripts");
+
+    Reset();
+    AddPackage("c_data", "test.data", "sim_script");
+    ExpectRefusal("test.data", "must hold at least one script");
+
+    for (const char* tier : {"sim_native", "client_cosmetic", "client_native"}) {
+        Reset();
+        AddPackage("c_data", "test.data", tier);
+        SCOPED_TRACE(tier);
+        ExpectRefusal("test.data", "sim_script or sim_data");
+    }
+}
+
+TEST_F(ScriptPackagesTest, ADataPackageCannotNeedAPackageThatRunsScripts) {
+    AddPackage("c_data", "test.data", "sim_data", R"({"id": "test.breeze", "version": "^1.0.0"})");
+    ExpectRefusal("test.data", "cannot depend on package 'test.breeze'");
+
+    // A script package may need a data package.
+    Reset();
+    AddPackage("c_data", "test.data", "sim_data");
+    Replace(Embers("mod.json"),
+            "\"dependencies\": [",
+            "\"dependencies\": [{\"id\": \"test.data\", \"version\": \"^1.0.0\"}, ");
+    EXPECT_EQ(Load(m_root).modules().size(), 3u);
+}
+
+TEST_F(ScriptPackagesTest, ADataPackageGetsTheSameChecksAsAScriptPackage) {
+    struct Case {
+        const char* file;
+        const char* from;
+        const char* to;
+        const char* reason;
+    };
+    const Case cases[] = {
+        {"scripts.json", "script_package.v1", "script_package.v2", "'schema' must be"},
+        {"scripts.json", "\"components\"", "\"extra\": 1, \"components\"", "extra"},
+        {"scripts.json",
+         "components/data.json",
+         "../a_embers/components/ember.json",
+         "not a plain path"},
+        {"scripts.json",
+         "components/data.json",
+         "components/none.json",
+         "no file 'components/none.json'"},
+        {"components/data.json", "\"max_entities\": 8", "\"max_entities\": 0", "max_entities"},
+        {"mod.json", "\"tier\"", "\"tiers\"", "mod.json"},
+    };
+    for (const Case& test : cases) {
+        Reset();
+        AddPackage("c_data", "test.data", "sim_data");
+        Replace(Package("c_data", test.file), test.from, test.to);
+        SCOPED_TRACE(test.to);
+        ExpectRefusal("data", test.reason);
+    }
+
+    // A component id that another package owns.
+    Reset();
+    AddPackage("c_data", "test.data", "sim_data");
+    Replace(Package("c_data", "components/data.json"),
+            "\"id\": \"test.data\"",
+            "\"id\": \"test.breeze\"");
+    ExpectRefusal("test.data", "already declares");
+
+    // The same id as another package.
+    Reset();
+    AddPackage("c_data", "test.breeze", "sim_data");
+    ExpectRefusal("test.breeze", "");
 }
 
 TEST_F(ScriptPackagesTest, ALinkCannotLeadOutOfThePackage) {

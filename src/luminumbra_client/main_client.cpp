@@ -95,7 +95,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "input/GamepadGate.h"
 #include "input/GlfwGamepadBackend.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h" // species metadata for interactive spawning
-#include "luminumbra_common/ai/EcologyTuningConfig.h"     //  resolve sim.ecology brain tuning
 #include "luminumbra_common/ai/SimTuningConfig.h" // full-control: resolve per-system creature tuning
 #include "luminumbra_common/animation/AnimationRuntime.h" // skinned skeleton/clip loaders for ambient wildlife
 #include "luminumbra_common/components/AlarmComponents.h"      // herd-alarm collective flee
@@ -128,11 +127,9 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/simulation/RegionObservation.h"
 #include "luminumbra_common/systems/AetherFieldSystem.h" // Aether-field sampling.
-#include "luminumbra_common/systems/CreatureProcgen.h" // genome -> body-proportion build (procedural silhouette)
 #include "luminumbra_common/systems/FarmingSystem.h" //  MakePlantFromSpecies + SpeciesRegistry
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/PlantGrowthSystem.h" //  phenotype/genome
-#include "luminumbra_common/systems/PlantProcgen.h"      //  procedural plant geometry (render-only)
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
