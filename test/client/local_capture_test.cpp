@@ -1,4 +1,5 @@
 #include "../support/ActiveRegionAcceptanceWorld.h"
+#include "core/EngineVersion.h"
 #include "core/Environment.h"
 #include "core/ModuleRegistry.h"
 #include "core/NvmlSampler.h"
@@ -313,24 +314,27 @@ TEST(InspectionAuthority, OffOpenAndRecordingMatchAtEachSimulationBoundary) {
         DeveloperConsole console;
         luminumbra::core::InspectorPanelHandle panel;
         int draws = 0;
-        if (mode) {
-            const auto registered = RegisterPerfHudInspector(console.Inspectors());
-            if (!registered)
-                FAIL() << "The performance panel was not registered.";
-            panel = *registered;
-            WidgetDef widget;
-            widget.id = "perf.hud";
-            widget.default_visible = true;
-            widget.draw = [&](DeveloperFrameAdapter&) {
-                const auto copy =
-                    console.Inspectors().Read(panel, static_cast<std::uint64_t>(draws + 1));
-                ASSERT_TRUE(copy);
-                EXPECT_EQ(copy->metrics.front().age_frames, 0u);
-                ++draws;
-            };
-            console.Initialize({}, {widget});
-            console.SetOpen(true);
-        }
+        // Every mode builds the same console and widget. A closed console still draws its
+        // passive overlays each frame, so that is the path the closed measurement runs.
+        const Presentation presentation =
+            mode ? Presentation::ConsolePanel : Presentation::PassiveOverlay;
+        const auto registered = RegisterPerfHudInspector(console.Inspectors());
+        if (!registered)
+            FAIL() << "The performance panel was not registered.";
+        panel = *registered;
+        WidgetDef widget;
+        widget.id = "perf.hud";
+        widget.default_visible = true;
+        widget.presentation = presentation;
+        widget.draw = [&](DeveloperFrameAdapter&) {
+            const auto copy =
+                console.Inspectors().Read(panel, static_cast<std::uint64_t>(draws + 1));
+            ASSERT_TRUE(copy);
+            EXPECT_EQ(copy->metrics.front().age_frames, 0u);
+            ++draws;
+        };
+        console.Initialize({}, {widget});
+        console.SetOpen(mode != 0);
         const auto initial = SessionWorldHash(session);
         Luminumbra::TestSupport::ClockTestPlant(session.GetRegistry(), {8, 20, 8});
         for (std::uint64_t tick = 1; tick <= static_cast<std::uint64_t>(ticks); ++tick) {
@@ -348,20 +352,20 @@ TEST(InspectionAuthority, OffOpenAndRecordingMatchAtEachSimulationBoundary) {
             const auto path = (directory ? fs::path(*directory) : world.path()) /
                               ("frame-" + std::to_string(tick));
             const auto tools = Clock::now();
-            if (mode) {
+            {
                 ASSERT_TRUE(
                     PublishPerfHudInspector(console.Inspectors(), panel, {0.02, {}, {}, tick}));
                 DeveloperFrameAdapter adapter;
-                console.Widgets().DrawVisible(adapter, Presentation::ConsolePanel);
+                console.Widgets().DrawVisible(adapter, presentation);
                 if (mode == 2) {
                     auto frame = Frame();
                     frame.hud = console.Inspectors().Read(panel, tick);
                     ASSERT_TRUE(console.PublishCaptureContext(
                         "game", std::to_string(session.GetSimulationTickCount())));
                     LocalCapture capture;
+                    // The program's own build revision, the one a production capture carries.
                     if (directory)
-                        frame.revision =
-                            Luminumbra::Core::ReadEnvironment("LUMINUMBRA_CANDIDATE").value_or("");
+                        frame.revision = std::string(luminumbra::core::GetEngineGitSha());
                     ASSERT_TRUE(capture.Begin(path, BundleMode::Private));
                     ASSERT_TRUE(capture.Finish(frame, console).success);
                 }
@@ -381,7 +385,7 @@ TEST(InspectionAuthority, OffOpenAndRecordingMatchAtEachSimulationBoundary) {
                 expected.push_back(before);
             }
         }
-        EXPECT_EQ(draws, mode ? ticks : 0);
+        EXPECT_EQ(draws, ticks);
         console.Shutdown();
     }
 }

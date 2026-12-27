@@ -1,3 +1,13 @@
+# Records, beside a program just linked, its hash and the revision it was built at. The
+# measurements in tools/qualify refuse a program whose stamp is not the requested revision.
+set(_luminumbra_link_stamp_script "${CMAKE_CURRENT_LIST_DIR}/performance_link_stamp.cmake")
+function(luminumbra_stamp_performance_executable target)
+  add_custom_command(TARGET ${target} POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" "-DEXECUTABLE=$<TARGET_FILE:${target}>" "-DTARGET=${target}"
+            "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}" -P "${_luminumbra_link_stamp_script}"
+    VERBATIM)
+endfunction()
+
 if(NOT CMAKE_CXX_COMPILER_ID OR NOT CMAKE_CXX_COMPILER_VERSION)
   return()
 endif()

@@ -15,6 +15,18 @@
                   "--artifact", "{artifact}"]}
       ]
     },
+    "session-host-planted": {
+      "description": "The session host of session-host-alone with the deterministic plant roster present, so every tick has plant work to do: the steady cost of hosting plants.",
+      "binary": "server",
+      "params": {"seed": 1337, "ticks": 900},
+      "work": {"ticks": "ticks", "plant_hash": "plant_hash"},
+      "processes": [
+        {"name": "host", "profile": true,
+         "args": ["--root", "{root}", "--no-audio", "--seed", "{seed}", "--session", "--net-host",
+                  "--port", "{port}", "--avatars", "1", "--clients", "1", "--planted-roster",
+                  "--ticks", "{ticks}", "--artifact", "{artifact}"]}
+      ]
+    },
     "session-host-join": {
       "description": "A session host plus one joining player: the cost of hosting while a player joins, plays and leaves.",
       "binary": "server",

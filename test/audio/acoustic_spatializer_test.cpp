@@ -3,6 +3,7 @@
 
 #include "AcousticSpatializer.h"
 #include "acoustic_test_world.h"
+#include "luminumbra_common/core/Environment.h"
 
 #include <gtest/gtest.h>
 
@@ -68,6 +69,19 @@ InitCalls*& Initializing() {
     static constinit thread_local InitCalls* calls = nullptr;
     return calls;
 }
+struct InitObserver {
+    explicit InitObserver(InitCalls* calls) {
+        Initializing() = calls;
+    }
+    InitObserver(const InitObserver&) = delete;
+    InitObserver& operator=(const InitObserver&) = delete;
+    ~InitObserver() {
+        Stop();
+    }
+    void Stop() const {
+        Initializing() = nullptr;
+    }
+};
 void CountAllocation(std::size_t bytes) {
     if (auto* init = Initializing()) {
         if (init->used < init->sizes.size())
@@ -174,9 +188,19 @@ private:
     std::uint32_t state_ = 0x2433u;
 };
 
+// A qualification run names the exact staged file whose hash it records. Every filter in this
+// program is loaded from it, never from the build's copy beside the release.
+const std::string& HrtfPath() {
+    static const std::string path = [] {
+        const auto staged = Luminumbra::Core::ReadEnvironment("LUMINUMBRA_ACOUSTICS_HRTF");
+        return staged ? *staged : std::string(LUMINUMBRA_TEST_HRTF);
+    }();
+    return path;
+}
+
 AcousticSpatializerConfig Offline() {
     AcousticSpatializerConfig config;
-    config.steam.hrtf = LUMINUMBRA_TEST_HRTF;
+    config.steam.hrtf = HrtfPath();
     config.threaded = false;
     return config;
 }
@@ -564,13 +588,38 @@ void RenderCrowd(Rig& rig, int b, const Block& in, StereoMix out) {
     rig.spatializer.EndBlock(out);
 }
 
+// The one window in which allocations and locks on this thread are observed. The audio blocks
+// and the deliberate control both run through it, so the control proves that this window can fail.
+template<typename Work>
+void Observed([[maybe_unused]] unsigned phase, Work&& work) {
+#ifdef LUMINUMBRA_AUDIO_PROBE
+    struct Window {
+        Window() {
+            Probing() = true;
+        }
+        ~Window() {
+            Probing() = false;
+        }
+    } window;
+    work();
+#elif defined(_WIN32)
+    AudioProbeWindow(phase);
+    work();
+    AudioProbeWindow(0);
+#else
+    work();
+#endif
+}
+
 // Sixty seconds of 64 moving voices, with new reverb arriving meanwhile.
 TEST(AcousticSpatializer, AudioThreadNeitherAllocatesNorLocks) {
     BlockWorld world;
     world.Set({{0, 1, 0}, {30, 9, 30}});
 #if defined(LUMINUMBRA_AUDIO_PROBE)
     auto init = std::make_unique<InitCalls>();
-    Initializing() = init.get();
+    // Declared after the record, so the pointer is cleared before the record is freed, also when
+    // construction or settling throws.
+    const InitObserver observing(init.get());
 #elif defined(_WIN32)
     AudioProbeWindow(1);
 #endif
@@ -578,7 +627,7 @@ TEST(AcousticSpatializer, AudioThreadNeitherAllocatesNorLocks) {
     rig.block.listener.position = {14.5f, 2.5f, 14.5f};
     rig.Settle({8.5f, 2.5f, 8.5f});
 #if defined(LUMINUMBRA_AUDIO_PROBE)
-    Initializing() = nullptr;
+    observing.Stop();
     ASSERT_LE(init->used, init->sizes.size());
     ASSERT_GT(init->used, 0u);
     std::cout << "init_bytes";
@@ -609,17 +658,7 @@ TEST(AcousticSpatializer, AudioThreadNeitherAllocatesNorLocks) {
         Block left{};
         Block right{};
         const auto start = std::chrono::steady_clock::now();
-#ifdef LUMINUMBRA_AUDIO_PROBE
-        Probing() = true;
-#elif defined(_WIN32)
-        AudioProbeWindow(2);
-#endif
-        RenderCrowd(rig, b, in, {left, right});
-#ifdef LUMINUMBRA_AUDIO_PROBE
-        Probing() = false;
-#elif defined(_WIN32)
-        AudioProbeWindow(0);
-#endif
+        Observed(2, [&] { RenderCrowd(rig, b, in, {left, right}); });
         const std::chrono::duration<double, std::micro> took =
             std::chrono::steady_clock::now() - start;
         spent.push_back(took.count());
@@ -636,25 +675,26 @@ TEST(AcousticSpatializer, AudioThreadNeitherAllocatesNorLocks) {
     std::cout << "probe_window 2 " << Allocations().load() << ' ' << Locks().load() << '\n';
     EXPECT_EQ(Allocations().exchange(0), 0);
     EXPECT_EQ(Locks().exchange(0), 0);
-    // The probe itself must be able to fail.
-    Probing() = true;
-    void* volatile block = std::malloc(16);
-    std::free(block);
-    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&mutex);
-    pthread_mutex_unlock(&mutex);
-    Probing() = false;
+    // The probe itself must be able to fail, in the same window the blocks run through.
+    Observed(3, [] {
+        void* volatile block = std::malloc(16);
+        std::free(block);
+        pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&mutex);
+        pthread_mutex_unlock(&mutex);
+    });
     std::cout << "probe_window 3 " << Allocations().load() << ' ' << Locks().load() << '\n';
     EXPECT_EQ(Allocations().exchange(0), 2);
     EXPECT_EQ(Locks().exchange(0), 1);
 #elif defined(_WIN32)
     CRITICAL_SECTION mutex;
     InitializeCriticalSection(&mutex);
-    AudioProbeWindow(3);
-    void* volatile block = HeapAlloc(GetProcessHeap(), 0, 16);
-    EnterCriticalSection(&mutex);
-    LeaveCriticalSection(&mutex);
-    AudioProbeWindow(0);
+    void* volatile block = nullptr;
+    Observed(3, [&] {
+        block = HeapAlloc(GetProcessHeap(), 0, 16);
+        EnterCriticalSection(&mutex);
+        LeaveCriticalSection(&mutex);
+    });
     DeleteCriticalSection(&mutex);
     ASSERT_NE(block, nullptr);
     EXPECT_TRUE(HeapFree(GetProcessHeap(), 0, block));
@@ -700,6 +740,7 @@ float TimeDifference(const Stereo& audio) {
 TEST(AcousticSpatializerHead, FiltersLoad) {
     Rig rig;
     EXPECT_TRUE(rig.spatializer.head_filters());
+    std::cout << "acoustics_hrtf " << HrtfPath() << '\n';
 }
 
 TEST(AcousticSpatializerHead, EarsHearDirectionInTimeAndLevel) {
@@ -797,7 +838,7 @@ TEST(AcousticSpatializerHead, RoomsDecayAsTheirSizeAndWallsSay) {
         AcousticGridBuilder builder;
         const auto grid = builder.Update(listener.position, world, AcousticGrid::kBricks);
         SteamAudioConfig config;
-        config.hrtf = LUMINUMBRA_TEST_HRTF;
+        config.hrtf = HrtfPath();
         const auto steam = SteamAudioBackend::Create(config);
         ASSERT_TRUE(steam);
         steam->Trace(*grid, surfaces, listener.position);

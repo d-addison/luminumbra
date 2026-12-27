@@ -65,6 +65,18 @@ def analyze_files(script: Path | None, marker_file: Path | None, threads: list[d
     return result
 
 
+def user_data_isolation(directory: Path) -> dict[str, str]:
+    """Environment entries that point a child's per-user data and settings at `directory`.
+
+    The server resolves its save folder from these variables and not from --root, so without them
+    a recorded run reads and writes the real user's saves."""
+    data, config = directory / "data", directory / "config"
+    for path in (data, config):
+        path.mkdir(parents=True, exist_ok=True)
+    return {"XDG_DATA_HOME": str(data), "XDG_CONFIG_HOME": str(config),
+            "LOCALAPPDATA": str(data), "APPDATA": str(config)}
+
+
 def _binary_version(log: Path) -> str | None:
     try:
         with open(log, "r", encoding="utf-8", errors="replace") as handle:
@@ -120,6 +132,7 @@ def record(scenario_name: str, *, out_dir: Path, binaries: dict[str, Path], sour
             else:
                 root = out_dir
             env = dict(os.environ)
+            env.update(user_data_isolation(out_dir / f"{name}-user"))
             env["LUMINUMBRA_STEP_MARKERS"] = str(out_dir / f"{name}.steps.tsv")
             (out_dir / f"{name}.steps.tsv").unlink(missing_ok=True)
             argv = [str(binary), *process["args"]]

@@ -77,6 +77,7 @@ target_link_libraries(acoustic_paths_test PRIVATE acoustic_space_fallback)
 add_executable(acoustic_spatializer_test "${ROOT}/test/audio/acoustic_spatializer_test.cpp")
 target_link_libraries(acoustic_spatializer_test PRIVATE acoustic_space_steam)
 luminumbra_deploy_steam_audio(acoustic_spatializer_test)
+luminumbra_stamp_performance_executable(acoustic_spatializer_test)
 add_executable(acoustic_spatializer_fallback_test "${ROOT}/test/audio/acoustic_spatializer_test.cpp")
 target_link_libraries(acoustic_spatializer_fallback_test PRIVATE acoustic_space_fallback)
 foreach(target IN ITEMS

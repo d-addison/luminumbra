@@ -43,7 +43,8 @@ binary is older than the data in the checkout, point `--source` at a tree with
 matching `data/common` and `worlds/atlas/presets`; the run then reports FAILED, not
 a wrong profile, if the content does not match.
 
-Scenarios shipped: `session-host-alone`, `session-host-join` (host plus one joining
+Scenarios shipped: `session-host-alone`, `session-host-planted` (the same host with the
+deterministic plant roster, so plant work is present every tick), `session-host-join` (host plus one joining
 player, both processes profiled), `headless-world`, and `selftest-planted`.
 Client runs (`client-frames-*`) are listed too but only print command lines.
 

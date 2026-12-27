@@ -1353,6 +1353,7 @@ target_link_libraries(motion_history_test PRIVATE
     gtest_main entt motion_fixture_support glm::glm nlohmann_json::nlohmann_json
     asset_import_test_support)
 luminumbra_configure_first_party_target(motion_history_test)
+luminumbra_stamp_performance_executable(motion_history_test)
 add_test(NAME DrawHistoryInventory COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_draw_history_inventory.py")
 add_test(NAME MotionThresholdRatchet COMMAND "${Python3_EXECUTABLE}" -I -B
@@ -1409,6 +1410,7 @@ else()
     target_link_libraries(particle_motion_test PRIVATE OpenGL::GL)
 endif()
 luminumbra_configure_first_party_target(particle_motion_test)
+luminumbra_stamp_performance_executable(particle_motion_test)
 
 # Native sweep deck scoring uses display pixels without a client or GL link.
 add_executable(sky_deck_metrics_test rendering/sky_deck_metrics_test.cpp)
@@ -1750,6 +1752,7 @@ target_link_libraries(audio_loudness_spectral_regression_test PRIVATE
     nlohmann_json
 )
 luminumbra_configure_first_party_target(audio_loudness_spectral_regression_test)
+luminumbra_stamp_performance_executable(audio_loudness_spectral_regression_test)
 
 # GL-free, device-free acoustic material table and dynamic-body classification.
 add_executable(acoustic_material_table_test
@@ -1842,6 +1845,7 @@ foreach(target IN ITEMS acoustic_paths_test acoustic_spatializer_test)
         gtest_main acoustic_space_test_support acoustic_material_test_support)
     luminumbra_configure_first_party_target(${target})
 endforeach()
+luminumbra_stamp_performance_executable(acoustic_spatializer_test)
 
 # The same walk with generated noise: width in every place, and the way through a cave mouth.
 add_executable(soundscape_space_test audio/soundscape_space_test.cpp)
@@ -2243,6 +2247,7 @@ else()
     target_link_libraries(glass_motion_test PRIVATE OpenGL::GL)
 endif()
 luminumbra_configure_first_party_target(glass_motion_test)
+luminumbra_stamp_performance_executable(glass_motion_test)
 add_test(NAME glass-over-moving-object COMMAND glass_motion_test
     --gtest_filter=GlassMotion.GlassOverMovingObject)
 add_test(NAME glass-history-rejection COMMAND glass_motion_test
@@ -2345,6 +2350,7 @@ else()
     find_package(OpenGL REQUIRED)
     target_link_libraries(pass_context_test PRIVATE OpenGL::GL)
 endif()
+luminumbra_stamp_performance_executable(pass_context_test)
 
 # async GPU readback ring. Exercises the ring's submit/poll/
 # consume contract against a real hidden GL context. The ring asks the current device
@@ -3841,11 +3847,13 @@ function(luminumbra_job_probe target)
         ../src/luminumbra_common/core/BoundedConsoleSink.cpp)
     target_include_directories(${target} PRIVATE ../src ../src/luminumbra_common ../include)
     target_link_libraries(${target} PRIVATE gtest_main Threads::Threads spdlog::spdlog entt glm::glm)
-    luminumbra_configure_first_party_target(${target})
+    luminumbra_configure_first_party_target(${target} ${ARGN})
+    luminumbra_stamp_performance_executable(${target})
 endfunction()
 luminumbra_job_probe(job_dispatch_probe)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    luminumbra_job_probe(job_wake_tsan)
+    # The thread sanitizer cannot share a process with the address sanitizer of an ASan build.
+    luminumbra_job_probe(job_wake_tsan NO_ADDRESS_SANITIZER)
     target_compile_options(job_wake_tsan PRIVATE -fsanitize=thread -fno-omit-frame-pointer -g)
     target_link_options(job_wake_tsan PRIVATE -fsanitize=thread)
 endif()
@@ -3854,6 +3862,7 @@ add_executable(local_capture_test client/local_capture_test.cpp)
 target_compile_definitions(local_capture_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(local_capture_test PRIVATE gtest_main luminumbra_client)
 luminumbra_configure_first_party_target(local_capture_test)
+luminumbra_stamp_performance_executable(local_capture_test)
 
 add_executable(inspector_registry_test common/InspectorRegistry_test.cpp)
 target_include_directories(inspector_registry_test PRIVATE ../src/luminumbra_common)

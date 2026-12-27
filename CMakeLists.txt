@@ -187,6 +187,8 @@ function(luminumbra_enable_coverage TARGET_NAME)
   endif()
 endfunction()
 
+# NO_ADDRESS_SANITIZER leaves the address sanitizer out of a target that carries another
+# sanitizer of its own: the two runtimes cannot share a process.
 function(luminumbra_configure_first_party_target TARGET_NAME)
   if(NOT TARGET ${TARGET_NAME})
     return()
@@ -212,7 +214,7 @@ function(luminumbra_configure_first_party_target TARGET_NAME)
 
   luminumbra_enable_frame_pointers(${TARGET_NAME})
 
-  if(LUMINUMBRA_ENABLE_ASAN)
+  if(LUMINUMBRA_ENABLE_ASAN AND NOT "NO_ADDRESS_SANITIZER" IN_LIST ARGN)
     get_target_property(_lea_type ${TARGET_NAME} TYPE)
     if(_lea_type STREQUAL "STATIC_LIBRARY" OR
        _lea_type STREQUAL "SHARED_LIBRARY")

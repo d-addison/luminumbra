@@ -152,6 +152,7 @@ public:
             mixer->SetListener({.position = ear});
             const auto first = callbacks_.load();
             const auto start = std::chrono::steady_clock::now();
+            SoundHandle thunder;
             for (int frame = 0; frame < 300; ++frame) {
                 if (!pump())
                     return false;
@@ -170,12 +171,17 @@ public:
                     if (!send(sound))
                         return false;
                 }
-                if (frame == 30 && stop.strike_m > 0 &&
-                    !send(ThunderSound({static_cast<std::uint64_t>(stop.strike_m),
-                                        ear + glm::vec3(0, 0, -stop.strike_m),
-                                        1,
-                                        stop.strike_m})))
-                    return false;
+                if (frame == 30 && stop.strike_m > 0) {
+                    // The strike has to start: wind and rain alone must not carry the stop.
+                    const auto strike = ThunderSound({static_cast<std::uint64_t>(stop.strike_m),
+                                                      ear + glm::vec3(0, 0, -stop.strike_m),
+                                                      1,
+                                                      stop.strike_m});
+                    if (!SendWorldSound(
+                            mixer, manager_->PhysicalMaterials(), strike, gaps, &thunder) ||
+                        !gaps.AwaitedRecordings().empty() || !thunder)
+                        return false;
+                }
                 mixer->Update(0.02f);
                 std::this_thread::sleep_until(start + (frame + 1) * 20ms);
             }
@@ -191,6 +197,7 @@ public:
                     {"elapsed_ms", duration.count()},
                     {"callbacks", total},
                     {"non_silent", heard},
+                    {"thunder_started", static_cast<bool>(thunder)},
                     {"distance_m", stop.strike_m}});
             if (!heard || !total || invalid_.load())
                 return false;

@@ -162,6 +162,14 @@ Script MakeScript(Fixture fixture) {
     return script;
 }
 
+Script MakeWorldChangeScript() {
+    auto script = MakeScript(kWorldChange);
+    for (std::size_t i = kResetFrame; i < script.size(); ++i) {
+        script[i].layers.front().luma = 144;
+    }
+    return script;
+}
+
 glm::ivec2 ReferenceFrame::previous_pixel(glm::ivec2 p) const {
     // Pixel centres lie half a texel inside the top-left-inclusive bounds.
     return p + glm::ivec2(glm::floor(pixels[index(p)].motion + 0.5f));

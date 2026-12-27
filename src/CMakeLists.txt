@@ -209,6 +209,7 @@ target_link_libraries(luminumbra_server_app PRIVATE
 
 # First-party hygiene (warnings-as-errors per the build preset).
 luminumbra_configure_first_party_target(luminumbra_server_app)
+luminumbra_stamp_performance_executable(luminumbra_server_app)
 
 # --- Client Executables ---
 # Compile the main body once. Each executable keeps the baseline startup wrapper
