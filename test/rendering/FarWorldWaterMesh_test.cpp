@@ -37,6 +37,27 @@ public:
         return FarWorldWaterSample{x == 0, float(double(x) / 1024 + double(z) / 2048)};
     }
 };
+// One wet column along x == 0 at a level that steps from 5 to 8 half way along z.
+// Every dry sample is bed ground at its simulation cell centre, uphill of the water
+// except a single low one.
+class Shore final : public FarWorldWaterObservation {
+public:
+    static constexpr std::int64_t kLowDryZ = 20 * 4;
+    std::uint64_t content_identity() const noexcept override {
+        return 42;
+    }
+    FarWorldWaterCapability WaterCapability() const noexcept override {
+        return FarWorldWaterCapability::Wet;
+    }
+    std::optional<FarWorldWaterBound> WaterBound(const FarTileKey&) const override {
+        return FarWorldWaterBound{false, 2, 20};
+    }
+    std::optional<FarWorldWaterSample> WaterSample(std::int64_t x, std::int64_t z) const override {
+        if (x == 0)
+            return FarWorldWaterSample{true, z < -512 + 65 * 4 ? 5.0f : 8.0f};
+        return FarWorldWaterSample{false, z == -512 + kLowDryZ ? 2.0f : 20.0f};
+    }
+};
 } // namespace
 
 TEST(FarWorldWaterMesh, KnownDryCompletesEmptyAndWetCompletesPresentationMixed) {
@@ -308,4 +329,29 @@ TEST(FarWorldWaterMesh, DryBoundsNeedNoEncodableSurface) {
     EXPECT_TRUE(mesh.water_known_dry);
     EXPECT_TRUE(mesh.vertices.empty());
     EXPECT_TRUE(mesh.indices.empty());
+}
+
+TEST(FarWorldWaterMesh, DryShoreCornersHoldTheLowestAdjacentWetLevelNotTheBed) {
+    FarVolumeMemoryPool pool(8 * 1024 * 1024);
+    FarVolumeMemoryLease retained(pool);
+    FarVolumeRenderMesh mesh;
+    const auto terrain = Terrain();
+    ASSERT_TRUE(BuildFarWorldWaterMesh(
+        terrain, Shore(), {false, 2, 20}, Limits(), {&pool, &retained, nullptr}, mesh));
+    ASSERT_EQ(mesh.vertices.size(), 2u * 129);
+    const auto height = [&](std::size_t index) {
+        return DecodeFarTilePosition(mesh.vertices[index], 512).y + float(terrain.origin_meters.y);
+    };
+    for (std::size_t z = 0; z <= 128; ++z) {
+        SCOPED_TRACE(z);
+        // Wet corners keep their own level.
+        EXPECT_EQ(height(z * 2), z < 65 ? 5.0f : 8.0f);
+        // The dry corner sits at the lowest level among the wet corners of the
+        // cells that share it, so it can never lift a sheet above a flat surface.
+        if (z == 20) {
+            EXPECT_EQ(height(z * 2 + 1), 2.0f) << "a dry corner below the water is not raised";
+        } else {
+            EXPECT_EQ(height(z * 2 + 1), z < 66 ? 5.0f : 8.0f);
+        }
+    }
 }

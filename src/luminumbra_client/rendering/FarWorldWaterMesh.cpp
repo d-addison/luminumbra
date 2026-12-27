@@ -1,5 +1,6 @@
 #include "FarWorldWaterMesh.h"
 
+#include <algorithm>
 #include <cmath>
 #include <glm/common.hpp>
 #include <limits>
@@ -53,6 +54,9 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
             std::uint16_t index;
             bool wet, used;
             std::optional<std::uint16_t> ground;
+            // Lowest level among the wet corners of every wet cell that uses
+            // this corner. Only dry corners read it.
+            float wet_level;
         };
         static_assert(kFarWorldWaterSamples <= std::numeric_limits<std::uint16_t>::max());
         std::pmr::vector<Corner> samples(scope.resource());
@@ -71,7 +75,12 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
                      (bound.known_dry ||
                       water.WaterCapability() == FarWorldWaterCapability::ExplicitlyDry)))
                     return fail(FarWorldWaterError::InvalidObservation);
-                samples[z * 129 + x] = {sample->surface_height, 0, sample->wet, false, {}};
+                samples[z * 129 + x] = {sample->surface_height,
+                                        0,
+                                        sample->wet,
+                                        false,
+                                        {},
+                                        std::numeric_limits<float>::infinity()};
             }
         }
         const auto wet_cell = [&samples](std::size_t x, std::size_t z) {
@@ -86,8 +95,15 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
                 if (!wet_cell(x, z))
                     continue;
                 ++cells;
+                float level = std::numeric_limits<float>::infinity();
+                for (const auto offset : {0u, 1u, 129u, 130u}) {
+                    const auto& corner = samples[z * 129 + x + offset];
+                    if (corner.wet)
+                        level = std::min(level, corner.height);
+                }
                 for (const auto offset : {0u, 1u, 129u, 130u}) {
                     auto& corner = samples[z * 129 + x + offset];
+                    corner.wet_level = std::min(corner.wet_level, level);
                     if (!corner.used) {
                         corner.used = true;
                         has_dry_corner = has_dry_corner || !corner.wet;
@@ -161,9 +177,14 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
                     continue;
                 corner.index =
                     static_cast<std::uint16_t>(candidate.vertices.size() - terrain.vertices.size());
+                // A dry sample carries the bed at its simulation cell centre. Joining
+                // it to the wet level would lay a sloped sheet across the whole
+                // cell and put the shore on the grid. Hold the wet level instead,
+                // so the drawn ground cuts the water along its true contour.
+                const auto height =
+                    corner.wet ? corner.height : std::min(corner.height, corner.wet_level);
                 const World::FarVolumeVector local{double(x * spacing),
-                                                   double(corner.height) -
-                                                       double(terrain.origin_meters.y),
+                                                   double(height) - double(terrain.origin_meters.y),
                                                    double(z * spacing)};
                 FarTileVertex encoded;
                 if (!EncodeFarTileVertex(
