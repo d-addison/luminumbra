@@ -22460,7 +22460,7 @@ MissedPublications RunMissedPublications(int later) {
     world->set_scene_solids(solids);
     const W::GrownTrunk support{1, {4, 8, 4}, 0.5f, 3};
     const W::GrownTrunk untouched{2, {12, 8, 4}, 0.5f, 3};
-    const W::GrownTrunk far{3, {40, 8, 40}, 0.5f, 3};
+    const W::GrownTrunk distant{3, {40, 8, 40}, 0.5f, 3};
     solids->SetGrown({support, untouched});
     PhysicsSystem physics;
     physics.startup();
@@ -22485,7 +22485,7 @@ MissedPublications RunMissedPublications(int later) {
     for (int i = 0; i < later; ++i) {
         std::vector<W::GrownTrunk> trunks{untouched};
         if (i % 2 == 0)
-            trunks.push_back(far);
+            trunks.push_back(distant);
         solids->SetGrown(trunks);
     }
     EXPECT_TRUE(physics.refresh_grown_collisions());

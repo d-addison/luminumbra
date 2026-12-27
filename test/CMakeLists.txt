@@ -6445,6 +6445,9 @@ set_tests_properties(StaticPreviewShaderInstallClosure PROPERTIES LABELS "render
 add_test(NAME RegionAuthorityWiringContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_region_authority_wiring.py)
 set_tests_properties(RegionAuthorityWiringContract PROPERTIES TIMEOUT 30)
+add_test(NAME PlantEditPublicationWiring COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/tools/test_plant_edit_publication_wiring.py)
+set_tests_properties(PlantEditPublicationWiring PROPERTIES TIMEOUT 30)
 add_test(NAME BodyHostCutover.Writers COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_body_host_cutover.py Writers)
 set_tests_properties(BodyHostCutover.Writers PROPERTIES TIMEOUT 30)
