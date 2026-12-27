@@ -47,6 +47,13 @@ std::uint64_t CreatureFleeUntil(const C::CreatureWoundComponent& wound,
     return std::min(wound.hit_tick, tick) + rules.flee_ticks;
 }
 
+std::uint64_t CreatureCalmUntil(const C::CreatureWoundComponent& wound,
+                                std::uint64_t tick,
+                                std::uint32_t calm_ticks,
+                                const CreatureWoundRules& rules) {
+    return CreatureFleeUntil(wound, tick, rules) + calm_ticks;
+}
+
 std::uint64_t CreatureId(const entt::registry& registry, entt::entity entity) {
     if (const auto* identity = registry.try_get<C::SimulationIdentityComponent>(entity))
         return identity->id;
@@ -92,6 +99,7 @@ CreatureHurt HurtCreature(entt::registry& registry,
 
 void AdvanceCreatureWounds(entt::registry& registry,
                            std::uint64_t tick,
+                           const CreatureSpeciesRegistry* species,
                            const CreatureWoundRules& rules) {
     std::vector<entt::entity> healed;
     const auto* admission = registry.ctx().find<CreatureTickAdmission>();
@@ -103,8 +111,14 @@ void AdvanceCreatureWounds(entt::registry& registry,
         wound.hit_tick = std::min(wound.hit_tick, tick);
         wound.flees = tick < CreatureFleeUntil(wound, tick, rules);
         const auto* const creature = registry.try_get<C::CreatureComponent>(entity);
+        const auto* const definition =
+            creature && species ? species->Find(creature->species_id) : nullptr;
+        const auto calm_until =
+            definition && definition->attack
+                ? CreatureCalmUntil(wound, tick, definition->attack->calm_ticks, rules)
+                : std::uint64_t{0};
         if (!creature || creature->eaten ||
-            CreatureHealthAt(wound, tick, rules) == kFullCreatureHealth)
+            (CreatureHealthAt(wound, tick, rules) == kFullCreatureHealth && tick >= calm_until))
             healed.push_back(entity);
     }
     registry.remove<C::CreatureWoundComponent>(healed.begin(), healed.end());

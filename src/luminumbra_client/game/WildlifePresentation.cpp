@@ -537,8 +537,11 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
         }
         // Whatever it was doing before.
         const auto* threat = WildlifeState::Read<C::CreatureThreatComponent>(registry, entity);
-        if (threat && threat->stage != C::CreatureThreatStage::Leave)
+        if (threat && threat->stage != C::CreatureThreatStage::Leave) {
             animal.doing = Doing::Threatening;
+            if (threat->stage == C::CreatureThreatStage::Warn)
+                animal.warning_tick = threat->since;
+        }
         heard.push_back(animal);
     }
     return heard;

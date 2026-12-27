@@ -56,9 +56,10 @@ contact starts no pause. The next swing still needs its own warning.
 - **Hurt.** Any hit that does damage makes it flee for 10 s, the existing rule for animals. It then leaves the player alone for its calm time. A hit without damage changes nothing. Below `min_health_ppm`, half its health for all three species, it does not attack until it has healed.
 - **Escape.** It gives up when the player is farther away than the chase distance, or the chase time is over. `chase_ticks` counts from the first step towards the player until the hunter leaves, with all strikes in between.
 - **Out of reach.** It looks 0.6 m ahead and avoids water deeper than 0.5 m and steps higher
-  than 0.7 m. It checks the floor below the highest step and head clearance above the higher
-  floor. If blocked, it tries both sides, then both diagonals, choosing the first side by
-  identity. This also applies when a post or ledge blocks an otherwise close strike. If it
+  than 0.7 m. It checks the floor below the highest step and checks vertical, forward and
+  lateral clearance matching the creature controller's capsule (0.4 m radius, 2.6 m height) above
+  the higher floor. If blocked, it tries both sides, then both diagonals, choosing the first side
+  by identity. This also applies when a post or ledge blocks an otherwise close strike. If it
   moves less than 0.5 m in 45 ticks, it leaves.
 - **Death of the player.** It leaves at once. It does not eat the player or the dropped gear.
 - **Fire.** A hearth that gives heat keeps hunters 10 m away. They do not warn, close in or strike if they or the player are within that distance. A strike already winding up is broken off. A fire that is out protects nobody.
@@ -111,7 +112,8 @@ A hunter runs at about 4.5 m/s. A player walks at 3.6 m/s and sprints at 6 m/s, 
   The highest score wins among the pairs checked that tick. Ongoing warnings and strikes keep
   their own checks, limited by the two occupied slots per player. Up to eight closing and
   eight leaving hunters check movement each tick in rotating identity order. Each checks at
-  most five headings, with at most three rays per heading and one extra floor ray if airborne.
+  most five headings with bounded controller-sized clearance rays and one extra floor ray if
+  airborne.
   The tick selects the starting position, so saving and rejoining need no extra counters.
   `HunterAttacks::considered()` stays at zero for 300 distant calm hunters.
 - The feature changes the simulation of every world with hunters, so it belongs to the rules revision of the damage rules, and the identity of the species data changes.

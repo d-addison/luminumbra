@@ -457,6 +457,53 @@ TEST(WorldSounds, AWarningSilencesThisFramesAmbientChoiceAndPlaysAgainAfterExit)
     EXPECT_EQ(selections, 3);
 }
 
+TEST(WorldSounds, EveryNewWarningGrowlsOnceAcrossRepeatWarnings) {
+    AnimalSounds sounds;
+    AnimalHeard animal{.key = 9, .species = "gloomstalker", .position = {5.0f, 0.0f, 0.0f}};
+    const std::string call = "creature_gloomstalker_call";
+    const auto step = [&](AnimalDoing doing, std::optional<std::uint64_t> warning_tick) {
+        animal.doing = doing;
+        animal.warning_tick = warning_tick;
+        return sounds.Frame(std::array{animal}, glm::vec3(0.0f), 1.0f / 60.0f);
+    };
+
+    // Start calm, then go through warn -> close/wind-up/recover -> second warn -> leave.
+    EXPECT_TRUE(step(AnimalDoing::Quiet, std::nullopt).sounds.empty());
+
+    const auto first_warn = step(AnimalDoing::Threatening, std::uint64_t{100});
+    ASSERT_EQ(first_warn.sounds.size(), 1u);
+    EXPECT_EQ(first_warn.sounds.front().event, call);
+    EXPECT_FLOAT_EQ(Intensity(first_warn.sounds.front()), 1.0f);
+    EXPECT_EQ(first_warn.silenced, std::vector<std::string>{call});
+
+    const auto same_warn = step(AnimalDoing::Threatening, std::uint64_t{100});
+    EXPECT_TRUE(same_warn.sounds.empty());
+    EXPECT_EQ(same_warn.silenced, std::vector<std::string>{call});
+
+    // Close in, wind up and recover stay Threatening with ambient calls silenced and no extra
+    // growl.
+    for (int stage = 0; stage < 3; ++stage) {
+        const auto ongoing = step(AnimalDoing::Threatening, std::nullopt);
+        EXPECT_TRUE(ongoing.sounds.empty()) << stage;
+        EXPECT_EQ(ongoing.silenced, std::vector<std::string>{call}) << stage;
+    }
+
+    // Recovery transitions directly into a new warning with a fresh start tick.
+    const auto second_warn = step(AnimalDoing::Threatening, std::uint64_t{240});
+    ASSERT_EQ(second_warn.sounds.size(), 1u);
+    EXPECT_EQ(second_warn.sounds.front().event, call);
+    EXPECT_FLOAT_EQ(Intensity(second_warn.sounds.front()), 1.0f);
+    EXPECT_EQ(second_warn.silenced, std::vector<std::string>{call});
+
+    const auto same_second_warn = step(AnimalDoing::Threatening, std::uint64_t{240});
+    EXPECT_TRUE(same_second_warn.sounds.empty());
+    EXPECT_EQ(same_second_warn.silenced, std::vector<std::string>{call});
+
+    const auto leaving = step(AnimalDoing::Quiet, std::nullopt);
+    EXPECT_TRUE(leaving.sounds.empty());
+    EXPECT_TRUE(leaving.silenced.empty());
+}
+
 TEST(WorldSounds, ASpeciesWithoutAVoiceOfItsOwnUsesTheUnknownCall) {
     std::ifstream file(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_events.json");
     const auto library = SoundLibrary::Parse(std::string(std::istreambuf_iterator<char>(file), {}));

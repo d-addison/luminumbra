@@ -864,7 +864,9 @@ float WalkingVerticalSpeed(const JPH::CharacterVirtual& character,
 
 JPH::Ref<JPH::Shape> FeetCapsule(float half_height, float offset) {
     const JPH::Ref<JPH::Shape> capsule =
-        JPH::CapsuleShapeSettings(half_height, 0.4f).Create().Get();
+        JPH::CapsuleShapeSettings(half_height, PhysicsSystem::kCreatureCapsuleRadiusM)
+            .Create()
+            .Get();
     return JPH::RotatedTranslatedShapeSettings(
                JPH::Vec3(0.0f, offset, 0.0f), JPH::Quat::sIdentity(), capsule.GetPtr())
         .Create()
@@ -1576,6 +1578,17 @@ bool SameLayers(const body::TerrainLayerPtr& a, const body::TerrainLayerPtr& b) 
     return a == b || (a && b && a->digest == b->digest && a->replaced == b->replaced &&
                       a->facets == b->facets);
 }
+
+bool SameColumnSamples(const body::ViewColumn& left, const body::ViewColumn& right) {
+    return left.id == right.id && SameLayers(left.layers, right.layers) &&
+           SameRocks(left.rocks, right.rocks) &&
+           std::equal(left.heights.begin(),
+                      left.heights.end(),
+                      right.heights.begin(),
+                      [](float a, float b) {
+                          return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+                      });
+}
 } // namespace
 
 // --- PhysicsSystem implementation -------------------------------------------
@@ -1617,26 +1630,39 @@ struct PhysicsSystem::SimulationCollisions {
     std::uint64_t creature_tick = std::numeric_limits<std::uint64_t>::max();
 };
 
-// Keep the local Jolt shapes only. Every lookup compares the actual samples, including
-// terrain edits and scenery changes, so cache occupancy can never decide a query.
+// Reuse published simulation collision shapes whenever authority samples match, and
+// fall back to a bounded local cache for unpublished or edited columns. Every lookup
+// compares the actual samples, including terrain edits and scenery changes, so cache
+// occupancy can never decide a query.
 struct PhysicsSystem::RayColumns {
     std::array<SimulationCollisions::Column, 32> columns{};
     std::size_t next = 0;
 
-    const JPH::Shape* shape(const SHIELD_WorldSystem& world, i32 x, i32 z) {
+    const JPH::Shape* shape(const SHIELD_WorldSystem& world,
+                            const SimulationCollisions* published,
+                            std::size_t& builds,
+                            i32 x,
+                            i32 z) {
         SimulationCollisions::Column sampled{};
         sampled.id = Chunk::calculate_id(IVec3(x, 0, z));
         if (!world.sample_simulation_collision(x, z, sampled.heights, {}, &sampled.layers))
             return nullptr;
         sampled.rocks = world.collision_rocks(x, z);
+        if (published && published->published_count != 0) {
+            const auto active = std::span(published->published).first(published->published_count);
+            const auto hit =
+                std::ranges::lower_bound(active, sampled.id, {}, &SimulationCollisions::Column::id);
+            if (hit != active.end() && hit->shape && SameColumnSamples(sampled, *hit))
+                return hit->shape.GetPtr();
+        }
         auto found = std::ranges::find_if(
             columns, [&](const auto& column) { return column.shape && column.id == sampled.id; });
-        if (found != columns.end() && sampled.heights == found->heights &&
-            SameLayers(sampled.layers, found->layers) && SameRocks(sampled.rocks, found->rocks))
+        if (found != columns.end() && SameColumnSamples(sampled, *found))
             return found->shape.GetPtr();
         const auto result = TerrainShape(sampled);
         if (result.HasError() || !result.Get())
             return nullptr;
+        ++builds;
         sampled.shape = result.Get();
         if (found == columns.end()) {
             found = columns.begin() + static_cast<std::ptrdiff_t>(next);
@@ -1667,6 +1693,7 @@ std::uint32_t PhysicsSystem::non_simulation_body_count() const {
 void PhysicsSystem::set_world_system(const SHIELD_WorldSystem* world_system) {
     if (world_system != m_world_system) {
         clear_simulation_collisions();
+        m_ray_columns.reset();
     }
     m_world_system = world_system;
 }
@@ -1721,6 +1748,10 @@ void PhysicsSystem::clear_simulation_collisions() {
 
 std::size_t PhysicsSystem::simulation_collision_sample_count() const {
     return m_simulation_collisions ? m_simulation_collisions->sampled_count : 0;
+}
+
+std::size_t PhysicsSystem::terrain_shape_build_count() const {
+    return m_terrain_shape_builds;
 }
 
 std::size_t PhysicsSystem::simulation_collision_uncovered_owner_count() const {
@@ -2269,16 +2300,8 @@ bool PhysicsSystem::prepare_simulation_collisions_impl(std::span<const Vec3> anc
         staged.rocks = m_world_system->collision_rocks(coords.x, coords.z);
         while (previous < state.published_count && state.published[previous].id < staged.id)
             ++previous;
-        if (previous < state.published_count && staged.id == state.published[previous].id &&
-            SameLayers(staged.layers, state.published[previous].layers) &&
-            SameRocks(staged.rocks, state.published[previous].rocks) &&
-            std::equal(staged.heights.begin(),
-                       staged.heights.end(),
-                       state.published[previous].heights.begin(),
-                       [](float left, float right) {
-                           return std::bit_cast<std::uint32_t>(left) ==
-                                  std::bit_cast<std::uint32_t>(right);
-                       })) {
+        if (previous < state.published_count &&
+            SameColumnSamples(staged, state.published[previous])) {
             staged.shape = state.published[previous].shape;
             continue;
         }
@@ -2286,6 +2309,7 @@ bool PhysicsSystem::prepare_simulation_collisions_impl(std::span<const Vec3> anc
         if (result.HasError() || !result.Get()) {
             return false;
         }
+        ++m_terrain_shape_builds;
         staged.shape = result.Get();
     }
     if (count != 0 && state.placeholder == nullptr) {
@@ -2432,6 +2456,7 @@ bool PhysicsSystem::restore_simulation_terrain(const SimulationTerrainState& inp
         const auto shape = TerrainShape(restored);
         if (shape.HasError() || !shape.Get())
             return false;
+        ++m_terrain_shape_builds;
         restored.shape = shape.Get();
     }
     for (std::size_t i = 0; i < input.bodies.size(); ++i) {
@@ -2524,6 +2549,7 @@ void PhysicsSystem::shutdown() {
     clear_simulation_collisions();
     m_simulation_collisions.reset();
     m_ray_columns.reset();
+    m_terrain_shape_builds = 0;
 
     // Owner-thread lifecycle: no update or new producer may overlap shutdown.
     // Barrier completion alone does not release queue-owned job captures.
@@ -2765,6 +2791,7 @@ bool PhysicsSystem::add_chunk_collision_impl(Chunk& chunk,
             "Terrain shape creation failed for chunk ({},{},{})", cc.x, cc.y, cc.z);
         return false;
     }
+    ++m_terrain_shape_builds;
 
     // Retain the published body through every sample/shape refusal. Removal frees
     // the replacement slot and preserves legacy BodyID allocation ordering.
@@ -3239,7 +3266,7 @@ PhysicsSystem::create_creature_avatar(const Vec3& position, const Vec3& velocity
     if (!m_jolt_system || m_nextCreatureHandle == kInvalidAvatar)
         throw std::runtime_error("Creature avatar unavailable");
     if (!m_avatar_shape)
-        m_avatar_shape = FeetCapsule(0.9f, 1.3f);
+        m_avatar_shape = FeetCapsule(kCreatureCapsuleHalfHeightM, kCreatureCapsuleOffsetM);
     const auto handle = m_nextCreatureHandle++;
     auto character = PrepareController(m_avatar_shape, position, m_jolt_system.get());
     character->SetLinearVelocity(JPH::Vec3(velocity.x, velocity.y, velocity.z));
@@ -4109,7 +4136,8 @@ std::optional<float> PhysicsSystem::authority_hit(const glm::vec3& from,
     const auto cast = [&](i32 x, i32 z) {
         if (++visited > kSimulationColliderBudget)
             return false;
-        const auto* shape = m_ray_columns->shape(*m_world_system, x, z);
+        const auto* shape = m_ray_columns->shape(
+            *m_world_system, m_simulation_collisions.get(), m_terrain_shape_builds, x, z);
         if (!shape)
             return false;
         const JPH::Vec3 origin(from.x - static_cast<float>(x * CHUNK_SIZE_X),

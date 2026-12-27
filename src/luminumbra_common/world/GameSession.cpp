@@ -3433,7 +3433,7 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
                     MoveCreature(entity, proposed, counts);
                 };
             }
-            luminumbra::ai::AdvanceCreatureWounds(m_registry, current_tick);
+            luminumbra::ai::AdvanceCreatureWounds(m_registry, current_tick, m_speciesTable.get());
             luminumbra::ai::RunCreatureBrainSystemOnTick(
                 m_registry,
                 static_cast<float>(m_simulationClock.fixed_dt()),

@@ -336,7 +336,10 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
                 }
             }
         }
-        if (animal.doing != now.doing) {
+        const bool new_warning = animal.doing == AnimalDoing::Threatening &&
+                                 animal.warning_tick.has_value() &&
+                                 animal.warning_tick != now.warning_tick;
+        if (animal.doing != now.doing || new_warning) {
             std::string event;
             float range = kCallRangeM;
             switch (animal.doing) {
@@ -361,6 +364,10 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
                     break;
             }
             now.doing = animal.doing;
+            if (animal.doing != AnimalDoing::Threatening)
+                now.warning_tick.reset();
+            else if (animal.warning_tick)
+                now.warning_tick = animal.warning_tick;
             const bool threatens = animal.doing == AnimalDoing::Threatening;
             if (!event.empty() && distance <= range && (threatens || now.rest_s <= 0.0f)) {
                 now.rest_s = kVoiceRestS;

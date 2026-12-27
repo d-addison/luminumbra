@@ -137,6 +137,37 @@ TEST(CreatureWounds, AHealedWoundLeavesNoTrace) {
     EXPECT_EQ(A::ComputeEcologySubHash(r), before);
 }
 
+TEST(CreatureWounds, AHuntersHealedWoundStaysThroughItsCalmPeriod) {
+    A::CreatureSpeciesRegistry species;
+    std::string error;
+    ASSERT_TRUE(species.AddFromJsonText(
+        R"({"id":"hunter","predator":true,"health":140,"attack":{"calm_ticks":2700}})", error))
+        << error;
+    entt::registry r;
+    const auto e = Animal(r, 0.0f, true);
+    r.get<C::CreatureComponent>(e).species_id = C::CreatureSpeciesId16("hunter");
+    const auto before = A::ComputeEcologySubHash(r);
+    ASSERT_EQ(A::HurtCreature(r, e, 1, kFromWest, 50, &species), A::CreatureHurt::Wounded);
+    const auto loss = A::CreatureHealthLoss(1, 140, 1.0f);
+    const auto healed =
+        50 + kRules.rest_ticks + (loss + kRules.heal_per_tick - 1) / kRules.heal_per_tick;
+    const auto calm_until = 50 + kRules.flee_ticks + 2700;
+    ASSERT_LT(healed, calm_until);
+
+    A::AdvanceCreatureWounds(r, healed, &species);
+    ASSERT_TRUE(r.all_of<C::CreatureWoundComponent>(e));
+    EXPECT_EQ(Health(r, e, healed), A::kFullCreatureHealth);
+    EXPECT_FALSE(r.get<C::CreatureWoundComponent>(e).flees);
+    EXPECT_EQ(A::CreatureCalmUntil(r.get<C::CreatureWoundComponent>(e), healed, 2700), calm_until);
+
+    A::AdvanceCreatureWounds(r, calm_until - 1, &species);
+    ASSERT_TRUE(r.all_of<C::CreatureWoundComponent>(e));
+
+    A::AdvanceCreatureWounds(r, calm_until, &species);
+    EXPECT_FALSE(r.all_of<C::CreatureWoundComponent>(e));
+    EXPECT_EQ(A::ComputeEcologySubHash(r), before);
+}
+
 TEST(CreatureWounds, ANewClockDoesNotKeepAnAnimalFleeing) {
     entt::registry r;
     const auto e = Animal(r);

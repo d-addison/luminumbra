@@ -237,6 +237,7 @@ struct AnimalHeard {
     float hip_height_m = 0.5f;
     AnimalMovement movement = AnimalMovement::Derived;
     AnimalDoing doing = AnimalDoing::Quiet;
+    std::optional<std::uint64_t> warning_tick{}; // Start tick of an active Warn stage.
 };
 
 // The distance between two beats of a trot, in which diagonal feet land together, from
@@ -272,6 +273,7 @@ private:
         float phase = 0.0f; // Of the current step or wingbeat.
         float rest_s = 0.0f;
         AnimalDoing doing = AnimalDoing::Quiet;
+        std::optional<std::uint64_t> warning_tick{};
         bool walking = false;
     };
     std::map<std::uint64_t, Seen> m_seen;

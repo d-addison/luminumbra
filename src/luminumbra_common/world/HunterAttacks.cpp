@@ -107,8 +107,66 @@ bool Ahead(const Threat& threat, std::int64_t dx, std::int64_t dz) {
     return dot > 0 && 2 * dot * dot >= (ax * ax + az * az) * (dx * dx + dz * dz);
 }
 
+bool WithinFireRange(const Place& at, const Place& fire) {
+    return Level(at, fire) < kT.fire_mm && std::abs(at.y - fire.y) < kT.fire_mm;
+}
+
+bool NearActiveHearth(const Hearths& hearths, const Place& at) {
+    return std::ranges::any_of(hearths.All(), [&](const auto& hearth) {
+        return Hearths::Rules().Read(hearth.bed).heat_milli != 0 &&
+               WithinFireRange(
+                   at, {hearth.position_mm[0], hearth.position_mm[1], hearth.position_mm[2]});
+    });
+}
+
+// Check clearance for the creature's actual Jolt controller capsule moving from `feet`
+// (on floor `here`) to `to` (on floor `there`) along unit horizontal heading `(x, z)`.
+bool StepClearsController(const Systems::PhysicsSystem& physics,
+                          const glm::vec3& feet,
+                          double here,
+                          const glm::vec3& to,
+                          double there,
+                          double x,
+                          double z) {
+    constexpr float kRadius = Systems::PhysicsSystem::kCreatureCapsuleRadiusM;
+    constexpr float kHeight = Systems::PhysicsSystem::kCreatureCapsuleHeightM;
+    constexpr float kPadding = Systems::PhysicsSystem::kCreatureCapsulePaddingM;
+    constexpr float kCylinderTop = Systems::PhysicsSystem::kCreatureCapsuleOffsetM +
+                                   Systems::PhysicsSystem::kCreatureCapsuleHalfHeightM;
+    const auto base = static_cast<float>(std::max(here, there));
+    const float low = base + static_cast<float>(kT.step_rise_m) + 0.001f;
+    const float mid = base + Systems::PhysicsSystem::kCreatureCapsuleOffsetM + 0.35f;
+    const float upper = base + kCylinderTop;
+    const float top = base + kHeight + kPadding;
+    const glm::vec3 lead{
+        to.x + static_cast<float>(x) * kRadius, 0.0f, to.z + static_cast<float>(z) * kRadius};
+
+    // Full vertical headroom above the destination floor up to the capsule crown.
+    if (physics.authority_hit({to.x, static_cast<float>(there) + 0.05f, to.z}, {to.x, top, to.z}))
+        return false;
+    // Leading-edge vertical headroom above the legal step and slope envelope.
+    if (physics.authority_hit({lead.x, low, lead.z}, {lead.x, top, lead.z}))
+        return false;
+    // Horizontal sweeps from feet to the capsule's leading face across its height.
+    for (const float y : {low, mid, top})
+        if (physics.authority_hit({feet.x, y, feet.z}, {lead.x, y, lead.z}))
+            return false;
+    // Lateral corridor width at the lower body and upper cylinder shoulder.
+    const glm::vec3 side{
+        -static_cast<float>(z) * (2.0f * kRadius), 0.0f, static_cast<float>(x) * (2.0f * kRadius)};
+    for (const float y : {low, upper}) {
+        const glm::vec3 center{to.x, y, to.z};
+        const float right = physics.authority_hit(center, center + side).value_or(1.0f);
+        const float left = physics.authority_hit(center, center - side).value_or(1.0f);
+        if (left + right < 1.0f)
+            return false;
+    }
+    return true;
+}
+
 std::optional<luminumbra::game::CreatureContact>
 Contact(GameSession& session,
+        const Hearths& hearths,
         entt::entity entity,
         std::uint32_t reach_mm,
         const body::BodyState& state,
@@ -132,6 +190,8 @@ Contact(GameSession& session,
             return std::nullopt;
     const auto from = At(transform->position);
     const Place at{state.position_mm[0], state.position_mm[1], state.position_mm[2]};
+    if (NearActiveHearth(hearths, from) || NearActiveHearth(hearths, at))
+        return std::nullopt;
     const std::int64_t dx = at.x - from.x, dz = at.z - from.z;
     const auto away = Level(dx, dz);
     if (away > reach_mm || std::abs(from.y - at.y) > kT.strike_height_mm ||
@@ -209,17 +269,17 @@ struct HunterAttacks::Scene {
     std::vector<Place> fires;
 
     [[nodiscard]] bool NearFire(const Place& at) const {
-        return std::ranges::any_of(fires, [&](const Place& fire) {
-            return Level(at, fire) < kT.fire_mm && std::abs(at.y - fire.y) < kT.fire_mm;
-        });
+        return std::ranges::any_of(fires,
+                                   [&](const Place& fire) { return WithinFireRange(at, fire); });
     }
     // What makes it bold, against what holds it back.
     [[nodiscard]] std::uint32_t Points(const Hunter& hunter, const Person& person) const {
         const auto& p = *hunter.params;
         const std::int64_t notice = p.notice_mm;
-        const std::int64_t near = std::max<std::int64_t>(notice - Level(hunter.at, person.at), 0);
+        const std::int64_t closeness =
+            std::max<std::int64_t>(notice - Level(hunter.at, person.at), 0);
         std::int64_t points =
-            p.boldness + p.close * near / notice +
+            p.boldness + p.close * closeness / notice +
             std::int64_t{p.injured} * (kFullHealth - person.health) / kFullHealth +
             std::int64_t{p.hungry} * hunter.hunger_ppm / 1'000'000;
         for (const auto& other : people)
@@ -272,9 +332,7 @@ struct HunterAttacks::Scene {
             if (!there || std::llround(std::abs(*there - *here) * 1000.0) >
                               std::llround(kT.step_rise_m * 1000.0))
                 return false;
-            // A level head ray clears the riser. Check at the higher of the two floors.
-            const auto head = static_cast<float>(std::max(*there, *here) + kHeadMm / 1000.0);
-            if (physics->authority_hit({feet.x, head, feet.z}, {to.x, head, to.z}))
+            if (!StepClearsController(*physics, feet, *here, to, *there, x, z))
                 return false;
             if (DeepWater(to, *there, kT.wade_m))
                 return false;
@@ -456,13 +514,9 @@ void HunterAttacks::Decide(GameSession& session, std::uint64_t tick) {
         if (person == scene.people.end() || person->wait_ticks >= remaining)
             continue;
         person->wait_ticks = remaining;
-        const auto wait = std::ranges::find(m_waits, key, &StrikeWait::key);
-        if (wait == m_waits.end())
-            m_waits.push_back({key, remaining});
-        else
-            wait->remaining = remaining;
+        RecordWait(key, remaining);
     }
-    const auto near = [&](const Place& at, const Params& params) {
+    const auto within_reach = [&](const Place& at, const Params& params) {
         return std::ranges::any_of(scene.people, [&](const Person& person) {
             const std::int64_t reach = person.safe  ? kT.safe_mm
                                        : person.fit ? std::int64_t{params.notice_mm} / person.hidden
@@ -498,7 +552,7 @@ void HunterAttacks::Decide(GameSession& session, std::uint64_t tick) {
         hunter.entity = entity;
         hunter.params = kind->second;
         hunter.at = At(registry.get<Comp::TransformComponent>(entity).position);
-        if (!threat && !near(hunter.at, *hunter.params))
+        if (!threat && !within_reach(hunter.at, *hunter.params))
             continue;
         ++m_considered;
         hunter.id = ai::CreatureId(registry, entity);
@@ -515,7 +569,7 @@ void HunterAttacks::Decide(GameSession& session, std::uint64_t tick) {
         hunter.rested =
             creature.last_action != static_cast<int>(ai::CreatureAction::Sleep) &&
             (!genome || genome->age_ticks >= session.GetReproductionTuning().maturity_ticks) &&
-            (!wound || tick >= hunter.flee_until + hunter.params->calm_ticks);
+            (!wound || tick >= ai::CreatureCalmUntil(*wound, tick, hunter.params->calm_ticks));
         hunter.warm = scene.NearFire(hunter.at);
         (threat ? busy : calm).push_back(hunter);
     }
@@ -692,9 +746,12 @@ void HunterAttacks::Strike(Scene& scene, Hunter& hunter, Person& person) {
     luminumbra::game::CreatureStrike strike;
     strike.creature = hunter.id;
     strike.target = person.key;
-    strike.resolve = [&session = scene.session, entity = hunter.entity, reach = params.reach_mm](
-                         const body::BodyState& state, std::span<const body::BodyImpact> impacts) {
-        return Contact(session, entity, reach, state, impacts);
+    strike.resolve = [&session = scene.session,
+                      &hearths = m_hearths,
+                      entity = hunter.entity,
+                      reach = params.reach_mm](const body::BodyState& state,
+                                               std::span<const body::BodyImpact> impacts) {
+        return Contact(session, hearths, entity, reach, state, impacts);
     };
     strike.mass_g = params.strike_mass_g;
     strike.closing_mm_s = static_cast<std::int32_t>(params.strike_speed_mm_s);
@@ -771,18 +828,41 @@ void HunterAttacks::Notice(Scene& scene, std::span<const Hunter> calm) {
     }
 }
 
+void HunterAttacks::RecordWait(const body::BodyKey& key, std::uint64_t remaining) {
+    if (key.kind != body::BodyKind::Avatar || key.id == 0 || key.id == kRuleEntity ||
+        remaining == 0)
+        return;
+    remaining = std::min(remaining, kT.strike_gap_ticks);
+    const auto wait = std::ranges::find_if(
+        m_waits, [&](const StrikeWait& entry) { return entry.key.id == key.id; });
+    if (wait == m_waits.end()) {
+        if (m_waits.size() < BodyHealthModule::kMaxPeople)
+            m_waits.push_back({key, remaining});
+        return;
+    }
+    if (wait->key.generation == key.generation)
+        wait->remaining = std::max(wait->remaining, remaining);
+    else if (key.generation > wait->key.generation)
+        *wait = {key, remaining};
+}
+
 void HunterAttacks::AfterStep(GameSession& session, std::uint64_t tick) {
     auto& registry = session.GetRegistry();
     const auto& report = session.BodyCombat();
     for (const auto& attempt : report.attempts) {
         if (attempt.tick != tick)
             continue;
-        m_waits.push_back({attempt.target, kT.strike_gap_ticks});
+        const auto* person = m_health.Find(attempt.target.id);
+        if (!person || person->key != attempt.target)
+            continue;
         for (const auto entity : registry.view<Threat, Comp::CreatureComponent>()) {
             auto& threat = registry.get<Threat>(entity);
             if (threat.stage != Stage::Recover || threat.since != tick ||
+                threat.target != attempt.target.id ||
+                threat.target_generation != attempt.target.generation ||
                 ai::CreatureId(registry, entity) != attempt.creature)
                 continue;
+            RecordWait(attempt.target, kT.strike_gap_ticks);
             threat.strike_tick = tick;
             const bool parried = std::ranges::any_of(report.impacts, [&](const auto& impact) {
                 const auto& by = impact.id.action.key;
@@ -881,14 +961,14 @@ ComponentCodec HunterAttacks::StrikeWaitCodec() {
     codec.decode = [](void* state,
                       entt::registry&,
                       std::span<const ComponentRecord> records) noexcept {
-        auto& waits = static_cast<HunterAttacks*>(state)->m_waits;
-        waits.clear();
+        auto& own = *static_cast<HunterAttacks*>(state);
+        own.m_waits.clear();
         for (const auto& record : records) {
             std::uint32_t generation = 0;
             for (std::size_t i = 0; i < 4; ++i)
                 generation |= std::uint32_t{static_cast<unsigned char>(record.bytes[i])} << (8 * i);
-            waits.push_back({{body::BodyKind::Avatar, record.entity, generation},
-                             static_cast<unsigned char>(record.bytes.back())});
+            own.RecordWait({body::BodyKind::Avatar, record.entity, generation},
+                           static_cast<unsigned char>(record.bytes.back()));
         }
     };
     return codec;

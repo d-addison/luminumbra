@@ -7,6 +7,7 @@
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/ai/CreatureTickAdmission.h"
 #include "luminumbra_common/ai/CreatureWounds.h"
+#include "luminumbra_common/ai/DistantPolicy.h"
 #include "luminumbra_common/components/MortalComponents.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
@@ -32,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -163,6 +165,19 @@ protected:
         // Only an admitted animal is saved.
         if (admit && !session->AdmitCreature(hunter))
             throw std::runtime_error("Hunter refused");
+        return hunter;
+    }
+    entt::entity ControlledHunter(const char* species, float x, float z, float hunger = 1.0f) {
+        const auto hunter = Hunter(species, x, z, hunger, false);
+        auto& registry = session->GetRegistry();
+        registry.emplace<Comp::CreatureControllerComponent>(hunter, true);
+        registry.emplace<Comp::CreatureLocomotionStateComponent>(hunter).grounded = true;
+        auto& genome = registry.emplace<Comp::CreatureGenomeComponent>(hunter);
+        genome.age_ticks = session->GetReproductionTuning().maturity_ticks;
+        genome.move_speed = 4.5f;
+        registry.get<Comp::CreatureComponent>(hunter).move_speed = genome.move_speed;
+        if (!session->AdmitCreature(hunter))
+            throw std::runtime_error("Controlled hunter refused");
         return hunter;
     }
     CreatureAttackParams Params(entt::entity hunter) const {
@@ -698,14 +713,32 @@ TEST_F(HunterAttacksTest, OnlyAHitThatHurtsDrivesItOff) {
 }
 
 TEST_F(HunterAttacksTest, AWeakHunterDoesNotStartAFight) {
+    const auto params = Support::Value(
+        session->GetSpeciesTable()->Find(Comp::CreatureSpeciesId16("gloomstalker"))->attack);
+    const luminumbra::ai::CreatureWoundRules rules{};
+    // Advance past both flee and calm windows so only the minimum-health check suppresses notice.
+    ASSERT_TRUE(Wait(static_cast<int>(rules.flee_ticks + params.calm_ticks)));
     const auto hunter = Bold();
-    auto& wound = session->GetRegistry().emplace<Comp::CreatureWoundComponent>(hunter);
-    wound.health = Params(hunter).min_health_ppm - 1;
-    wound.hit_tick = session->GetSimulationTickCount();
+    auto& registry = session->GetRegistry();
+    registry.get<Comp::CreatureComponent>(hunter).move_speed = 0.0f;
+    const auto now = session->GetSimulationTickCount();
+    const std::uint64_t hit_tick = 1;
+    const std::uint64_t final_weak_tick = now + 300;
+    ASSERT_GE(now + 1, hit_tick + rules.flee_ticks + params.calm_ticks);
+    const std::uint64_t healed_by_final =
+        (final_weak_tick - hit_tick - rules.rest_ticks) * rules.heal_per_tick;
+    ASSERT_LT(healed_by_final, params.min_health_ppm);
+    auto& wound = registry.emplace<Comp::CreatureWoundComponent>(hunter);
+    wound.hit_tick = hit_tick;
+    wound.health = static_cast<std::uint32_t>(params.min_health_ppm - 1 - healed_by_final);
+    ASSERT_LT(luminumbra::ai::CreatureHealthAt(wound, final_weak_tick), params.min_health_ppm);
+    ASSERT_GE(luminumbra::ai::CreatureHealthAt(wound, final_weak_tick + 1), params.min_health_ppm);
     for (int i = 0; i < 300; ++i) {
         ASSERT_TRUE(Tick());
         ASSERT_FALSE(ThreatOf(hunter)) << i;
     }
+    ASSERT_TRUE(Tick());
+    EXPECT_TRUE(In(hunter, Stage::Warn));
 }
 
 TEST_F(HunterAttacksTest, AHitBeforeJoiningCancelsTheStrikeAndStartsOneFleeWindow) {
@@ -889,16 +922,16 @@ TEST_F(HunterAttacksTest, NobodyAttacksAPersonThatIsDownOrJustReturned) {
     }));
     // A hunter near a person that just returned walks away from it.
     const auto& at = State(1).position_mm;
-    const auto near = Hunter("gloomstalker",
-                             static_cast<float>(at[0]) / 1000.0f,
-                             static_cast<float>(at[2]) / 1000.0f - 5.0f,
-                             1.0f);
-    const auto from = Away(near);
+    const auto nearby = Hunter("gloomstalker",
+                               static_cast<float>(at[0]) / 1000.0f,
+                               static_cast<float>(at[2]) / 1000.0f - 5.0f,
+                               1.0f);
+    const auto from = Away(nearby);
     for (int i = 0; i < 120; ++i) {
         ASSERT_TRUE(Tick());
-        ASSERT_FALSE(Attacks(near) || In(near, Stage::Warn)) << i;
+        ASSERT_FALSE(Attacks(nearby) || In(nearby, Stage::Warn)) << i;
     }
-    EXPECT_GT(Away(near), from + 2.0);
+    EXPECT_GT(Away(nearby), from + 2.0);
 }
 
 TEST_F(HunterAttacksTest, AFractionalBodyIdCannotPutSomeoneInAFreeCamera) {
@@ -909,8 +942,8 @@ TEST_F(HunterAttacksTest, AFractionalBodyIdCannotPutSomeoneInAFreeCamera) {
 }
 
 TEST_F(HunterAttacksTest, CrouchingAndLyingDownShortenTheNoticeRange) {
-    const auto near = Hunter("gloomstalker", kX, kZ - 4.0f);
-    const auto far = Hunter("gloomstalker", kX, kZ - 8.0f);
+    const auto closer = Hunter("gloomstalker", kX, kZ - 4.0f);
+    const auto farther = Hunter("gloomstalker", kX, kZ - 8.0f);
     const auto posture = [&](std::uint8_t value) {
         auto* entry = session->BodyRoster().Find(Key(1));
         if (!entry)
@@ -921,13 +954,13 @@ TEST_F(HunterAttacksTest, CrouchingAndLyingDownShortenTheNoticeRange) {
         return Tick();
     };
     ASSERT_TRUE(posture(2));
-    EXPECT_FALSE(ThreatOf(near));
-    EXPECT_FALSE(ThreatOf(far));
+    EXPECT_FALSE(ThreatOf(closer));
+    EXPECT_FALSE(ThreatOf(farther));
     ASSERT_TRUE(posture(1));
-    EXPECT_TRUE(In(near, Stage::Warn));
-    EXPECT_FALSE(ThreatOf(far));
+    EXPECT_TRUE(In(closer, Stage::Warn));
+    EXPECT_FALSE(ThreatOf(farther));
     ASSERT_TRUE(posture(0));
-    EXPECT_TRUE(In(far, Stage::Warn));
+    EXPECT_TRUE(In(farther, Stage::Warn));
 }
 
 TEST_F(HunterAttacksTest, NobodyAttacksAPersonInAFreeCamera) {
@@ -991,6 +1024,90 @@ TEST_F(HunterAttacksTest, AFireKeepsHuntersAway) {
         ASSERT_FALSE(Attacks(hunter) || In(hunter, Stage::Warn)) << i;
         ASSERT_FALSE(ThreatOf(newcomer)) << i;
     }
+}
+
+TEST_F(HunterAttacksTest, EnteringHearthProtectionOnTheContactTickInterruptsTheStrike) {
+    const auto start = State(1).position_mm;
+    const float px = static_cast<float>(start[0]) / 1000.0f;
+    const float pz = static_cast<float>(start[2]) / 1000.0f;
+    // 5 mm outside the 10 m radius so a single walk tick (~20 mm) crosses inside protection.
+    const float fire_z = pz + static_cast<float>(kT.fire_mm) / 1000.0f + 0.005f;
+    const float fire_y = session->GetWorldSystem()->GetTerrainHeightAt(px, fire_z);
+    ASSERT_TRUE(Command("hearth.place " + std::to_string(px) + ' ' + std::to_string(fire_y) + ' ' +
+                        std::to_string(fire_z) + " 0 8"));
+    for (int i = 0; i < 3; ++i)
+        ASSERT_TRUE(Command("hearth.add 1"));
+    ASSERT_TRUE(Command("hearth.light 1"));
+    ASSERT_TRUE(Wait(30));
+    ASSERT_EQ(session->PlacedHearths().size(), 1u);
+    const auto hearth = session->PlacedHearths().front();
+    ASSERT_NE(Hearths::Rules().Read(hearth.bed).heat_milli, 0);
+    const auto dist_to_fire = [&](std::int64_t x, std::int64_t z) {
+        return std::hypot(static_cast<double>(x - hearth.position_mm[0]),
+                          static_cast<double>(z - hearth.position_mm[2]));
+    };
+
+    // Player starts just outside the 10 m hearth radius and steps inside on the contact tick
+    // while staying within reach and directly ahead of the hunter's fixed aim.
+    const auto hunter = Hunter("gloomstalker", px, pz - 1.3f, 1.0f);
+    const auto params = Params(hunter);
+    ASSERT_TRUE(Until([&] { return In(hunter, Stage::WindUp); }));
+    ASSERT_TRUE(Wait(static_cast<int>(params.windup_ticks) - 1));
+    ASSERT_EQ(ThreatOf(hunter)->aim_x_mm, 0);
+    ASSERT_GT(ThreatOf(hunter)->aim_z_mm, 0);
+    ASSERT_GE(dist_to_fire(State(1).position_mm[0], State(1).position_mm[2]),
+              static_cast<double>(kT.fire_mm));
+
+    ASSERT_TRUE(Walk(0.0f, 1.0f));
+    ASSERT_LT(dist_to_fire(State(1).position_mm[0], State(1).position_mm[2]),
+              static_cast<double>(kT.fire_mm));
+    ASSERT_LT(Away(hunter) * 1000.0, static_cast<double>(params.reach_mm));
+    ASSERT_TRUE(In(hunter, Stage::Recover));
+    EXPECT_EQ(Health(1).health, kFullHealth);
+    EXPECT_TRUE(session->BodyCombat().impacts.empty());
+    EXPECT_EQ(ThreatOf(hunter)->strike_tick, 0u);
+    EXPECT_EQ(StrikeWait(), 0u);
+    ASSERT_TRUE(Tick());
+    EXPECT_TRUE(In(hunter, Stage::Leave));
+    session->GetRegistry().destroy(hunter);
+
+    // A hunter that enters hearth protection on the contact tick is interrupted too,
+    // even while the player remains outside the 10 m boundary and inside reach and cone.
+    for (int i = 0; i < 30 && dist_to_fire(State(1).position_mm[0], State(1).position_mm[2]) <
+                                  static_cast<double>(kT.fire_mm);
+         ++i)
+        ASSERT_TRUE(Walk(0.0f, -1.0f));
+    ASSERT_TRUE(Wait(10));
+    const auto p2 = State(1).position_mm;
+    ASSERT_GE(dist_to_fire(p2[0], p2[2]), static_cast<double>(kT.fire_mm));
+    const float p2x = static_cast<float>(p2[0]) / 1000.0f;
+    const float p2z = static_cast<float>(p2[2]) / 1000.0f;
+    const auto second = Hunter("gloomstalker", p2x - 1.3f, p2z, 1.0f);
+    ASSERT_TRUE(Until([&] { return In(second, Stage::WindUp); }));
+    ASSERT_TRUE(Wait(static_cast<int>(params.windup_ticks) - 1));
+    bool moved_into_fire = false;
+    GameSession::BodyTickHooks hooks;
+    hooks.before = [&](std::uint64_t) {
+        ASSERT_TRUE(In(second, Stage::Recover));
+        auto& pos = session->GetRegistry().get<Comp::TransformComponent>(second).position;
+        pos.x = p2x - 0.8f;
+        pos.z = static_cast<float>(hearth.position_mm[2] - kT.fire_mm + 350) / 1000.0f;
+        pos.y = session->GetWorldSystem()->GetTerrainHeightAt(pos.x, pos.z);
+        const auto hx = std::llround(static_cast<double>(pos.x) * 1000.0);
+        const auto hz = std::llround(static_cast<double>(pos.z) * 1000.0);
+        ASSERT_LT(dist_to_fire(hx, hz), static_cast<double>(kT.fire_mm));
+        ASSERT_LT(std::abs(p2[2] - hz), p2[0] - hx);
+        ASSERT_LT(Away(second) * 1000.0, static_cast<double>(params.reach_mm));
+        moved_into_fire = true;
+    };
+    session->SetBodyTickHooks(std::move(hooks));
+    ASSERT_TRUE(Tick());
+    session->SetBodyTickHooks({});
+    ASSERT_TRUE(moved_into_fire);
+    EXPECT_EQ(Health(1).health, kFullHealth);
+    EXPECT_TRUE(session->BodyCombat().impacts.empty());
+    EXPECT_EQ(ThreatOf(second)->strike_tick, 0u);
+    EXPECT_EQ(StrikeWait(), 0u);
 }
 
 // --- What it cannot reach ---
@@ -1126,7 +1243,8 @@ TEST_F(HunterAttacksTest, AWalkableCeilingAndALowLedgeAllowForwardProgress) {
     body::SolidDescriptor slab;
     slab.key = {75, 1, 1};
     slab.half_extents = {1.0f, 0.1f, 1.0f};
-    for (const float height : {1.0f, 0.9f, 0.3f}) {
+    // Ceilings above the real 2.6 m capsule and a 0.4 m step ledge allow forward progress.
+    for (const float height : {2.9f, 2.8f, 0.3f}) {
         SCOPED_TRACE(height);
         slab.center = feet + Vec3(0, height, height < 0.5f ? 1.3f : 0.3f);
         ASSERT_TRUE(physics->register_collision_solid(slab));
@@ -1137,6 +1255,79 @@ TEST_F(HunterAttacksTest, AWalkableCeilingAndALowLedgeAllowForwardProgress) {
         EXPECT_GT(feet.z, z);
         physics->remove_collision_solid(slab.key);
     }
+    // Low ceilings that clear 0.7 m but cannot accommodate the 2.6 m capsule block straight
+    // progress.
+    for (const float height : {2.4f, 1.0f, 0.9f}) {
+        SCOPED_TRACE(height);
+        slab.center = feet + Vec3(0, height, 0.3f);
+        ASSERT_TRUE(physics->register_collision_solid(slab));
+        ASSERT_NO_FATAL_FAILURE(DecideNext());
+        ASSERT_TRUE(In(hunter, Stage::Close));
+        EXPECT_LE(ThreatOf(hunter)->go_z, 0.0f);
+        physics->remove_collision_solid(slab.key);
+    }
+}
+
+TEST_F(HunterAttacksTest, AControlledHunterSteersAroundALowTerrainArchAndUnderAHighOne) {
+    auto* physics = session->GetPhysicsSystem();
+    auto* world = session->GetWorldSystem();
+    auto& registry = session->GetRegistry();
+    ASSERT_NE(physics, nullptr);
+    ASSERT_NE(world, nullptr);
+    const auto player_mm = State(1).position_mm;
+    const float px = static_cast<float>(player_mm[0]) / 1000.0f;
+    const float py = static_cast<float>(player_mm[1]) / 1000.0f;
+    const float pz = static_cast<float>(player_mm[2]) / 1000.0f;
+
+    // A low terrain arch whose underside clears the old 0.7 m ray but blocks the real
+    // 2.6 m creature capsule, with open terrain to the sides.
+    const float arch_z = pz - 2.6f;
+    const float arch_y = world->GetTerrainHeightAt(px, arch_z);
+    ASSERT_TRUE(session->EditTerrain({px, arch_y + 2.8f, arch_z}, 1.3f, true));
+    const Vec3 low_from{px, world->GetTerrainHeightAt(px, pz - 5.0f) + 0.7f, pz - 5.0f};
+    const Vec3 low_to{px, py + 0.7f, pz};
+    ASSERT_FALSE(physics->authority_hit(low_from, low_to))
+        << "the 0.7 m ray passes underneath the arch";
+    ASSERT_TRUE(physics->authority_hit({px, arch_y + 2.2f, pz - 5.0f}, {px, arch_y + 2.2f, pz}))
+        << "the terrain arch blocks the upper capsule";
+
+    const auto hunter = ControlledHunter("gloomstalker", px, pz - 5.0f, 1.0f);
+    ASSERT_TRUE(Tick());
+    ASSERT_TRUE(registry.all_of<Comp::CreaturePhysicsComponent>(hunter));
+    double max_sidestep = 0.0;
+    ASSERT_TRUE(Until(
+        [&] {
+            const auto& pos = registry.get<Comp::TransformComponent>(hunter).position;
+            max_sidestep = std::max(max_sidestep, std::abs(static_cast<double>(pos.x) - px));
+            return In(hunter, Stage::WindUp);
+        },
+        400))
+        << "the controlled hunter must take the open side route around the low terrain arch";
+    EXPECT_GT(max_sidestep, 1.0);
+    registry.destroy(hunter);
+    ASSERT_TRUE(Wait(5));
+
+    // A high terrain arch above the 2.6 m capsule allows the controlled hunter straight through.
+    const float high_z = pz + 2.5f;
+    const float high_y = world->GetTerrainHeightAt(px, high_z);
+    ASSERT_TRUE(session->EditTerrain({px, high_y + 4.4f, high_z}, 1.2f, true));
+    ASSERT_TRUE(physics->authority_hit({px, high_y + 0.2f, high_z}, {px, high_y + 5.0f, high_z}));
+    ASSERT_FALSE(physics->authority_hit(
+        {px, high_y + 0.2f, high_z},
+        {px, high_y + Luminumbra::Systems::PhysicsSystem::kCreatureCapsuleHeightM + 0.1f, high_z}));
+
+    const auto under = ControlledHunter("gloomstalker", px, pz + 4.5f, 1.0f);
+    ASSERT_TRUE(Tick());
+    ASSERT_TRUE(registry.all_of<Comp::CreaturePhysicsComponent>(under));
+    double max_drift = 0.0;
+    ASSERT_TRUE(Until(
+        [&] {
+            const auto& pos = registry.get<Comp::TransformComponent>(under).position;
+            max_drift = std::max(max_drift, std::abs(static_cast<double>(pos.x) - px));
+            return In(under, Stage::WindUp);
+        },
+        300));
+    EXPECT_LT(max_drift, 0.75);
 }
 
 TEST_F(HunterAttacksTest, ARegisteredSolidStopsNoticeAndADrawnBackStrike) {
@@ -1251,6 +1442,71 @@ TEST_F(HunterAttacksTest, AGapBetweenPublishedColumnsBlocksSight) {
     EXPECT_FALSE(physics->authority_hit(anchors.front(), anchors.back()));
 }
 
+TEST_F(HunterAttacksTest, AuthorityRaysReusePublishedCollisionShapesPastTheFallbackCache) {
+    auto* physics = session->GetPhysicsSystem();
+    auto* world = session->GetWorldSystem();
+    ASSERT_NE(physics, nullptr);
+    ASSERT_NE(world, nullptr);
+
+    const float px = static_cast<float>(State(1).position_mm[0]) / 1000.0f;
+    const float pz = static_cast<float>(State(1).position_mm[2]) / 1000.0f;
+    // Publish 5 disjoint 3x3 rings = 45 distinct published columns (> 32 fallback slots).
+    std::array<Vec3, 5> anchors{};
+    for (std::size_t i = 0; i < anchors.size(); ++i) {
+        const float x = px + static_cast<float>(i) * 96.0f;
+        anchors[i] = {x, world->GetTerrainHeightAt(x, pz), pz};
+    }
+    ASSERT_TRUE(
+        physics->prepare_simulation_collisions(anchors, session->GetSimulationTickCount() + 1));
+    ASSERT_GE(physics->simulation_collision_sample_count(), 45u);
+
+    std::vector<Vec3> centers;
+    centers.reserve(45);
+    for (const auto& anchor : anchors) {
+        const auto base = world->world_to_chunk_coords(anchor);
+        for (int dz = -1; dz <= 1; ++dz) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                const float x = static_cast<float>((base.x + dx) * Luminumbra::CHUNK_SIZE_X) + 8.0f;
+                const float z = static_cast<float>((base.z + dz) * Luminumbra::CHUNK_SIZE_Z) + 8.0f;
+                centers.emplace_back(x, world->GetTerrainHeightAt(x, z), z);
+            }
+        }
+    }
+    ASSERT_EQ(centers.size(), 45u);
+
+    // Steady-state authority rays across 45 (> 32) published columns construct zero new shapes.
+    const auto steady = physics->terrain_shape_build_count();
+    for (int round = 0; round < 3; ++round) {
+        for (const auto& c : centers) {
+            const auto hit = physics->authority_hit(c + Vec3(0, 4, 0), c - Vec3(0, 4, 0));
+            ASSERT_TRUE(hit) << round;
+        }
+        EXPECT_EQ(physics->terrain_shape_build_count(), steady) << round;
+    }
+
+    // An unpublished column builds once in the bounded fallback cache and then reuses it.
+    const float far_x = px + 1200.0f;
+    const float far_y = world->GetTerrainHeightAt(far_x, pz);
+    const Vec3 far_from{far_x, far_y + 4.0f, pz};
+    const Vec3 far_to{far_x, far_y - 4.0f, pz};
+    ASSERT_TRUE(physics->authority_hit(far_from, far_to));
+    EXPECT_EQ(physics->terrain_shape_build_count(), steady + 1);
+    ASSERT_TRUE(physics->authority_hit(far_from, far_to));
+    EXPECT_EQ(physics->terrain_shape_build_count(), steady + 1);
+
+    // Editing a published column without republishing misses the stale published shape,
+    // rebuilds via the fallback cache against the new samples, and reuses that entry.
+    const Vec3 edited = centers.front();
+    ASSERT_TRUE(world->PrepareTerrainVoxelEdit(edited + Vec3(0, 1.0f, 0), 1.6f));
+    ASSERT_GT(world->EditTerrainVoxel(edited + Vec3(0, 1.0f, 0), 1.6f, true, nullptr), 0);
+    const auto edited_hit = physics->authority_hit(edited + Vec3(0, 4, 0), edited - Vec3(0, 4, 0));
+    ASSERT_TRUE(edited_hit);
+    EXPECT_LT(*edited_hit, 0.45f);
+    EXPECT_EQ(physics->terrain_shape_build_count(), steady + 2);
+    ASSERT_TRUE(physics->authority_hit(edited + Vec3(0, 4, 0), edited - Vec3(0, 4, 0)));
+    EXPECT_EQ(physics->terrain_shape_build_count(), steady + 2);
+}
+
 TEST_F(HunterAttacksTest, APersonOnAHighMoundIsOutOfReach) {
     const float x = kX + 14.0f;
     const float z = kZ;
@@ -1333,15 +1589,18 @@ TEST_F(HunterAttacksTest, DeepWaterStopsAHunterAndItGivesUp) {
     EXPECT_FALSE(Attacks(hunter) || In(hunter, Stage::Warn));
 
     // Cut a pit below the original water bed. The open pit is flooded, while the
-    // same path under a roof is dry. Both checks use the very same floor.
+    // same path under a walkable cave roof is dry. Both checks use the very same floor.
     const float bed = world->GetTerrainHeightAt(from_x, from_z);
+    const float water = world->WaterLevelAt(from_x, from_z);
     ASSERT_TRUE(session->EditTerrain({from_x, bed, from_z}, 3.0f, false));
+    ASSERT_TRUE(session->EditTerrain({from_x, bed - 1.5f, from_z}, 3.0f, false));
     auto* physics = session->GetPhysicsSystem();
     const auto bottom =
-        physics->authority_hit({from_x, bed + 1, from_z}, {from_x, bed - 5, from_z});
+        physics->authority_hit({from_x, bed + 1, from_z}, {from_x, bed - 6, from_z});
     ASSERT_TRUE(bottom);
-    const float floor = bed + 1 - *bottom * 6;
+    const float floor = bed + 1 - *bottom * 7;
     ASSERT_LT(floor, bed - 1.5f);
+    ASSERT_GT(water - floor, Luminumbra::Systems::PhysicsSystem::kCreatureCapsuleHeightM + 0.4f);
     auto& registry = session->GetRegistry();
     registry.get<Comp::TransformComponent>(hunter).position = {from_x, floor, from_z};
     ASSERT_TRUE(In(hunter, Stage::Leave));
@@ -1355,7 +1614,7 @@ TEST_F(HunterAttacksTest, DeepWaterStopsAHunterAndItGivesUp) {
     EXPECT_EQ(threat.go_z, 0.0f);
     body::SolidDescriptor roof;
     roof.key = {78, 1, 1};
-    roof.center = {from_x, floor + 1.4f, from_z};
+    roof.center = {from_x, floor + 2.8f, from_z};
     roof.half_extents = {1.5f, 0.1f, 1.5f};
     ASSERT_TRUE(physics->register_collision_solid(roof));
     ASSERT_NO_FATAL_FAILURE(DecideNext(2));
@@ -1445,6 +1704,124 @@ TEST(HunterRules, AWorldReopenedBeforeItsFirstTickKeepsTheOptOut) {
     }
 }
 
+TEST(HunterRules, ALightlyWoundedCalmHunterKeepsItsCalmPeriodAcrossHealingAndReload) {
+    namespace ai = luminumbra::ai;
+    Support::HeadlessRoot root;
+    WithAnimals(root, false);
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    const auto configure = [&](GameSession& game, SessionPlayers& session_players) {
+        game.SetRootPath(root.root_string());
+        game.SetJobSystem(&jobs);
+        game.SetActiveRegionsEnabled(true);
+        game.SetAetherStateEnabled(true);
+        WithItems(game);
+        ASSERT_TRUE(session_players.Register(game, Support::SessionPolicy(), MakeSessionSeeds({})));
+    };
+    const auto opts = [] {
+        return OwnerContinuationOptions{.owner_continuation = true,
+                                        .body_plan = Support::SessionBodyPlan()};
+    };
+    std::string world_id;
+    std::uint64_t hit_tick = 0;
+    std::uint64_t calm_until = 0;
+    std::uint64_t hunter_id = 0;
+    constexpr float kX = 100.0f;
+    constexpr float kZ = 100.0f;
+    const ai::CreatureWoundRules rules{};
+    {
+        SessionPlayers session_players;
+        std::vector<PlayerAvatar> session_avatars;
+        GameSession game(opts());
+        ASSERT_NO_FATAL_FAILURE(configure(game, session_players));
+        ASSERT_TRUE(game.CreateWorld("CalmReload", "1337", "default")) << game.GetWorldOpenError();
+        game.ConfigureOwnerContinuation(session_avatars, 0, false, false);
+        const float y = game.GetWorldSystem()->GetTerrainHeightAt(kX, kZ);
+        game.SetReplicatedSimulationAnchors({{kX, y, kZ}});
+        auto& registry = game.GetRegistry();
+        const auto existing = registry.view<Comp::CreatureComponent>();
+        registry.destroy(existing.begin(), existing.end());
+
+        const auto hunter = registry.create();
+        registry.emplace<Comp::TransformComponent>(hunter).position =
+            Vec3{kX, game.GetWorldSystem()->GetTerrainHeightAt(kX, kZ - 4.0f), kZ - 4.0f};
+        auto& creature = registry.emplace<Comp::CreatureComponent>(hunter);
+        creature.species_id = Comp::CreatureSpeciesId16("gloomstalker");
+        creature.is_predator = true;
+        creature.move_speed = 0.0f;
+        ASSERT_TRUE(game.AdmitCreature(hunter));
+        hunter_id = ai::CreatureId(registry, hunter);
+        const auto* species = game.GetSpeciesTable()->Find(creature.species_id);
+        ASSERT_NE(species, nullptr);
+        const auto params = Support::Value(species->attack);
+
+        const auto step_no_players = [&] {
+            ASSERT_EQ(game.TickSimulation(game.GetSimulationClock().fixed_dt()), 1u);
+            ASSERT_FALSE(game.GetRegionSchedulerFault());
+        };
+        ASSERT_NO_FATAL_FAILURE(step_no_players());
+        hit_tick = game.GetSimulationTickCount();
+        ASSERT_EQ(ai::HurtCreature(registry, hunter, 1, {kX, kZ}, hit_tick, game.GetSpeciesTable()),
+                  ai::CreatureHurt::Wounded);
+        ASSERT_FALSE(registry.all_of<Threat>(hunter));
+        const auto loss =
+            ai::kFullCreatureHealth - registry.get<Comp::CreatureWoundComponent>(hunter).health;
+        const auto healed_tick =
+            hit_tick + rules.rest_ticks + (loss + rules.heal_per_tick - 1) / rules.heal_per_tick;
+        calm_until = hit_tick + rules.flee_ticks + params.calm_ticks;
+        ASSERT_LT(healed_tick + 10, calm_until);
+
+        while (game.GetSimulationTickCount() < healed_tick + 10)
+            ASSERT_NO_FATAL_FAILURE(step_no_players());
+        ASSERT_TRUE(registry.all_of<Comp::CreatureWoundComponent>(hunter));
+        const auto& wound = registry.get<Comp::CreatureWoundComponent>(hunter);
+        EXPECT_EQ(wound.hit_tick, hit_tick);
+        EXPECT_EQ(ai::CreatureHealthAt(wound, game.GetSimulationTickCount()),
+                  ai::kFullCreatureHealth);
+        EXPECT_FALSE(wound.flees);
+        EXPECT_FALSE(registry.all_of<Threat>(hunter));
+
+        world_id = game.GetMetadata().worldId;
+        ASSERT_TRUE(game.SaveWorldState());
+    }
+
+    SessionPlayers reloaded_players;
+    std::vector<PlayerAvatar> reloaded_avatars;
+    GameSession reloaded(opts());
+    ASSERT_NO_FATAL_FAILURE(configure(reloaded, reloaded_players));
+    ASSERT_TRUE(reloaded.LoadWorld(world_id)) << reloaded.GetWorldOpenError();
+    reloaded.ConfigureOwnerContinuation(reloaded_avatars, 0, false, false);
+    auto& registry = reloaded.GetRegistry();
+    entt::entity hunter = entt::null;
+    for (const auto e : registry.view<Comp::CreatureComponent>())
+        if (ai::CreatureId(registry, e) == hunter_id)
+            hunter = e;
+    ASSERT_NE(hunter, entt::null);
+    ASSERT_TRUE(registry.all_of<Comp::CreatureWoundComponent>(hunter));
+    EXPECT_EQ(registry.get<Comp::CreatureWoundComponent>(hunter).hit_tick, hit_tick);
+    EXPECT_FALSE(registry.all_of<Threat>(hunter));
+
+    const auto advance = [&](std::vector<SessionEvent> events = {}) {
+        SessionTickRecord record;
+        record.tick = reloaded.GetSimulationTickCount() + 1;
+        record.events = std::move(events);
+        return Support::AdvanceSession(reloaded, reloaded_avatars, reloaded_players, record);
+    };
+    ASSERT_TRUE(advance({Support::Arrival(1, Support::StandingEye(reloaded, kX, kZ))}));
+    ASSERT_LT(reloaded.GetSimulationTickCount(), calm_until - 1);
+    while (reloaded.GetSimulationTickCount() < calm_until - 1) {
+        ASSERT_TRUE(advance());
+        ASSERT_FALSE(registry.all_of<Threat>(hunter)) << reloaded.GetSimulationTickCount();
+        ASSERT_TRUE(registry.all_of<Comp::CreatureWoundComponent>(hunter));
+    }
+    ASSERT_EQ(reloaded.GetSimulationTickCount(), calm_until - 1);
+    ASSERT_TRUE(advance());
+    ASSERT_EQ(reloaded.GetSimulationTickCount(), calm_until);
+    ASSERT_TRUE(registry.all_of<Threat>(hunter));
+    EXPECT_EQ(registry.get<Threat>(hunter).stage, Stage::Warn);
+    EXPECT_FALSE(registry.all_of<Comp::CreatureWoundComponent>(hunter));
+}
+
 void FreezeAndThaw(bool attacks) {
     namespace ai = luminumbra::ai;
     Support::HeadlessRoot root;
@@ -1468,7 +1845,10 @@ void FreezeAndThaw(bool attacks) {
     ASSERT_TRUE(game.AdmitCreature(hunter));
     const auto wounded = registry.create();
     registry.emplace<Comp::TransformComponent>(wounded).position = {101, 100, 100};
-    registry.emplace<Comp::CreatureComponent>(wounded, creature);
+    auto prey = creature;
+    prey.is_predator = false;
+    prey.species_id = Comp::CreatureSpeciesId16("tide_grazer");
+    registry.emplace<Comp::CreatureComponent>(wounded, prey);
     ASSERT_TRUE(game.AdmitCreature(wounded));
     const auto step = [&] {
         ASSERT_EQ(game.TickSimulation(game.GetSimulationClock().fixed_dt()), 1u);
@@ -1656,6 +2036,92 @@ TEST_F(HunterAttacksTest, StrikeWaitRecordsRoundTripWithGenerationsAndRejectInva
     EXPECT_EQ(saved, bytes);
 }
 
+TEST_F(HunterAttacksTest, TwoCreaturesTargetingOneAvatarKeepAUniqueEncodableWait) {
+    auto& registry = session->GetRegistry();
+    // Completed attempts without a corresponding hunter threat add no wait and keep checkpoints
+    // valid.
+    for (const std::uint64_t id : {std::uint64_t{9001}, std::uint64_t{9002}}) {
+        luminumbra::game::CreatureStrike strike;
+        strike.creature = id;
+        strike.target = Key(1);
+        strike.mass_g = 2'000;
+        strike.closing_mm_s = 1'800;
+        strike.resolve = [](const body::BodyState&, std::span<const body::BodyImpact>) {
+            return std::optional(luminumbra::game::CreatureContact{.missed = true});
+        };
+        ASSERT_TRUE(session->StrikeAvatar(strike));
+    }
+    ASSERT_TRUE(Tick());
+    EXPECT_EQ(session->BodyCombat().attempts.size(), 2u);
+    EXPECT_EQ(StrikeWait(), 0u);
+    ASSERT_NO_FATAL_FAILURE(Together(2));
+
+    // Two hunters completing attempts against the same avatar in the same tick collapse into
+    // one wait record for that avatar id and round-trip cleanly through a checkpoint.
+    const auto first = Hunter("gloomstalker", kX, kZ - 1.3f, 1.0f);
+    ASSERT_TRUE(Until([&] { return In(first, Stage::WindUp); }));
+    const auto params = Params(first);
+    ASSERT_TRUE(Wait(static_cast<int>(params.windup_ticks) - 1));
+
+    const auto second = Hunter("gloomstalker", kX, kZ + 1.3f, 1.0f);
+    auto& second_threat = registry.emplace<Threat>(second);
+    second_threat.stage = Stage::WindUp;
+    second_threat.since = session->GetSimulationTickCount() + 1 - params.windup_ticks;
+    second_threat.seen_tick = session->GetSimulationTickCount();
+    second_threat.target = Key(1).id;
+    second_threat.target_generation = Key(1).generation;
+    second_threat.aim_z_mm = -1000;
+
+    luminumbra::game::CreatureStrike extra;
+    extra.creature = luminumbra::ai::CreatureId(registry, second);
+    extra.target = Key(1);
+    extra.mass_g = params.strike_mass_g;
+    extra.closing_mm_s = static_cast<std::int32_t>(params.strike_speed_mm_s);
+    extra.item = params.strike_region;
+    extra.resolve = [](const body::BodyState&, std::span<const body::BodyImpact>) {
+        return std::optional(luminumbra::game::CreatureContact{.missed = true});
+    };
+    ASSERT_TRUE(session->StrikeAvatar(extra));
+
+    ASSERT_TRUE(Tick());
+    const auto strike_tick = session->GetSimulationTickCount();
+    ASSERT_EQ(session->BodyCombat().attempts.size(), 2u);
+    EXPECT_EQ(ThreatOf(first)->strike_tick, strike_tick);
+    EXPECT_EQ(ThreatOf(second)->strike_tick, strike_tick);
+    EXPECT_EQ(StrikeWait(), kT.strike_gap_ticks);
+    ASSERT_NO_FATAL_FAILURE(Together(5));
+
+    // A hunter threat with a mismatched target generation cannot refresh or duplicate the wait.
+    const auto third = Hunter("gloomstalker", kX + 1.3f, kZ, 1.0f);
+    const auto wait_before = StrikeWait();
+    ASSERT_GT(wait_before, 1u);
+    luminumbra::game::CreatureStrike stale;
+    stale.creature = luminumbra::ai::CreatureId(registry, third);
+    stale.target = Key(1);
+    stale.mass_g = params.strike_mass_g;
+    stale.closing_mm_s = static_cast<std::int32_t>(params.strike_speed_mm_s);
+    stale.resolve = [](const body::BodyState&, std::span<const body::BodyImpact>) {
+        return std::optional(luminumbra::game::CreatureContact{.missed = true});
+    };
+    ASSERT_TRUE(session->StrikeAvatar(stale));
+    GameSession::BodyTickHooks hooks;
+    hooks.before = [&](std::uint64_t tick) {
+        auto& third_threat = registry.get_or_emplace<Threat>(third);
+        third_threat.stage = Stage::Recover;
+        third_threat.since = tick;
+        third_threat.until = tick + params.recover_ticks;
+        third_threat.seen_tick = tick;
+        third_threat.target = Key(1).id;
+        third_threat.target_generation = Key(1).generation + 1;
+    };
+    session->SetBodyTickHooks(std::move(hooks));
+    ASSERT_TRUE(Tick());
+    session->SetBodyTickHooks({});
+    EXPECT_EQ(ThreatOf(third)->strike_tick, 0u);
+    EXPECT_EQ(StrikeWait(), wait_before - 1);
+    ASSERT_NO_FATAL_FAILURE(Together(2));
+}
+
 TEST_F(HunterAttacksTest, FightingBackDrivesOffTheWoundedHunterAndLeavesThePackIntact) {
     auto& registry = session->GetRegistry();
     const auto front = Hunter("gloomstalker", kX, kZ + 1, 1);
@@ -1690,10 +2156,13 @@ struct LongRun {
     std::size_t deaths = 0;
     std::vector<std::uint64_t> placed;
     std::size_t engaged = 0;
+    std::size_t distinct_squares = 0;
+    std::map<std::uint64_t, std::size_t> strikes_by_hunter;
 };
 
 LongRun
 RunBesidePlayer(Luminumbra::JobSystem& jobs, const std::string& root, bool attack, int ticks) {
+    namespace ai = luminumbra::ai;
     SessionPlayers players;
     std::vector<PlayerAvatar> avatars;
     auto session = Support::SessionBodyWorld(root, jobs, players, {}, WithItems);
@@ -1705,7 +2174,57 @@ RunBesidePlayer(Luminumbra::JobSystem& jobs, const std::string& root, bool attac
         if (!Support::AdvanceSession(*session, avatars, players, record))
             throw std::runtime_error("Tick failed");
     };
-    step({Support::Arrival(1, Support::StandingEye(*session, 100.0f, 100.0f))});
+    auto* world = session->GetWorldSystem();
+    auto* physics = session->GetPhysicsSystem();
+    constexpr std::array<Vec3, 4> quadrants{
+        {{-1.0f, 0, -1.0f}, {1.0f, 0, -1.0f}, {-1.0f, 0, 1.0f}, {1.0f, 0, 1.0f}}};
+    // Pick a deterministic dry, rock-free 64 m square corner inside region (0, 0) so each
+    // placed predator occupies its own legal square under the shipped predator-density rule.
+    std::vector<std::pair<int, int>> corners;
+    for (int sx = 1; sx <= 7; ++sx)
+        for (int sz = 1; sz <= 7; ++sz)
+            corners.emplace_back(sx, sz);
+    std::ranges::sort(corners, {}, [](const std::pair<int, int>& c) {
+        const double dx = static_cast<double>(c.first * 64) - 100.0;
+        const double dz = static_cast<double>(c.second * 64) - 100.0;
+        return std::tuple{dx * dx + dz * dz, c.first, c.second};
+    });
+    std::optional<Vec3> corner;
+    std::vector<Vec3> open_quadrants;
+    for (const auto [sx, sz] : corners) {
+        const float bx = static_cast<float>(sx * 64);
+        const float bz = static_cast<float>(sz * 64);
+        const float by = world->GetTerrainHeightAt(bx, bz);
+        if (world->WaterLevelAt(bx, bz) - by > 0.0f)
+            continue;
+        const Vec3 clear = physics->feet_clear_of_rocks({bx, by, bz});
+        if (std::hypot(static_cast<double>(clear.x) - bx, static_cast<double>(clear.z) - bz) > 0.1)
+            continue;
+        std::string spawn_error;
+        if (!session->ProbeBodySpawn(Support::StandingEye(*session, bx, bz), spawn_error))
+            continue;
+        std::vector<Vec3> usable;
+        for (const auto& off : quadrants) {
+            const float ox = bx + off.x;
+            const float oz = bz + off.z;
+            const float oy = world->GetTerrainHeightAt(ox, oz);
+            if (world->WaterLevelAt(ox, oz) - oy > kT.wade_m ||
+                std::abs(oy - by) > static_cast<float>(kT.strike_height_mm) / 1000.0f - 0.2f)
+                continue;
+            if (physics->authority_hit({ox, oy + 0.7f, oz}, {bx, by + 1.0f, bz}))
+                continue;
+            usable.push_back(off);
+        }
+        if (usable.size() >= kHunters.size()) {
+            corner = Vec3{bx, by, bz};
+            open_quadrants = std::move(usable);
+            break;
+        }
+    }
+    if (!corner)
+        throw std::runtime_error("No dry 64 m square corner found in region (0, 0)");
+
+    step({Support::Arrival(1, Support::StandingEye(*session, corner->x, corner->z))});
     session->Hunters()->SetAttackPlayers(false);
     auto& registry = session->GetRegistry();
     const auto alive = [&](entt::entity e) {
@@ -1718,7 +2237,7 @@ RunBesidePlayer(Luminumbra::JobSystem& jobs, const std::string& root, bool attac
             const auto* kind = session->GetSpeciesTable()->Find(
                 registry.get<Comp::CreatureComponent>(e).species_id);
             if (kind && kind->attack) {
-                const auto id = luminumbra::ai::CreatureId(registry, e);
+                const auto id = ai::CreatureId(registry, e);
                 now.founders.push_back(id);
                 if (alive(e)) {
                     now.hunters.push_back(id);
@@ -1743,8 +2262,22 @@ RunBesidePlayer(Luminumbra::JobSystem& jobs, const std::string& root, bool attac
     LongRun run;
     for (int i = 0; i < 30; ++i)
         step();
-    // Place one adult of each available hunting species inside its reach. Move the
-    // saved coarse position too, so promotion cannot put it back at its old site.
+    const auto* policy = session->GetDistantPolicy();
+    if (!policy || !policy->Bounds())
+        throw std::runtime_error("Expected shipped distant policy with wildlife bounds");
+    const auto square_of_pos = [](const Vec3& p) {
+        return ai::DistantPolicy::SquareAt(std::llround(static_cast<double>(p.x) * 1000.0),
+                                           std::llround(static_cast<double>(p.z) * 1000.0));
+    };
+    const auto square_of_entity = [&](entt::entity e) {
+        if (const auto* coarse = registry.try_get<Comp::CreatureCoarseComponent>(e);
+            coarse && coarse->tier == Comp::CreatureTier::Coarse)
+            return ai::DistantPolicy::SquareAt(coarse->x_mm, coarse->z_mm);
+        return square_of_pos(registry.get<Comp::TransformComponent>(e).position);
+    };
+    // Place one adult of each available hunting species inside its reach in distinct legal 64 m
+    // squares around the corner. Move the saved coarse position too, so promotion cannot put it
+    // back at its old site.
     std::vector<entt::entity> founders;
     for (const auto e : registry.view<Comp::CreatureComponent>()) {
         const auto* kind =
@@ -1756,27 +2289,54 @@ RunBesidePlayer(Luminumbra::JobSystem& jobs, const std::string& root, bool attac
         const auto& owner = registry.get<Comp::CreatureRegionComponent>(e);
         return std::tuple{owner.owner_x != 0 || owner.owner_z != 0, owner.persistent_id};
     });
-    const auto at = avatars.front().position;
-    constexpr std::array<Vec3, 3> offsets{{{1.3f, 0, 0}, {-1.3f, 0, 0}, {0, 0, 1.3f}}};
-    std::vector<entt::entity> placed;
-    std::uint64_t encounter = 0;
+    std::vector<entt::entity> chosen;
     for (const auto* name : kHunters) {
         const auto found = std::ranges::find_if(founders, [&](entt::entity e) {
             return registry.get<Comp::CreatureComponent>(e).species_id ==
                    Comp::CreatureSpeciesId16(name);
         });
-        if (found == founders.end())
+        if (found != founders.end())
+            chosen.push_back(*found);
+    }
+    ai::DistantPopulation census;
+    for (const auto e : registry.view<Comp::CreatureComponent, Comp::TransformComponent>()) {
+        if (!alive(e) || std::ranges::find(chosen, e) != chosen.end())
             continue;
-        const auto e = *found;
+        policy->Arrive(
+            census, square_of_entity(e), registry.get<Comp::CreatureComponent>(e).is_predator);
+    }
+
+    const auto at = avatars.front().position;
+    std::vector<entt::entity> placed;
+    std::set<ai::SquareKey> placed_squares;
+    std::uint64_t encounter = 0;
+    for (const auto e : chosen) {
         const auto species = registry.get<Comp::CreatureComponent>(e).species_id;
         const auto params = Support::Value(session->GetSpeciesTable()->Find(species)->attack);
+        std::optional<Vec3> slot;
+        for (const auto& off : open_quadrants) {
+            Vec3 candidate{corner->x + off.x, 0.0f, corner->z + off.z};
+            candidate.y = world->GetTerrainHeightAt(candidate.x, candidate.z);
+            const auto sq = square_of_pos(candidate);
+            if (placed_squares.contains(sq) || !policy->SquareOpen(census, sq, true))
+                continue;
+            if (std::hypot(static_cast<double>(candidate.x) - at.x,
+                           static_cast<double>(candidate.z) - at.z) >
+                static_cast<double>(params.reach_mm) / 1000.0 - 0.05)
+                continue;
+            slot = candidate;
+            policy->Arrive(census, sq, true);
+            placed_squares.insert(sq);
+            break;
+        }
+        if (!slot)
+            continue;
         // Survive even the longest first encounter, including the walk away. Over
         // hours a founder can starve whether or not players are prey.
         encounter = std::max(encounter,
                              2 * params.warn_ticks + params.chase_ticks + params.windup_ticks +
                                  2 * params.recover_ticks + kT.walk_ticks);
-        auto pos = at + offsets.at(placed.size());
-        pos.y = session->GetWorldSystem()->GetTerrainHeightAt(pos.x, pos.z);
+        const auto pos = *slot;
         registry.get<Comp::TransformComponent>(e).position = pos;
         auto& owner = registry.get<Comp::CreatureRegionComponent>(e);
         const auto region = ActiveRegionLedger::region_at(pos);
@@ -1794,20 +2354,35 @@ RunBesidePlayer(Luminumbra::JobSystem& jobs, const std::string& root, bool attac
             std::max(genome.age_ticks, session->GetReproductionTuning().maturity_ticks);
         registry.get<Comp::MortalComponent>(e).age_ticks = genome.age_ticks;
         registry.get<Comp::CreatureLocomotionStateComponent>(e) = {};
-        run.placed.push_back(luminumbra::ai::CreatureId(registry, e));
+        run.placed.push_back(ai::CreatureId(registry, e));
         placed.push_back(e);
     }
+    run.distinct_squares = placed_squares.size();
+    // Verify the complete living population obeys the shipped square density bounds.
+    ai::DistantPopulation verified;
+    for (const auto e : registry.view<Comp::CreatureComponent, Comp::TransformComponent>())
+        if (alive(e))
+            policy->Arrive(verified,
+                           square_of_entity(e),
+                           registry.get<Comp::CreatureComponent>(e).is_predator);
+    for (const auto& [sq, load] : verified.squares) {
+        (void)sq;
+        EXPECT_LE(load.predators, policy->Bounds()->predators_per_square);
+        EXPECT_LE(load.animals, policy->Bounds()->animals_per_square);
+    }
+
     std::vector<bool> engaged(placed.size());
     run.curve.push_back(count());
     session->Hunters()->SetAttackPlayers(attack);
     std::uint32_t health = kFullHealth;
-    const auto id = SessionBodyKey(1).id;
+    const auto target_key = SessionBodyKey(1);
+    const auto id = target_key.id;
     for (int i = 1; i <= ticks; ++i) {
         step();
         for (std::size_t j = 0; j < placed.size(); ++j) {
             const auto e = placed[j];
             if (!registry.valid(e) || !registry.all_of<Comp::CreatureComponent>(e) ||
-                luminumbra::ai::CreatureId(registry, e) != run.placed[j] ||
+                ai::CreatureId(registry, e) != run.placed[j] ||
                 (!alive(e) && static_cast<std::uint64_t>(i) <= encounter))
                 throw std::runtime_error("Lost a hunter beside the player at tick " +
                                          std::to_string(i));
@@ -1816,6 +2391,12 @@ RunBesidePlayer(Luminumbra::JobSystem& jobs, const std::string& root, bool attac
                 engaged[j] = true;
                 ++run.engaged;
             }
+        }
+        const auto now_tick = session->GetSimulationTickCount();
+        for (const auto& impact : session->BodyCombat().impacts) {
+            if (impact.tick == now_tick && impact.id.action.key.kind == body::BodyKind::Creature &&
+                impact.id.target == target_key && impact.damage != 0)
+                ++run.strikes_by_hunter[impact.id.action.key.id];
         }
         const auto& own = session->Health()->Find(id)->health;
         if (own.health < health && own.last == HurtBy::Creature) {
@@ -1840,9 +2421,10 @@ TEST(HunterPopulation, AttackingPlayersNeitherWipesHuntersOutNorMultipliesThem) 
     for (const bool attack : {false, true}) {
         auto& run = runs[attack ? 1 : 0];
         run = RunBesidePlayer(jobs, root.root_string(), attack, ticks);
-        std::printf("attack %d: %zu strikes, %zu deaths; hunters/others",
+        std::printf("attack %d: %zu strikes (%zu attackers), %zu deaths; hunters/others",
                     attack ? 1 : 0,
                     run.strikes,
+                    run.strikes_by_hunter.size(),
                     run.deaths);
         for (const auto& now : run.curve)
             std::printf(" %zu/%zu", now.hunters.size(), now.others);
@@ -1850,6 +2432,7 @@ TEST(HunterPopulation, AttackingPlayersNeitherWipesHuntersOutNorMultipliesThem) 
         const auto first = run.curve.front();
         ASSERT_FALSE(first.hunters.empty());
         ASSERT_GE(run.placed.size(), kT.hunters_per_player);
+        EXPECT_EQ(run.distinct_squares, run.placed.size());
         ASSERT_GT(first.others, 0u);
         for (const auto& now : run.curve) {
             // No new regions, predator mating or coarse births in this stationary run.
@@ -1862,11 +2445,21 @@ TEST(HunterPopulation, AttackingPlayersNeitherWipesHuntersOutNorMultipliesThem) 
         }
     }
     EXPECT_EQ(runs[0].strikes, 0u);
+    EXPECT_TRUE(runs[0].strikes_by_hunter.empty());
     EXPECT_EQ(runs[0].engaged, 0u);
     EXPECT_EQ(runs[0].placed, runs[1].placed);
-    // Two awake hunters in reach can each hit before an unprotected player goes down.
+    // Two awake hunters in distinct legal squares each land at least one successful attack.
     EXPECT_GE(runs[1].engaged, kT.hunters_per_player);
     EXPECT_GE(runs[1].strikes, kT.hunters_per_player);
+    EXPECT_GE(runs[1].strikes_by_hunter.size(), kT.hunters_per_player);
+    std::size_t attributed_strikes = 0;
+    for (const auto& [attacker, hits] : runs[1].strikes_by_hunter) {
+        EXPECT_GT(hits, 0u) << attacker;
+        EXPECT_TRUE(std::ranges::binary_search(runs[1].curve.front().founders, attacker))
+            << attacker;
+        attributed_strikes += hits;
+    }
+    EXPECT_EQ(attributed_strikes, runs[1].strikes);
     EXPECT_LE(runs[1].strikes, 1 + (static_cast<std::uint64_t>(ticks) - 1) / kT.strike_gap_ticks);
     ASSERT_EQ(runs[0].curve.size(), runs[1].curve.size());
     // The player never fights back. Require exactly the same survivors at each age,

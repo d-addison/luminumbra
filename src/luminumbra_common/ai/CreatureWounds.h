@@ -44,6 +44,13 @@ CreatureFleeUntil(const Luminumbra::Components::CreatureWoundComponent& wound,
                   std::uint64_t tick,
                   const CreatureWoundRules& rules = {});
 
+// First tick at which a wounded hunter may notice a player again.
+[[nodiscard]] std::uint64_t
+CreatureCalmUntil(const Luminumbra::Components::CreatureWoundComponent& wound,
+                  std::uint64_t tick,
+                  std::uint32_t calm_ticks,
+                  const CreatureWoundRules& rules = {});
+
 // The number of a creature in combat, for example CombatTarget::id. Persistent creatures have a
 // stable one. The others exist only in this session, so their handle is enough.
 [[nodiscard]] std::uint64_t CreatureId(const entt::registry& registry, entt::entity entity);
@@ -64,9 +71,11 @@ CreatureHurt HurtCreature(entt::registry& registry,
                           const CreatureSpeciesRegistry* species,
                           const CreatureWoundRules& rules = {});
 
-// Before the brain step: says who still runs, and forgets wounds that have healed.
+// Before the brain step: says who still runs, and forgets wounds once healed and past any
+// hunter calm period.
 void AdvanceCreatureWounds(entt::registry& registry,
                            std::uint64_t tick,
+                           const CreatureSpeciesRegistry* species = nullptr,
                            const CreatureWoundRules& rules = {});
 
 } // namespace luminumbra::ai

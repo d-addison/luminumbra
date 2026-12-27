@@ -294,6 +294,82 @@ TEST_F(WildlifePresentation, AVisitedHunterShowsAndSoundsItsWarningUntilItLetsGo
     EXPECT_FALSE(scene.all_of<C::CreatureThreatComponent>(copy));
 }
 
+TEST_F(WildlifePresentation, ARepeatWarningAfterRecoveryGrowlsAgain) {
+    entt::registry scene;
+    VisitedAnimals visited;
+    Audio::AnimalSounds sounds;
+    const auto hunter = AddCreature();
+    registry.get<C::CreatureComponent>(hunter).species_id =
+        species.FindByName("gloomstalker")->species_id();
+    const std::string call = "creature_gloomstalker_call";
+    const auto step = [&] {
+        UpdateVisitedWildlife(visited, scene, registry, &species, library, kFrame, Vec3(0.0f));
+        const auto heard = AnimalsHeard(scene, species, library, Vec3(0.0f));
+        return std::pair{heard, sounds.Frame(heard, Vec3(0.0f), kFrame)};
+    };
+
+    // Baseline calm frame.
+    const auto [calm_heard, calm_audio] = step();
+    ASSERT_EQ(calm_heard.size(), 1u);
+    EXPECT_FALSE(calm_heard.front().warning_tick.has_value());
+    EXPECT_TRUE(calm_audio.sounds.empty());
+
+    // First warning at tick 10: growls once.
+    auto& threat = registry.emplace<C::CreatureThreatComponent>(hunter);
+    threat.stage = C::CreatureThreatStage::Warn;
+    threat.since = 10;
+    threat.aim_x_mm = 1000;
+    const auto [warn1_heard, warn1_audio] = step();
+    ASSERT_EQ(warn1_heard.size(), 1u);
+    EXPECT_EQ(warn1_heard.front().doing, Audio::AnimalDoing::Threatening);
+    EXPECT_EQ(warn1_heard.front().warning_tick, std::optional<std::uint64_t>{10});
+    ASSERT_EQ(warn1_audio.sounds.size(), 1u);
+    EXPECT_EQ(warn1_audio.sounds.front().event, call);
+    EXPECT_EQ(warn1_audio.silenced, std::vector<std::string>{call});
+
+    // Repeated frame in the same warning: no duplicate growl.
+    EXPECT_TRUE(step().second.sounds.empty());
+
+    // Close, wind-up and recover keep Threatening without a new warning tick or extra growl.
+    for (const auto [stage, since] :
+         std::array<std::pair<C::CreatureThreatStage, std::uint64_t>, 3>{
+             {{C::CreatureThreatStage::Close, 70},
+              {C::CreatureThreatStage::WindUp, 85},
+              {C::CreatureThreatStage::Recover, 100}}}) {
+        threat.stage = stage;
+        threat.since = since;
+        const auto [heard, audio] = step();
+        ASSERT_EQ(heard.size(), 1u);
+        EXPECT_EQ(heard.front().doing, Audio::AnimalDoing::Threatening);
+        EXPECT_FALSE(heard.front().warning_tick.has_value());
+        EXPECT_TRUE(audio.sounds.empty());
+        EXPECT_EQ(audio.silenced, std::vector<std::string>{call});
+    }
+
+    // Second warning after recovery at tick 145: growls once again.
+    threat.stage = C::CreatureThreatStage::Warn;
+    threat.since = 145;
+    const auto [warn2_heard, warn2_audio] = step();
+    ASSERT_EQ(warn2_heard.size(), 1u);
+    EXPECT_EQ(warn2_heard.front().doing, Audio::AnimalDoing::Threatening);
+    EXPECT_EQ(warn2_heard.front().warning_tick, std::optional<std::uint64_t>{145});
+    ASSERT_EQ(warn2_audio.sounds.size(), 1u);
+    EXPECT_EQ(warn2_audio.sounds.front().event, call);
+    EXPECT_EQ(warn2_audio.silenced, std::vector<std::string>{call});
+
+    EXPECT_TRUE(step().second.sounds.empty());
+
+    // Leaving ends Threatening and clears ambient suppression.
+    threat.stage = C::CreatureThreatStage::Leave;
+    threat.since = 205;
+    const auto [leave_heard, leave_audio] = step();
+    ASSERT_EQ(leave_heard.size(), 1u);
+    EXPECT_NE(leave_heard.front().doing, Audio::AnimalDoing::Threatening);
+    EXPECT_FALSE(leave_heard.front().warning_tick.has_value());
+    EXPECT_TRUE(leave_audio.sounds.empty());
+    EXPECT_TRUE(leave_audio.silenced.empty());
+}
+
 TEST_F(WildlifePresentation, AVisitedWorldWithoutSpeciesOrModelsShowsNoAnimals) {
     entt::registry scene;
     VisitedAnimals visited;

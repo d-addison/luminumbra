@@ -108,6 +108,7 @@ private:
     void CloseIn(Scene& scene, Hunter& hunter, const Person& person) const;
     void Strike(Scene& scene, Hunter& hunter, Person& person);
     void Notice(Scene& scene, std::span<const Hunter> calm);
+    void RecordWait(const luminumbra::body::BodyKey& key, std::uint64_t remaining);
     void AfterStep(GameSession& session, std::uint64_t tick);
 
     const Hearths& m_hearths;

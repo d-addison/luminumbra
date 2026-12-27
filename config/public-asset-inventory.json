@@ -113,10 +113,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 278,
+      "bytes": 699,
       "license": "MIT",
       "path": "data/common/creatures/species/gloomstalker.json",
-      "sha256": "218cca8452c96d37fa0bd89d28f5223d38dc2bd4829cabe4729fa29728985dc0",
+      "sha256": "309a34313c334e878b33822cbae6ea48c7e0a92098292556cd9e57b7c81d3cca",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -134,17 +134,17 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 264,
+      "bytes": 683,
       "license": "MIT",
       "path": "data/common/creatures/species/mire_lurker.json",
-      "sha256": "3f3f900778a222d33d73e59643c4323077bc85a6db630eb8ce8fa8e4d46e9c23",
+      "sha256": "799f1adcd41f08c029895b6e59a2a838ca584eb3d49dcdfcdc8757900a126e37",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 289,
+      "bytes": 711,
       "license": "MIT",
       "path": "data/common/creatures/species/ridgeback_stalker.json",
-      "sha256": "cea1a7e2ffafb7c39ad553016187dbaf556ebcf482aa1903c32b5f7afc5316fe",
+      "sha256": "bb37020bdc3a87195ed8dc4db3a75eb854aafec1f975d4b415ebcc818282ac88",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -197,10 +197,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 2208,
+      "bytes": 2699,
       "license": "MIT",
       "path": "data/common/game/systems.json",
-      "sha256": "60c6e087361c17e00f6954307939fe193ee25af82d77828d8579cd2a2481da86",
+      "sha256": "be06914f0c0475d54196888ab3ddd095f57e41ccc497bf5f2d8dda46e1686a02",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -855,10 +855,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 29718,
+      "bytes": 30374,
       "license": "MIT",
       "path": "data/ui/world_creation.rml",
-      "sha256": "78b295259e16e95cc05ccb3815d22e4cdd7bc3cab2d837ae2a191ad44af9ccf4",
+      "sha256": "d54852afef6ce6677d08db8007cf2b1a6ea6640d3c433b2dd73197ec9ab2f644",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1271,7 +1271,7 @@
       "bytes": 10649,
       "license": "MIT",
       "path": "test/fixtures/extraction/presets.json",
-      "sha256": "0b4a79dfb785264b3485c8d48dd2e0f78c89e9f60fd5fbff614a83466f1a377a",
+      "sha256": "008aee9a3d089f3b6001e5c22aebf038d2e09a4fe446aa8e666062c4c42b28ac",
       "source": "Luminumbra test fixtures"
     },
     {
