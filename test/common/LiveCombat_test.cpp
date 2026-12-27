@@ -4,8 +4,11 @@
 #include "../support/OptionalValue.h"
 #include "../support/SessionBodyWorld.h"
 
+#include "luminumbra_common/body/BodyContinuation.h"
 #include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/body/MeleeClock.h"
+#include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/core/LogDispatcherSink.h"
 #include "luminumbra_common/game/LiveCombat.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
@@ -13,10 +16,13 @@
 #include "luminumbra_common/world/SessionAction.h"
 
 #include <gtest/gtest.h>
+#include <spdlog/sinks/base_sink.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -546,5 +552,185 @@ TEST_F(LiveCombatTest, AJoiningWorldSeesAThrowComeDownAtTheSamePlace) {
     ASSERT_NE(here, nullptr);
     ASSERT_NE(there, nullptr);
     EXPECT_EQ(*here, *there);
+}
+
+class LogCapture final : public spdlog::sinks::base_sink<std::mutex> {
+public:
+    std::vector<std::string> messages;
+
+protected:
+    void sink_it_(const spdlog::details::log_msg& message) override {
+        messages.emplace_back(message.payload.data(), message.payload.size());
+    }
+    void flush_() override {}
+};
+
+// Finding 6a: Every permanent hold/isolation is logged once with its reason, does not
+// spam on repeated ticks, and logs again only after the body recovers and faults anew.
+TEST_F(LiveCombatTest, APermanentHoldLogsOnceWithItsReasonAndClearsOnRecovery) {
+    Log::Init();
+    auto capture = std::make_shared<LogCapture>();
+    Log::GetDispatcherSink()->Attach(capture);
+    struct DetachGuard {
+        std::shared_ptr<LogCapture> sink;
+        ~DetachGuard() {
+            Log::GetDispatcherSink()->Detach(sink);
+        }
+    } detach{capture};
+
+    auto* p1 = session->BodyRoster().Find(SessionBodyKey(1));
+    ASSERT_NE(p1, nullptr);
+    const auto saved_shapes = p1->shapes;
+    const auto break_shape = [&] {
+        // Capsule with box half extents set fails ValidSweepBox/CastShapes with BadShape.
+        p1->shapes.shapes[0].half_mm = {100, 100, 100};
+        p1->shapes.shapes[0].orientation = {0, 0, 0, body::kRigUnit};
+    };
+
+    const auto logs_before = session->BodyTrace().isolation_logs;
+    break_shape();
+    body::Isolation seen = body::Isolation::None;
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_TRUE(Tick());
+        const auto& step = session->LastBodyStep();
+        ASSERT_EQ(step.status, body::StepStatus::Published);
+        const auto it =
+            std::ranges::find(step.outcomes, SessionBodyKey(1), &body::BodyOutcome::key);
+        ASSERT_NE(it, step.outcomes.end());
+        EXPECT_TRUE(it->isolation == body::Isolation::Held ||
+                    it->isolation == body::Isolation::Unproven);
+        EXPECT_EQ(it->fault, body::SweepFault::BadShape);
+        EXPECT_EQ(it->cause, body::RefusalReason::Sweep);
+        EXPECT_EQ(it->held_ticks, static_cast<std::uint32_t>(i + 1));
+        seen = it->isolation;
+    }
+    EXPECT_EQ(session->BodyTrace().isolation_logs, logs_before + 1u)
+        << "a permanent hold must log once, not zero times and not every tick";
+    EXPECT_GE(session->BodyTrace().max_held_ticks, 5u);
+    const bool found_reason = std::ranges::any_of(capture->messages, [&](const std::string& line) {
+        return line.find("bad_shape") != std::string::npos &&
+               line.find(body::IsolationName(seen)) != std::string::npos;
+    });
+    EXPECT_TRUE(found_reason)
+        << "logged isolation warning must name the isolation and fault reason";
+
+    // Recovering clears the logged-isolation state so a future fault logs once again.
+    p1->shapes = saved_shapes;
+    ASSERT_TRUE(Tick());
+    EXPECT_EQ(p1->held_ticks, 0u);
+    EXPECT_EQ(session->BodyTrace().isolation_logs, logs_before + 1u);
+
+    break_shape();
+    ASSERT_TRUE(Tick());
+    ASSERT_TRUE(Tick());
+    EXPECT_EQ(session->BodyTrace().isolation_logs, logs_before + 2u);
+}
+
+// Finding 6b: HoldUnsteppedBipeds after a refused or missed step must clear stale
+// pending impulses, zero velocity and increment held_ticks so saves stay valid.
+TEST_F(LiveCombatTest, HoldUnsteppedBipedsCleansPendingImpulsesAndStaysSaveable) {
+    // Part 1: Refused step -> HoldUnsteppedBipeds cleans stale pending impulse on Player 1.
+    const auto tick_before = session->GetSimulationTickCount();
+    ASSERT_TRUE(session->QueueBodyImpulse(SessionBodyKey(1), {400, 0, 0}, tick_before));
+    auto* p2 = session->BodyRoster().Find(SessionBodyKey(2));
+    ASSERT_NE(p2, nullptr);
+    auto bad_p2 = p2->ledger.state();
+    bad_p2.ledger.terminal_ahead = {1, 1}; // unencodable begin state -> RefusalReason::Encode
+    p2->ledger = body::IntentLedger(bad_p2, Profile().verbs);
+
+    ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    ASSERT_EQ(session->LastBodyStep().status, body::StepStatus::Refused);
+    ASSERT_EQ(session->LastBodyStep().reason, body::RefusalReason::Encode);
+    const auto* p1 = session->BodyRoster().Find(SessionBodyKey(1));
+    ASSERT_NE(p1, nullptr);
+    EXPECT_EQ(p1->ledger.state().tick, tick_before + 1);
+    EXPECT_TRUE(p1->pending.empty())
+        << "stale pending impulse from tick_before must be cleared when held to tick_before + 1";
+    EXPECT_EQ(p1->ledger.state().velocity_mm_s, (std::array<std::int32_t, 3>{0, 0, 0}));
+    EXPECT_EQ(p1->held_ticks, 1u);
+    EXPECT_TRUE(body::ValidContinuationState(p1->ledger.state(), p1->shapes, p1->pending));
+
+    // Part 2: Repair Player 2, miss a tick via view_unavailable with a pending impulse on
+    // Player 1, and confirm full RuntimeCheckpoint capture + restore still succeeds.
+    auto fixed_p2 = p2->ledger.state();
+    fixed_p2.ledger.terminal_ahead.clear();
+    p2->ledger = body::IntentLedger(fixed_p2, Profile().verbs);
+    ASSERT_TRUE(Tick());
+    const auto tick_clean = session->GetSimulationTickCount();
+    ASSERT_TRUE(session->QueueBodyImpulse(SessionBodyKey(1), {300, 0, 0}, tick_clean));
+    bool spoil = true;
+    session->SetBodyTickHooks({[&](std::uint64_t) {
+                                   if (!std::exchange(spoil, false))
+                                       return;
+                                   body::CandidateSet scene;
+                                   body::WorkBudget work;
+                                   (void)session->GatherBodyScene(
+                                       body::PathBoxOf(State(1), p1->shapes, 500),
+                                       scene,
+                                       work,
+                                       Vec3{static_cast<float>(State(1).position_mm[0]) * 0.001f,
+                                            static_cast<float>(State(1).position_mm[1]) * 0.001f,
+                                            static_cast<float>(State(1).position_mm[2]) * 0.001f});
+                               },
+                               {}});
+    ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    session->SetBodyTickHooks({});
+    EXPECT_EQ(session->BodyTrace().view_unavailable, 1u);
+    EXPECT_TRUE(p1->pending.empty());
+    EXPECT_EQ(p1->held_ticks, 1u);
+
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto copy =
+        RuntimeCheckpoint::Restore(checkpoint,
+                                   Support::SessionBodyWorld(root.root_string(), jobs, joined),
+                                   root.path(),
+                                   report);
+    ASSERT_TRUE(copy) << report.error;
+}
+
+// Finding 11: ResetBodyRoster must clear m_loggedRefusal so the same refusal on a
+// subsequent world is logged instead of being silently suppressed.
+TEST_F(LiveCombatTest, ResetBodyRosterClearsLoggedRefusalForNextWorld) {
+    auto* p2 = session->BodyRoster().Find(SessionBodyKey(2));
+    ASSERT_NE(p2, nullptr);
+    auto bad = p2->ledger.state();
+    bad.ledger.terminal_ahead = {1, 1};
+    p2->ledger = body::IntentLedger(bad, Profile().verbs);
+
+    ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    ASSERT_EQ(session->LastBodyStep().status, body::StepStatus::Refused);
+    EXPECT_EQ(session->BodyTrace().refused_steps, 1u);
+    EXPECT_EQ(session->BodyTrace().refusal_logs, 1u);
+
+    // Repeating the identical refusal on the same world is deduplicated.
+    ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    EXPECT_EQ(session->BodyTrace().refused_steps, 2u);
+    EXPECT_EQ(session->BodyTrace().refusal_logs, 1u);
+
+    // Opening a new world calls ResetWorldSystems() -> ResetBodyRoster().
+    ASSERT_TRUE(session->CreateTransientWorld("Session2", "1337", "default"));
+    EXPECT_EQ(session->BodyTrace().refusal_logs, 0u);
+
+    body::BodyState bad2;
+    bad2.key = SessionBodyKey(2);
+    bad2.tick = session->GetSimulationTickCount();
+    bad2.session_epoch = 1;
+    bad2.control_epoch = 1;
+    const float ground_y = session->GetWorldSystem()->GetTerrainHeightAt(100.0f, 101.0f);
+    bad2.position_mm = {
+        100000, static_cast<std::int64_t>(std::llround(ground_y * 1000.0f)) + 2, 101000};
+    bad2.ledger.terminal_ahead = {1, 1};
+    ASSERT_TRUE(session->AddBodyParticipant(
+        body::BodyEntry(bad2, Support::SessionPolicy()->stances.sets[0])));
+    ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    ASSERT_EQ(session->LastBodyStep().status, body::StepStatus::Refused);
+    EXPECT_EQ(session->BodyTrace().refused_steps, 1u);
+    EXPECT_EQ(session->BodyTrace().refusal_logs, 1u)
+        << "ResetBodyRoster must clear m_loggedRefusal so World 2 logs its first refusal";
 }
 } // namespace

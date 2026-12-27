@@ -66,6 +66,22 @@ struct GroundActions {
     SweepShapeSet travel{};
     SweepFault fault = SweepFault::UnknownGeometry;
     std::int64_t incident_y_mm_s = 0;
+
+    // Copyable snapshot of every mutable member so rollback restores in place
+    // without ending this object's lifetime while pointers/references exist.
+    struct Snapshot {
+        BipedInput input{};
+        WorkBudget work{};
+        GroundMemory memory{};
+        SurfaceWater water{};
+        BodyModifiers modifiers{};
+        SweepShapeSet travel{};
+        SweepFault fault = SweepFault::UnknownGeometry;
+        std::int64_t incident_y_mm_s = 0;
+    };
+
+    [[nodiscard]] Snapshot Save() const;
+    void Restore(const Snapshot& saved);
 };
 
 } // namespace luminumbra::body

@@ -2935,6 +2935,8 @@ void GameSession::ResetBodyRoster() {
     m_bodyCombat = {};
     m_combatLog.clear();
     m_lastBodyStep = {};
+    m_loggedRefusal = {};
+    m_loggedIsolations.clear();
     m_bodyTrace = {};
 }
 
@@ -6551,6 +6553,8 @@ bool GameSession::RemoveBodyParticipant(const body::BodyKey& key) {
     const body::BodyEntry* entry = m_bodyRoster.Find(key);
     const Vec3 feet = entry ? MillimetresToMetres(entry->ledger.state().position_mm) : Vec3(0.0f);
     DropHeldItems(key);
+    std::erase_if(m_loggedIsolations,
+                  [&](const LoggedIsolation& logged) { return logged.key == key; });
     m_bodyParticipants.erase(it);
     m_bodyRoster.Remove(key);
     if (participant.slot != body::kNoHostSlot && m_physicsSystem) {
@@ -6790,7 +6794,15 @@ void GameSession::HoldUnsteppedBipeds(std::uint64_t tick) {
         }
         auto held = entry->ledger.Resolve(
             [](const body::LegalityQuery&) { return body::LegalityVerdict::Wait(); });
-        (void)entry->ledger.Commit(std::move(held));
+        held.next.velocity_mm_s = {};
+        if (entry->ledger.Commit(std::move(held))) {
+            std::erase_if(entry->pending,
+                          [tick](const body::BodyImpulse& impulse) { return impulse.tick < tick; });
+            if (entry->held_ticks != std::numeric_limits<std::uint32_t>::max()) {
+                ++entry->held_ticks;
+            }
+            m_bodyTrace.max_held_ticks = std::max(m_bodyTrace.max_held_ticks, entry->held_ticks);
+        }
     }
 }
 
@@ -6857,7 +6869,7 @@ GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIn
         bipeds.Bind(hooks);
         const auto step = body::StepBodies(alone, tick, hooks);
         bipeds.End();
-        if (step.status != body::StepStatus::Published) {
+        if (step.status != body::StepStatus::Published || step.isolated != 0) {
             break;
         }
         states.push_back(entry.ledger.state());
@@ -7033,6 +7045,43 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
             break;
     }
     m_loggedRefusal = {};
+    for (const body::BodyOutcome& outcome : m_lastBodyStep.outcomes) {
+        if (outcome.disposition != body::BodyDisposition::Published) {
+            continue;
+        }
+        const auto it = std::ranges::find(m_loggedIsolations, outcome.key, &LoggedIsolation::key);
+        if (outcome.isolation == body::Isolation::None) {
+            if (it != m_loggedIsolations.end()) {
+                m_loggedIsolations.erase(it);
+            }
+            continue;
+        }
+        const LoggedIsolation now{outcome.key, outcome.cause, outcome.fault, outcome.isolation};
+        if (it != m_loggedIsolations.end() && it->cause == now.cause && it->fault == now.fault &&
+            it->isolation == now.isolation) {
+            continue;
+        }
+        if (it != m_loggedIsolations.end()) {
+            *it = now;
+        } else {
+            if (m_loggedIsolations.size() >= body::kViewOwnerBudget) {
+                m_loggedIsolations.erase(m_loggedIsolations.begin());
+            }
+            m_loggedIsolations.push_back(now);
+        }
+        ++m_bodyTrace.isolation_logs;
+        LUMINUMBRA_CORE_WARN(
+            "Body step {} isolated body kind {} id {} generation {}: isolation {}, cause {}, "
+            "fault {}, held_ticks {}.",
+            tick,
+            static_cast<int>(outcome.key.kind),
+            outcome.key.id,
+            outcome.key.generation,
+            body::IsolationName(outcome.isolation),
+            static_cast<int>(outcome.cause),
+            body::SweepFaultName(outcome.fault),
+            outcome.held_ticks);
+    }
     ++m_bodyTrace.published_steps;
     m_bodyTrace.isolated_bodies += m_lastBodyStep.isolated;
     m_bodyTrace.held_bodies += m_lastBodyStep.held;

@@ -911,7 +911,7 @@ SweepFault IntegrateAndConstrain(BodyState& state,
 
     // Posture: the larger shape set must fit at the end pose, or nothing
     // changes. It spends one world cast.
-    if (request.expand_to != nullptr) {
+    if (fault == SweepFault::None && request.expand_to != nullptr) {
         if (!WorkBudget::take(budget.casts, kSweepCastBudget)) {
             result.expansion_refused = true;
             fault = SweepFault::CastBudget;

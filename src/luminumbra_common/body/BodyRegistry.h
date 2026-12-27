@@ -50,6 +50,10 @@ struct BodyEntry {
     // by StepBodies when it publishes; zero after any other tick. A diagnostic
     // only: it is in no hash, no save and no wire layout.
     std::uint32_t held_ticks = 0;
+    // Last known total mass in grams (0 keeps the equal split of pair impulses).
+    // Preserved when a body is held so touching peers still get the right ratio.
+    // It is in no hash, no save and no wire layout.
+    std::uint32_t mass_g = 0;
 
     BodyEntry(BodyState initial, SweepShapeSet shape_set)
         : ledger(std::move(initial))

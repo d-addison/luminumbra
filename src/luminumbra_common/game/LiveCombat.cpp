@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace luminumbra::game {
@@ -192,19 +193,21 @@ public:
             const CombatKit& own_kit,
             BodyEntry& own_entry,
             GroundActions& own_actions)
-        : profile(own_profile)
-        , kit(own_kit)
-        , entry(own_entry)
-        , actions(own_actions)
+        : profile(&own_profile)
+        , kit(&own_kit)
+        , entry(&own_entry)
+        , actions(&own_actions)
         , key(own_entry.ledger.state().key) {}
 
-    const BodyProfile& profile;
-    const CombatKit& kit;
-    BodyEntry& entry;
-    GroundActions& actions;
+    const BodyProfile* profile = nullptr;
+    const CombatKit* kit = nullptr;
+    BodyEntry* entry = nullptr;
+    GroundActions* actions = nullptr;
     BodyKey key;
     HandState hands;
     MeleeClock clock;
+    MeleeState initial_melee;
+    SweepShapeSet travel_shapes;
     Reaction reacting = Reaction::None;
     CustodyReason reason = CustodyReason::None;
     Vec3i before{}; // posture offset at the start of the tick
@@ -215,6 +218,8 @@ public:
     std::uint32_t release = 0;
     bool acquired = false;
     bool glancing = false;
+    bool decided = false;
+    bool attached = false;
 
     [[nodiscard]] bool holding() const {
         return hands.object.valid();
@@ -223,15 +228,15 @@ public:
         return kArmMassG + (holding() ? kItemMassG / 2 : 0);
     }
     [[nodiscard]] const BipedStances& stances() const {
-        return actions.biped.stances;
+        return actions->biped.stances;
     }
     // The ground modules read the load and the carried volumes from here.
     void Load() {
-        auto& input = actions.biped.input;
+        auto& input = actions->biped.input;
         input.load.supported_g = holding() ? kItemMassG : 0;
         input.posture.carried = {};
         if (holding())
-            input.posture.carried = {kit.carry.solids.shapes.data(), kit.carry.solids.count};
+            input.posture.carried = {kit->carry.solids.shapes.data(), kit->carry.solids.count};
     }
     LegalityVerdict Refuse(CustodyReason why) {
         reason = why;
@@ -269,8 +274,11 @@ LiveCombat::Fighter* LiveCombat::Join(const BodyProfile& profile,
         return nullptr;
     auto fighter = std::make_unique<Fighter>(profile, kit, entry, actions);
     if (!BodyHands::Read(profile, state, fighter->hands) ||
+        !ReadMelee(profile, state, fighter->initial_melee) ||
         !fighter->clock.Begin(profile, state, m_effects.Rules(), actions.biped.input.load))
         return nullptr;
+    if (profile.physical.mass_g > 0)
+        fighter->mass_g = static_cast<std::uint32_t>(profile.physical.mass_g);
     fighter->reacting = fighter->clock.state.reaction;
     // A joined or forecast body has the host's hands on its own older shapes.
     const bool attached = Carries(entry.shapes, kit.carry);
@@ -303,25 +311,25 @@ LegalityVerdict LiveCombat::Claim(Fighter& a, const BodyEdge& edge) {
     const auto object = m_world.ground(id);
     if (!object)
         return a.Refuse(CustodyReason::Unknown);
-    const auto& state = a.entry.ledger.state();
+    const auto& state = a.entry->ledger.state();
     const auto& at = state.position_mm;
     const Vec3i item{object->x_mm - at[0], object->y_mm - at[1], object->z_mm - at[2]};
     const std::int64_t range = 2 * kPickUpReachMm;
     if (std::abs(item.x) > range || std::abs(item.y) > range || std::abs(item.z) > range)
         return a.Refuse(CustodyReason::OutOfReach);
     const auto shoulder =
-        RotateYaw(RotationOf(state.yaw), a.kit.carry.primary.shoulder_mm + a.before);
+        RotateYaw(RotationOf(state.yaw), a.kit->carry.primary.shoulder_mm + a.before);
     if (Length(item - shoulder) > kPickUpReachMm)
         return a.Refuse(CustodyReason::OutOfReach);
-    if (!CanCarry(a.profile, a.actions.biped.input.load, kItemMassG))
+    if (!CanCarry(*a.profile, a.actions->biped.input.load, kItemMassG))
         return a.Refuse(CustodyReason::Overload);
     const SweepPose from{{object->x_mm, object->y_mm + kPickUpLiftMm, object->z_mm}, state.yaw};
     HeldPath path;
-    path.pose = GripPose(a.kit.carry, a.before, state);
+    path.pose = GripPose(a.kit->carry, a.before, state);
     HeldWork held;
     WorkBudget budget;
-    const auto scene = Near(a.actions.frozen, path.pose.position_mm, kPickUpReachMm, kLiftVolumes);
-    if (LiftToGrip(a.kit.carry, from, scene, budget, held, path) != SweepFault::None ||
+    const auto scene = Near(a.actions->frozen, path.pose.position_mm, kPickUpReachMm, kLiftVolumes);
+    if (LiftToGrip(a.kit->carry, from, scene, budget, held, path) != SweepFault::None ||
         !path.clear())
         return a.Refuse(CustodyReason::Blocked);
     a.hands.object = GroundItemKey(id);
@@ -339,7 +347,7 @@ void LiveCombat::Receive(Fighter& a) {
         std::ranges::find(m_report.taken, gift->object, &CombatTake::object) !=
             m_report.taken.end() ||
         !m_world.ground(gift->object) ||
-        !CanCarry(a.profile, a.actions.biped.input.load, kItemMassG))
+        !CanCarry(*a.profile, a.actions->biped.input.load, kItemMassG))
         return;
     a.hands.object = GroundItemKey(gift->object);
     // No key was pressed for it, so it counts as the oldest press there is.
@@ -349,7 +357,7 @@ void LiveCombat::Receive(Fighter& a) {
 }
 
 LegalityVerdict LiveCombat::Handle(Fighter& a, const BodyEdge& edge) {
-    if (!a.profile.verbs.Supports(edge))
+    if (!a.profile->verbs.Supports(edge))
         return a.Refuse(CustodyReason::InvalidAction);
     auto& hands = a.hands;
     if (edge.verb_namespace == verbs::kHandling) {
@@ -391,7 +399,7 @@ LegalityVerdict LiveCombat::Legal(Fighter& a, const LegalityQuery& query) {
     const auto& melee = a.clock.state;
     const bool strike = a.clock.Owns(edge);
     if (strike) {
-        if (!a.profile.verbs.Supports(edge) || a.hands.charge || a.hands.pending_drop)
+        if (!a.profile->verbs.Supports(edge) || a.hands.charge || a.hands.pending_drop)
             return LegalityVerdict::Refuse(static_cast<std::uint8_t>(MeleeRefusal::Equipment));
         return a.clock.Legal(query);
     }
@@ -399,38 +407,46 @@ LegalityVerdict LiveCombat::Legal(Fighter& a, const LegalityQuery& query) {
         std::ranges::any_of(query.started_this_tick,
                             [&](const auto& started) { return a.clock.Owns(started.edge); }))
         return LegalityVerdict::Wait();
-    const auto* feature = BodyHands::Select(a.profile);
+    const auto* feature = BodyHands::Select(*a.profile);
     const bool handling = edge.verb_namespace == verbs::kHandling &&
                           (edge.verb == verbs::kGrab || edge.verb == verbs::kThrow);
     if (handling ||
         (feature && edge.verb_namespace == verbs::kModule && edge.module == feature->module))
         return Handle(a, edge);
-    return a.actions.Legal(query);
+    return a.actions->Legal(query);
 }
 
 SweepFault
 LiveCombat::Decide(Fighter& a, const DecideInput& in, BodyState& state, Decision& decision) {
-    Receive(a);
-    if (a.acquired && !Attach(a.entry.shapes, a.kit.carry, a.before))
-        return SweepFault::ShapeBudget;
-    if (a.holding()) {
-        for (const auto& up : in.resolved.released) {
-            if (up.verb_namespace == verbs::kHandling && up.verb == verbs::kGrab &&
-                up.sequence > a.hands.grab && !a.release) {
-                a.hands.pending_drop = up.sequence;
-                a.hands.charge = a.hands.ticks = 0;
-            }
+    a.decided = true;
+    if (!in.drop_attachments) {
+        Receive(a);
+        if (a.acquired) {
+            a.travel_shapes = a.entry->shapes;
+            if (!Attach(a.travel_shapes, a.kit->carry, a.before))
+                return SweepFault::ShapeBudget;
         }
-        a.hands.AdvanceCharge();
-        a.hands.obstruction = 0;
+        if (a.holding()) {
+            for (const auto& up : in.resolved.released) {
+                if (up.verb_namespace == verbs::kHandling && up.verb == verbs::kGrab &&
+                    up.sequence > a.hands.grab && !a.release) {
+                    a.hands.pending_drop = up.sequence;
+                    a.hands.charge = a.hands.ticks = 0;
+                }
+            }
+            a.hands.AdvanceCharge();
+            a.hands.obstruction = 0;
+        }
     }
     a.Load();
     if (!a.clock.Decide(in.resolved))
         return SweepFault::BadShape;
     if (a.clock.state.phase == MeleePhase::Release)
-        a.actions.biped.input.turn_cap = std::min(a.actions.biped.input.turn_cap, kReleaseTurn);
-    if (const auto fault = a.actions.Decide(in, state, decision); fault != SweepFault::None)
+        a.actions->biped.input.turn_cap = std::min(a.actions->biped.input.turn_cap, kReleaseTurn);
+    if (const auto fault = a.actions->Decide(in, state, decision); fault != SweepFault::None)
         return fault;
+    if (a.acquired && !decision.travel_shapes)
+        decision.travel_shapes = &a.travel_shapes;
     decision.stamina_cost = static_cast<std::uint16_t>(
         std::min<int>(UINT16_MAX, decision.stamina_cost + a.clock.debit()));
     if (a.reacting >= Reaction::Stagger)
@@ -448,17 +464,17 @@ SweepFault LiveCombat::Posture(Fighter& a,
                                WorkBudget& budget) {
     const auto settle = [&](SweepFault fault) {
         if (fault == SweepFault::None)
-            a.after = OffsetOf(a.stances(), shapes, a.holding() ? a.kit.carry.solids.count : 0);
+            a.after = OffsetOf(a.stances(), shapes, a.holding() ? a.kit->carry.solids.count : 0);
         return fault;
     };
     if (a.reacting != Reaction::Knockdown)
-        return settle(a.actions.Posture(in, state, shapes, candidates, budget));
-    const auto preset = MotionPreset(a.profile);
+        return settle(a.actions->Posture(in, state, shapes, candidates, budget));
+    const auto preset = MotionPreset(*a.profile);
     BipedMemory memory;
-    if (!preset || !ReadBiped(a.profile, state, memory))
+    if (!preset || !ReadBiped(*a.profile, state, memory))
         return SweepFault::BadShape;
     const auto& durations = Tuning(*preset).stance_ticks;
-    auto& modules = a.actions.biped;
+    auto& modules = a.actions->biped;
     BodyPosture prone;
     prone.phase = prone.goal = 2;
     state.posture = 2;
@@ -484,24 +500,24 @@ SweepFault LiveCombat::Posture(Fighter& a,
     memory.pose = {};
     memory.pose.goal = state.posture;
     memory.pose.phase = state.posture ? static_cast<std::uint8_t>(durations[0] + durations[1]) : 0;
-    return settle(WriteBiped(a.profile, memory, state) ? SweepFault::None : SweepFault::BadShape);
+    return settle(WriteBiped(*a.profile, memory, state) ? SweepFault::None : SweepFault::BadShape);
 }
 
 // Puts the item down or lets it fly. Blocked hands keep it.
 void LiveCombat::Release(Fighter& a, const BodyState& state, SweepShapeSet& shapes) {
     const bool thrown = a.release != 0;
     HeldPath path;
-    path.pose = GripPose(a.kit.carry, a.after, state);
+    path.pose = GripPose(a.kit->carry, a.after, state);
     path.velocity_mm_s = state.velocity_mm_s;
     const auto socket = path.pose;
     const auto scene =
-        Near(a.actions.frozen, socket.position_mm, kPickUpReachMm, kHeldPairBudget / 8);
+        Near(a.actions->frozen, socket.position_mm, kPickUpReachMm, kHeldPairBudget / 8);
     HeldWork held;
     WorkBudget budget;
     const auto fault =
-        thrown
-            ? ReleaseHeld(a.kit.carry, kThrow, kItemMassG, a.hands.ticks, scene, budget, held, path)
-            : PlaceHeld(a.kit.carry, scene, budget, held, path);
+        thrown ? ReleaseHeld(
+                     a.kit->carry, kThrow, kItemMassG, a.hands.ticks, scene, budget, held, path)
+               : PlaceHeld(a.kit->carry, scene, budget, held, path);
     if (fault != SweepFault::None || !path.clear()) {
         a.reason = CustodyReason::Blocked;
         a.hands.obstruction = path.clear() ? UINT16_MAX : path.obstruction;
@@ -518,8 +534,8 @@ void LiveCombat::Release(Fighter& a, const BodyState& state, SweepShapeSet& shap
                                           path.pose,
                                           path.velocity_mm_s,
                                           thrown});
-    if (Carries(shapes, a.kit.carry))
-        Detach(shapes, a.kit.carry);
+    if (Carries(shapes, a.kit->carry))
+        Detach(shapes, a.kit->carry);
     a.hands = {};
 }
 
@@ -529,25 +545,29 @@ void LiveCombat::Spend(Fighter& a, SweepShapeSet& shapes) {
         }))
         return;
     m_report.spent.push_back({a.key, a.hands.object, std::nullopt});
-    if (Carries(shapes, a.kit.carry))
-        Detach(shapes, a.kit.carry);
+    if (Carries(shapes, a.kit->carry))
+        Detach(shapes, a.kit->carry);
     a.hands = {};
 }
 
 SweepFault LiveCombat::Attachments(Fighter& a, BodyState& state, SweepShapeSet& shapes) {
+    a.attached = true;
     if (a.holding())
         Spend(a, shapes);
     if (a.holding() && (a.release || a.hands.pending_drop))
         Release(a, state, shapes);
-    if (a.holding())
+    if (a.holding()) {
+        if (!Carries(shapes, a.kit->carry) && !Attach(shapes, a.kit->carry, a.after))
+            return SweepFault::ShapeBudget;
         m_report.carried.push_back(
-            {a.key, a.hands.object, GripPose(a.kit.carry, a.after, state), state.velocity_mm_s});
+            {a.key, a.hands.object, GripPose(a.kit->carry, a.after, state), state.velocity_mm_s});
+    }
     CustodyTrace trace;
     trace.owner = a.key;
     trace.mass_g = a.mass_g;
     trace.reason = a.reason;
     m_report.custody.traces.push_back(trace);
-    return BodyHands::Write(a.profile, a.hands, state) ? SweepFault::None : SweepFault::BadShape;
+    return BodyHands::Write(*a.profile, a.hands, state) ? SweepFault::None : SweepFault::BadShape;
 }
 
 namespace {
@@ -639,9 +659,9 @@ void LiveCombat::Trace(Fighter& a, std::vector<RoleContact>& all) const {
     ReleasePath path;
     path.owner = a.key;
     path.labels.fill(ItemRegion::Blunt);
-    const auto end = GripPose(a.kit.swing, a.after, a.body->end);
+    const auto end = GripPose(a.kit->swing, a.after, a.body->end);
     const auto arc = kSwingArc * (melee.sector % 2 ? 1 : -1);
-    if (BuildReleasePath(a.clock, a.kit.swing, a.swing, end, arc, path) != SweepFault::None) {
+    if (BuildReleasePath(a.clock, a.kit->swing, a.swing, end, arc, path) != SweepFault::None) {
         a.clock.state.Stop();
         return;
     }
@@ -650,7 +670,7 @@ void LiveCombat::Trace(Fighter& a, std::vector<RoleContact>& all) const {
         if (const auto [gap, square] = GapTo(volume.shape, end.position_mm); gap <= kSwingRangeMm)
             close.emplace_back(square, volume);
     };
-    for (const auto& obstacle : a.actions.frozen.view())
+    for (const auto& obstacle : a.actions->frozen.view())
         if (Solid(obstacle) && !BelongsToProp(obstacle))
             add({obstacle});
     for (const auto& other : m_fighters) {
@@ -658,7 +678,7 @@ void LiveCombat::Trace(Fighter& a, std::vector<RoleContact>& all) const {
             continue;
         const auto& from = other->body->begin;
         const auto& to = other->body->end;
-        for (const auto& hurt : other->kit.hurts) {
+        for (const auto& hurt : other->kit->hurts) {
             auto volume = Moving(from, to, other->before, other->after, hurt.shape);
             volume.layer = ContactLayer::Hurt;
             volume.region = hurt.region;
@@ -666,7 +686,7 @@ void LiveCombat::Trace(Fighter& a, std::vector<RoleContact>& all) const {
         }
         if (!other->clock.state.guard)
             continue;
-        const auto& guard = other->kit.guard.solids;
+        const auto& guard = other->kit->guard.solids;
         for (std::size_t i = 0; i < guard.count; ++i) {
             auto volume = Moving(from, to, other->before, other->after, guard.shapes[i]);
             volume.layer = ContactLayer::Guard;
@@ -823,17 +843,21 @@ void Rewind(CombatReport& report, const ReportMark& mark) {
 } // namespace
 
 std::function<void()> LiveCombat::Checkpoint(Fighter& fighter) {
+    static_assert(std::is_copy_assignable_v<Fighter>);
     return [this, &fighter, saved = fighter, mark = MarkOf(m_report)] {
-        std::destroy_at(&fighter);
-        std::construct_at(&fighter, saved);
+        fighter = saved;
         Rewind(m_report, mark);
     };
 }
 
 void LiveCombat::Contacts(std::span<ContactBody> roster) {
-    for (auto& participant : roster)
-        if (auto* fighter = Find(participant.end.key))
+    for (auto& participant : roster) {
+        if (auto* fighter = Find(participant.end.key)) {
             fighter->body = &participant;
+            if (!fighter->decided)
+                fighter->clock.state = fighter->initial_melee;
+        }
+    }
     std::vector<RoleContact> hits;
     for (auto& participant : roster)
         if (auto* fighter = Find(participant.end.key); fighter && !participant.dropped)
@@ -845,13 +869,22 @@ void LiveCombat::Contacts(std::span<ContactBody> roster) {
         Resolve({first, end});
         first = end;
     }
-    for (auto& fighter : m_fighters) {
-        if (!fighter->body)
+    for (auto& participant : roster) {
+        auto* fighter = Find(participant.end.key);
+        if (!fighter || !fighter->body)
+            continue;
+        if (fighter->decided && !fighter->attached && fighter->holding())
+            m_report.carried.push_back(
+                {fighter->key,
+                 fighter->hands.object,
+                 GripPose(fighter->kit->carry, fighter->after, fighter->body->end),
+                 fighter->body->end.velocity_mm_s});
+        if (!fighter->decided && fighter->clock.state == fighter->initial_melee)
             continue;
         if (fighter->glancing)
             fighter->clock.state.Stop();
         // An unwritable strike keeps the last one. It cannot stop the neighbours.
-        (void)WriteMelee(fighter->profile, fighter->clock.state, fighter->body->end);
+        (void)WriteMelee(*fighter->profile, fighter->clock.state, fighter->body->end);
     }
 }
 

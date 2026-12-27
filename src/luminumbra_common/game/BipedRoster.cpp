@@ -244,6 +244,8 @@ bool BipedRoster::Add(body::BodyEntry& entry,
         seat.actions.reset();
         return false;
     }
+    if (actions.modifiers.mass_g != 0)
+        entry.mass_g = actions.modifiers.mass_g;
     seat.key = key;
     seat.entry = &entry;
     entry.legality = [this, &seat](const body::LegalityQuery& query) {
@@ -265,12 +267,12 @@ BipedRoster::Seat* BipedRoster::Find(const body::BodyKey& key) {
 std::function<void()> BipedRoster::Checkpoint(Seat& seat) {
     // Everything one body's modules keep outside its BodyState: the ground
     // actions, the fighter and the combat report, and the shapes the registry
-    // holds for it (the hands attach there). Each is copied whole.
+    // holds for it. Restored in place so object lifetimes never end.
     return [&seat,
-            actions = *seat.actions,
+            actions = seat.actions->Save(),
             shapes = seat.entry->shapes,
             fighter = seat.fighter ? m_combat.Checkpoint(*seat.fighter) : std::function<void()>{}] {
-        seat.actions.emplace(actions);
+        seat.actions->Restore(actions);
         seat.entry->shapes = shapes;
         if (fighter)
             fighter();
@@ -280,11 +282,15 @@ std::function<void()> BipedRoster::Checkpoint(Seat& seat) {
 void BipedRoster::Bind(body::StepHooks& hooks) {
     if (m_used == 0)
         return;
-    hooks.checkpoint = [this, other = hooks.checkpoint](
+    const bool other_modules = bool(hooks.decide_modules) || bool(hooks.posture) ||
+                               bool(hooks.attachments) || bool(hooks.contacts);
+    hooks.checkpoint = [this, other = hooks.checkpoint, other_modules](
                            const body::BodyKey& key) -> std::function<void()> {
         if (auto* seat = Find(key))
             return Checkpoint(*seat);
-        return other ? other(key) : std::function<void()>{};
+        if (other)
+            return other(key);
+        return other_modules ? std::function<void()>{} : std::function<void()>([] {});
     };
     hooks.decide_modules =
         [this, decide = hooks.decide, other = hooks.decide_modules](

@@ -182,6 +182,9 @@ struct DecideInput {
     const BodyKey& key;
     const BodyState& previous;
     const ResolvedTick& resolved;
+    // Set when this body's attachment hook faulted on an earlier attempt of this
+    // tick: the body keeps walking, without claiming, gifting or changing hands.
+    bool drop_attachments = false;
 };
 
 struct Decision {
@@ -219,6 +222,10 @@ struct PathBox {
 };
 [[nodiscard]] PathBox
 PathBoxOf(const BodyState& proposed, const SweepShapeSet& shapes, std::int64_t margin_mm);
+// Conservative axis-aligned box around a body's swept displacement (start to
+// start + delta_mm) and yaw arc, grown by `margin_mm`. Empty shape sets return
+// an inverted box that overlaps nothing.
+[[nodiscard]] PathBox SweptBoxOf(const SweepBody& body, std::int64_t margin_mm);
 
 // The pose digest used when no pose hook is set: a hash of the boundary state.
 [[nodiscard]] std::uint64_t
@@ -268,7 +275,8 @@ struct StepHooks {
     // Taken for each due body before the step, and for the whole roster before
     // each contacts pass; run only after a fault. A module snapshots by copying
     // its whole state, so a member added later is covered without touching
-    // this. Unset: module faults refuse the step.
+    // this. Unset, or returning an empty closure for any due eligible body:
+    // module faults refuse the step.
     std::function<std::function<void()>(const BodyKey&)> checkpoint;
 };
 

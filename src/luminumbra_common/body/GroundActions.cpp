@@ -511,4 +511,25 @@ SweepFault GroundActions::Posture(const DecideInput& in,
     return SweepFault::None;
 }
 
+GroundActions::Snapshot GroundActions::Save() const {
+    const auto& [b, e, f, w, m, wa, mod, tr, flt, inc] = *this;
+    const auto& [p, st, inp] = b;
+    (void)e;
+    (void)f;
+    (void)p;
+    (void)st;
+    return {inp, w, m, wa, mod, tr, flt, inc};
+}
+
+void GroundActions::Restore(const Snapshot& saved) {
+    biped.input = saved.input;
+    work = saved.work;
+    memory = saved.memory;
+    water = saved.water;
+    modifiers = saved.modifiers;
+    travel = saved.travel;
+    fault = saved.fault;
+    incident_y_mm_s = saved.incident_y_mm_s;
+}
+
 } // namespace luminumbra::body

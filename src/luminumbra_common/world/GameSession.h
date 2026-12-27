@@ -1072,6 +1072,7 @@ public:
         std::uint64_t step_restarts = 0;  // steps started over after a module fault
         std::uint64_t contact_passes = 0; // contacts passes rerun after dropping an attacker
         std::uint64_t refusal_logs = 0;   // distinct refusals written to the log
+        std::uint64_t isolation_logs = 0; // distinct body isolations written to the log
         std::uint64_t idle_steps = 0;
         std::uint64_t view_unavailable = 0;
         std::uint64_t biped_waits = 0;             // bodies held for terrain or water reads
@@ -1660,7 +1661,7 @@ private:
     std::vector<body::BodyKey> m_bodyViewOwners;             // key order of the live reservation
     body::BodyStepResult m_lastBodyStep;
     // The last refusal written to the log, so a fault that repeats every tick is
-    // named once. Cleared by any step that is not refused. Never hashed or saved.
+    // named once. Cleared by any published step or roster reset. Never hashed or saved.
     struct LoggedRefusal {
         bool valid = false;
         body::RefusalReason reason = body::RefusalReason::None;
@@ -1668,6 +1669,16 @@ private:
         body::BodyKey faulted;
     };
     LoggedRefusal m_loggedRefusal;
+    // Distinct per-body isolations currently logged, so a permanent hold or
+    // isolation logs once with its reason instead of staying silent or spamming.
+    // Cleared per body on clean publish, removal or roster reset. Never hashed or saved.
+    struct LoggedIsolation {
+        body::BodyKey key;
+        body::RefusalReason cause = body::RefusalReason::None;
+        body::SweepFault fault = body::SweepFault::None;
+        body::Isolation isolation = body::Isolation::None;
+    };
+    std::vector<LoggedIsolation> m_loggedIsolations;
     BodyHostTrace m_bodyTrace;
     BodyTickHooks m_bodyTickHooks;
     luminumbra::game::CombatReport m_bodyCombat;

@@ -9,13 +9,21 @@
 
 #include "../support/BodyCourse.h"
 #include "luminumbra_common/body/BodyCodec.h"
+#include "luminumbra_common/body/BodyContinuation.h"
+#include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/body/BodyIntent.h"
+#include "luminumbra_common/body/BodyMotion.h"
 #include "luminumbra_common/body/BodyRegistry.h"
 #include "luminumbra_common/body/BodyState.h"
 #include "luminumbra_common/body/BodyStep.h"
 #include "luminumbra_common/body/BodySweep.h"
+#include "luminumbra_common/body/GroundActions.h"
 #include "luminumbra_common/body/IntentLedger.h"
+#include "luminumbra_common/body/MeleeClock.h"
+#include "luminumbra_common/game/BipedRoster.h"
+#include "luminumbra_common/game/LiveCombat.h"
 #include "luminumbra_common/net/BodyPrediction.h"
+#include "luminumbra_common/world/GroundObjectStore.h"
 
 #include <gtest/gtest.h>
 
@@ -26,6 +34,7 @@
 #include <map>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -314,7 +323,7 @@ TEST(BodyModuleIsolation, OneBodysModuleFaultNeverBlocksTheOthers) {
                 // Consume the command and last tick's impulse without running motion.
                 auto& entry = *solo.Find(plan.victim);
                 auto resolved = entry.ledger.Resolve(
-                    [](const body::LegalityQuery&) { return body::LegalityVerdict::Start(); });
+                    [](const body::LegalityQuery&) { return body::LegalityVerdict::Wait(); });
                 resolved.next.velocity_mm_s = {};
                 ASSERT_TRUE(entry.ledger.Commit(std::move(resolved)));
                 entry.pending.clear();
@@ -807,6 +816,1062 @@ TEST(BodyModuleIsolation, TheRealPlayerModulesComeBackUnchangedFromAFault) {
         }
         EXPECT_EQ(faulty.entry().held_ticks, 0U);
     }
+}
+
+// ----- review findings regression coverage ----------------------------------------
+
+constexpr body::BodyKey kBipedA{body::BodyKind::Avatar, 1, 1};
+constexpr body::BodyKey kBipedB{body::BodyKind::Avatar, 2, 1};
+constexpr const char* kSaveIdentity = "0123456789abcdef";
+
+body::SweepCandidate CombatFloor() {
+    return body_course::Box(1, {0, -500, 0}, {20000, 500, 20000});
+}
+
+// Two real BipedRoster avatars sharing one ground-object store, custody list and
+// save/reload boundary, mirroring GameSession's ApplyCombat + BodyContinuation path.
+struct TwoBipedWorld {
+    std::shared_ptr<const luminumbra::game::BipedPolicy> policy;
+    body::BodyRegistry registry;
+    Luminumbra::world::GroundObjectStore ground;
+    std::vector<body::HeldContinuation> custody;
+    luminumbra::game::CombatReport last_combat;
+    std::uint32_t next_seq_a = 1;
+    std::uint32_t next_seq_b = 1;
+
+    TwoBipedWorld()
+        : policy(body_course::CompilePolicy("balanced")) {
+        const std::array<std::pair<body::BodyKey, std::int64_t>, 2> spawns{
+            {{kBipedA, -700}, {kBipedB, 700}}};
+        for (const auto& [key, x] : spawns) {
+            body::BodyState state = body_course::Standing();
+            state.key = key;
+            state.position_mm = {x, 2, 0};
+            state.support.support_id = body::TargetDigest(CombatFloor().target);
+            body::BodyEntry entry(state, policy->stances.sets[0]);
+            entry.profile = policy->motion;
+            entry.ledger = body::IntentLedger(state, policy->profile->verbs);
+            EXPECT_TRUE(registry.Add(std::move(entry)));
+        }
+    }
+
+    void SpawnItem(std::uint64_t id, std::int64_t x, std::int64_t z) {
+        Luminumbra::world::GroundObject object;
+        object.id = id;
+        object.type = 7;
+        object.x_mm = x;
+        object.y_mm = 0;
+        object.z_mm = z;
+        object.spawn_tick = std::max<std::uint64_t>(1, registry.Find(kBipedA)->ledger.state().tick);
+        object.flags = Luminumbra::world::GroundObject::kSettled;
+        ASSERT_TRUE(ground.insert(object));
+    }
+
+    body::BodyIntentV1 MakeCommand(const body::BodyKey& key,
+                                   std::vector<body::BodyEdge> edges = {},
+                                   std::int16_t forward = 0) {
+        auto* entry = registry.Find(key);
+        const auto& state = entry->ledger.state();
+        body::BodyIntentV1 command;
+        command.key = key;
+        command.session_epoch = state.session_epoch;
+        command.control_epoch = state.control_epoch;
+        command.tick = entry->ledger.next_tick();
+        command.command_sequence = static_cast<std::uint32_t>(command.tick);
+        command.axes[static_cast<std::size_t>(body::BodyAxis::Forward)] = forward;
+        command.pace = forward ? 65535 : 0;
+        std::uint32_t& seq = key == kBipedA ? next_seq_a : next_seq_b;
+        for (auto& edge : edges) {
+            if (edge.sequence == 0)
+                edge.sequence = seq++;
+        }
+        command.edges = std::move(edges);
+        return command;
+    }
+
+    static body::BodyEdge GrabEdge(std::uint64_t object_id) {
+        body::BodyEdge edge;
+        edge.verb_namespace = body::verbs::kHandling;
+        edge.verb = body::verbs::kGrab;
+        edge.target = luminumbra::game::GroundItemKey(object_id);
+        return edge;
+    }
+
+    body::BodyEdge DropEdge(std::uint32_t grab_seq) const {
+        body::BodyEdge edge;
+        edge.verb_namespace = body::verbs::kModule;
+        edge.verb = static_cast<std::uint8_t>(body::HandVerb::Drop);
+        edge.module = body::BodyHands::Select(*policy->profile)->module;
+        edge.addressed = grab_seq;
+        return edge;
+    }
+
+    static body::BodyEdge MeleeEdge(std::uint8_t sector = 1) {
+        body::BodyEdge edge;
+        edge.verb_namespace = body::verbs::kHandling;
+        edge.verb = body::verbs::kMelee;
+        edge.sector = sector;
+        return edge;
+    }
+
+    static body::BodyEdge GuardEdge() {
+        body::BodyEdge edge;
+        edge.verb_namespace = body::verbs::kHandling;
+        edge.verb = body::verbs::kGuard;
+        return edge;
+    }
+
+    body::HandState Hands(const body::BodyKey& key) const {
+        body::HandState hands;
+        EXPECT_TRUE(
+            body::BodyHands::Read(*policy->profile, registry.Find(key)->ledger.state(), hands));
+        return hands;
+    }
+
+    body::MeleeState Melee(const body::BodyKey& key) const {
+        body::MeleeState melee;
+        EXPECT_TRUE(body::ReadMelee(*policy->profile, registry.Find(key)->ledger.state(), melee));
+        return melee;
+    }
+
+    body::ContinuationPlan Plan() const {
+        body::ContinuationPlan plan;
+        plan.player = kBipedA;
+        plan.avatars = {kBipedB};
+        plan.profile = policy->profile;
+        plan.item_digest = body::Sha256Hex("none");
+        plan.module_digest = body::Sha256Hex("biped/1");
+        plan.policy_epoch = 1;
+        plan.motion = policy->motion;
+        plan.standing = policy->stances.sets[0];
+        plan.geometry = {CombatFloor()};
+        return plan;
+    }
+
+    body::BodyStepResult Step(const body::BodyIntentV1& cmd_a,
+                              const body::BodyIntentV1& cmd_b,
+                              std::span<const luminumbra::game::CombatGift> gifts = {},
+                              const std::function<void(body::StepHooks&)>& tune = {}) {
+        const auto tick = registry.Find(kBipedA)->ledger.next_tick();
+        EXPECT_EQ(registry.Find(kBipedA)->ledger.Admit(cmd_a).status, body::AdmitStatus::Accepted);
+        EXPECT_EQ(registry.Find(kBipedB)->ledger.Admit(cmd_b).status, body::AdmitStatus::Accepted);
+        const body::CollisionLease lease{tick + 100, tick, 7, 44};
+        body::MediumView medium;
+        medium.valid = true;
+        medium.generation = lease.generation;
+        medium.tick = tick;
+        medium.edit_revision = lease.edit_revision;
+        medium.count = registry.entries().size();
+        medium.samples_taken = static_cast<std::uint32_t>(2 * medium.count);
+        for (std::size_t i = 0; i < medium.count; ++i) {
+            medium.samples[i].token = static_cast<body::OwnerToken>(i);
+            medium.samples[i].water = {body::FieldStatus::Absent, -1000.0f, {}};
+        }
+        medium.content_hash = body::HashMedium(medium);
+
+        const auto gather =
+            [](const body::PathBox&, body::CandidateSet& set, body::WorkBudget& work) {
+                const auto fault = body::AddCandidate(set, CombatFloor(), work);
+                if (fault != body::SweepFault::None)
+                    return fault;
+                body::FinalizeCandidates(set);
+                return body::SweepFault::None;
+            };
+        luminumbra::game::CombatWorld world;
+        world.ground = [this](std::uint64_t id) -> std::optional<Luminumbra::world::GroundObject> {
+            const auto* found = ground.find(id);
+            return found ? std::optional<Luminumbra::world::GroundObject>(*found) : std::nullopt;
+        };
+        world.gifts = gifts;
+
+        luminumbra::game::BipedRoster roster;
+        roster.Enter(world);
+        for (std::size_t i = 0; i < registry.entries().size(); ++i) {
+            auto& entry = registry.entries()[i];
+            EXPECT_TRUE(roster.Add(
+                entry, policy, {}, medium, lease, static_cast<body::OwnerToken>(i), gather));
+        }
+        body::StepHooks hooks;
+        roster.Bind(hooks);
+        if (tune)
+            tune(hooks);
+        const auto result = body::StepBodies(registry, tick, hooks);
+        last_combat = roster.combat();
+        roster.End();
+        if (result.status == body::StepStatus::Published) {
+            ApplyCombat(last_combat);
+        }
+        return result;
+    }
+
+    void ApplyCombat(const luminumbra::game::CombatReport& report) {
+        for (const auto& take : report.taken) {
+            const auto* found = ground.find(take.object);
+            ASSERT_NE(found, nullptr) << "taken object missing from ground store";
+            const auto object = *found;
+            ASSERT_TRUE(ground.erase(take.object));
+            custody.push_back(
+                {luminumbra::game::HeldItem(*policy->arms, object, take.owner), object});
+        }
+        const auto held_it = [&](const body::BodyKey& key) {
+            return std::ranges::find_if(custody, [&](const body::HeldContinuation& item) {
+                return item.object.key == key;
+            });
+        };
+        for (const auto& carry : report.carried) {
+            if (const auto it = held_it(carry.object); it != custody.end()) {
+                it->object.pose = carry.pose;
+                it->object.velocity_mm_s = carry.velocity_mm_s;
+            }
+        }
+        for (const auto& transfer : report.custody.transfers) {
+            const auto it = held_it(transfer.object);
+            if (it == custody.end())
+                continue;
+            auto retained = it->retained;
+            custody.erase(it);
+            if (retained) {
+                retained->x_mm = transfer.destination.position_mm[0];
+                retained->y_mm = transfer.destination.position_mm[1];
+                retained->z_mm = transfer.destination.position_mm[2];
+                ASSERT_TRUE(ground.insert(*retained));
+            }
+        }
+        std::ranges::sort(custody,
+                          [](const body::HeldContinuation& a, const body::HeldContinuation& b) {
+                              return body::CompareKeys(a.object.key, b.object.key) < 0;
+                          });
+    }
+
+    void SaveAndReload(body::RestoredBodies& restored,
+                       Luminumbra::world::GroundObjectStore& reloaded_ground) const {
+        const auto plan = Plan();
+        constexpr std::uint32_t kVersion = 3;
+        std::vector<body::BodyContinuation> decoded;
+        for (const auto& [kind, id] : {std::pair{body::ControllerKind::Player, 0u},
+                                       std::pair{body::ControllerKind::Avatar, 0u}}) {
+            body::BodyContinuation record;
+            ASSERT_TRUE(body::CaptureContinuation(
+                plan, registry, custody, kind, id, kSaveIdentity, record));
+            std::vector<std::uint8_t> bytes(16384);
+            std::uint32_t size = 0;
+            ASSERT_TRUE(body::EncodeContinuation(record, kVersion, bytes, size));
+            body::BodyContinuation round_trip;
+            ASSERT_TRUE(body::DecodeContinuation({bytes.data(), size}, kVersion, round_trip));
+            EXPECT_EQ(round_trip, record);
+            decoded.push_back(std::move(round_trip));
+        }
+        const std::string ground_bytes = ground.serialize();
+        std::string error;
+        if (!ground_bytes.empty()) {
+            ASSERT_TRUE(Luminumbra::world::GroundObjectStore::parse(
+                ground_bytes, 1000, reloaded_ground, error))
+                << error;
+        }
+        const auto tick = registry.Find(kBipedA)->ledger.state().tick;
+        ASSERT_TRUE(body::RestoreContinuations(
+            plan, decoded, tick, kSaveIdentity, reloaded_ground, restored, error))
+            << error;
+        EXPECT_EQ(body::HashRegistry(restored.roster), body::HashRegistry(registry));
+        EXPECT_EQ(restored.custody, custody);
+        for (const auto& key : {kBipedA, kBipedB}) {
+            EXPECT_EQ(restored.roster.Find(key)->shapes, registry.Find(key)->shapes);
+        }
+    }
+};
+
+// Finding 1: A held body must not run entry.legality (no claim, no consumed key press,
+// no custody split); a peer grabbing the same object in the same tick wins cleanly and
+// saves/reloads through ValidateLinks.
+TEST(BodyModuleIsolation, HeldBodyDoesNotClaimObjectOrConsumePressAndReloadsCleanly) {
+    for (const Fault fault : {Fault::Decide, Fault::Settle}) {
+        SCOPED_TRACE(fault == Fault::Decide ? "Decide" : "Settle");
+        TwoBipedWorld world;
+        // Settle initial slices.
+        for (int i = 0; i < 2; ++i) {
+            const auto warmup = world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB));
+            ASSERT_EQ(warmup.status, body::StepStatus::Published);
+        }
+        constexpr std::uint64_t kItem = 77;
+        world.SpawnItem(kItem, 0, 400);
+        const auto a_before = world.registry.Find(kBipedA)->ledger.state();
+        const auto standing_shapes = world.registry.Find(kBipedA)->shapes;
+
+        const auto cmd_a =
+            world.MakeCommand(kBipedA, {TwoBipedWorld::GrabEdge(kItem)}, body::kAxisMax);
+        const auto cmd_b = world.MakeCommand(kBipedB, {TwoBipedWorld::GrabEdge(kItem)});
+        const auto result = world.Step(cmd_a, cmd_b, {}, [&](body::StepHooks& hooks) {
+            if (fault == Fault::Decide) {
+                hooks.decide_modules = [inner = hooks.decide_modules](const body::DecideInput& in,
+                                                                      body::BodyState& proposed,
+                                                                      body::Decision& decision) {
+                    const auto f = inner(in, proposed, decision);
+                    EXPECT_EQ(f, body::SweepFault::None);
+                    return in.key == kBipedA ? body::SweepFault::CastBudget : f;
+                };
+            } else {
+                hooks.settle = [](const body::BodyKey& key, const body::BodyState& state) {
+                    return !(key == kBipedA && state.velocity_mm_s[2] != 0);
+                };
+            }
+        });
+        ASSERT_EQ(result.status, body::StepStatus::Published);
+        EXPECT_EQ(result.restarts, 1U);
+        EXPECT_EQ(OutcomeOf(result, kBipedA)->isolation, body::Isolation::Held);
+        EXPECT_EQ(OutcomeOf(result, kBipedB)->isolation, body::Isolation::None);
+
+        // Held body A: no claim, no carried shapes, Grab press still queued (not consumed).
+        EXPECT_FALSE(world.Hands(kBipedA).object.valid());
+        EXPECT_EQ(world.registry.Find(kBipedA)->shapes, standing_shapes);
+        EXPECT_EQ(world.registry.Find(kBipedA)->ledger.state().position_mm, a_before.position_mm);
+        EXPECT_EQ(world.registry.Find(kBipedA)->ledger.state().velocity_mm_s,
+                  (std::array<std::int32_t, 3>{0, 0, 0}));
+        ASSERT_EQ(world.registry.Find(kBipedA)->ledger.state().ledger.queue.size(), 1U);
+        EXPECT_EQ(world.registry.Find(kBipedA)->ledger.state().ledger.queue.front().edge.sequence,
+                  cmd_a.edges.front().sequence);
+
+        // Healthy peer B won the item: hands, physics shapes, ground store and custody agree.
+        EXPECT_EQ(world.Hands(kBipedB).object, luminumbra::game::GroundItemKey(kItem));
+        EXPECT_GT(world.registry.Find(kBipedB)->shapes.count, standing_shapes.count);
+        EXPECT_EQ(world.ground.find(kItem), nullptr);
+        ASSERT_EQ(world.last_combat.taken.size(), 1U);
+        EXPECT_EQ(world.last_combat.taken.front().owner, kBipedB);
+        ASSERT_EQ(world.custody.size(), 1U);
+        EXPECT_EQ(world.custody.front().object.parent, kBipedB);
+        EXPECT_EQ(world.custody.front().object.key, luminumbra::game::GroundItemKey(kItem));
+
+        body::RestoredBodies restored;
+        Luminumbra::world::GroundObjectStore reloaded_ground;
+        ASSERT_NO_FATAL_FAILURE(world.SaveAndReload(restored, reloaded_ground));
+
+        // Resume stepping from the reloaded world cleanly.
+        world.registry = std::move(restored.roster);
+        world.custody = std::move(restored.custody);
+        world.ground = std::move(reloaded_ground);
+        const auto after_reload =
+            world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB));
+        ASSERT_EQ(after_reload.status, body::StepStatus::Published);
+        EXPECT_EQ(after_reload.isolated, 0U);
+        EXPECT_FALSE(world.Hands(kBipedA).object.valid());
+        EXPECT_EQ(world.Hands(kBipedB).object, luminumbra::game::GroundItemKey(kItem));
+    }
+}
+
+// Finding 2: An attachments fault must never split world custody, physics shapes and
+// BodyState — for simultaneous grabs, gifts in Decide, or already-held items.
+TEST(BodyModuleIsolation, AttachmentFaultKeepsCustodyShapesAndBodyStateTogetherAndReloads) {
+    // 2a: Two bodies grabbing the same object, first faults in hooks.attachments.
+    {
+        TwoBipedWorld world;
+        for (int i = 0; i < 2; ++i)
+            ASSERT_EQ(world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB)).status,
+                      body::StepStatus::Published);
+        constexpr std::uint64_t kItem = 81;
+        world.SpawnItem(kItem, 0, 400);
+        const auto standing_shapes = world.registry.Find(kBipedA)->shapes;
+        const auto cmd_a = world.MakeCommand(kBipedA, {TwoBipedWorld::GrabEdge(kItem)});
+        const auto cmd_b = world.MakeCommand(kBipedB, {TwoBipedWorld::GrabEdge(kItem)});
+        const auto result = world.Step(cmd_a, cmd_b, {}, [](body::StepHooks& hooks) {
+            hooks.attachments = [inner = hooks.attachments](body::BodyState& state,
+                                                            body::SweepShapeSet& shapes) {
+                const auto f = inner(state, shapes);
+                EXPECT_EQ(f, body::SweepFault::None);
+                return state.key == kBipedA ? body::SweepFault::CastBudget : f;
+            };
+        });
+        ASSERT_EQ(result.status, body::StepStatus::Published);
+        EXPECT_EQ(result.restarts, 1U);
+        EXPECT_EQ(OutcomeOf(result, kBipedA)->isolation, body::Isolation::Rolled);
+        EXPECT_EQ(OutcomeOf(result, kBipedB)->isolation, body::Isolation::None);
+
+        EXPECT_FALSE(world.Hands(kBipedA).object.valid());
+        EXPECT_EQ(world.registry.Find(kBipedA)->shapes, standing_shapes);
+        ASSERT_EQ(world.registry.Find(kBipedA)->ledger.state().ledger.queue.size(), 1U);
+        EXPECT_EQ(world.registry.Find(kBipedA)->ledger.state().ledger.queue.front().edge.sequence,
+                  cmd_a.edges.front().sequence);
+
+        EXPECT_EQ(world.Hands(kBipedB).object, luminumbra::game::GroundItemKey(kItem));
+        EXPECT_GT(world.registry.Find(kBipedB)->shapes.count, standing_shapes.count);
+        EXPECT_EQ(world.ground.find(kItem), nullptr);
+        ASSERT_EQ(world.last_combat.taken.size(), 1U);
+        EXPECT_EQ(world.last_combat.taken.front().owner, kBipedB);
+        ASSERT_EQ(world.custody.size(), 1U);
+        EXPECT_EQ(world.custody.front().object.parent, kBipedB);
+
+        body::RestoredBodies restored;
+        Luminumbra::world::GroundObjectStore reloaded_ground;
+        ASSERT_NO_FATAL_FAILURE(world.SaveAndReload(restored, reloaded_ground));
+    }
+
+    // 2b: A CombatGift delivered in Decide while hooks.attachments faults must leave
+    // the gift on the ground, shapes unattached and hands empty.
+    {
+        TwoBipedWorld world;
+        for (int i = 0; i < 2; ++i)
+            ASSERT_EQ(world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB)).status,
+                      body::StepStatus::Published);
+        constexpr std::uint64_t kGift = 82;
+        world.SpawnItem(kGift, 5000, 5000);
+        const auto standing_shapes = world.registry.Find(kBipedA)->shapes;
+        const std::array<luminumbra::game::CombatGift, 1> gifts{{{kBipedA, kGift}}};
+        const auto result = world.Step(
+            world.MakeCommand(kBipedA),
+            world.MakeCommand(kBipedB),
+            gifts,
+            [](body::StepHooks& hooks) {
+                hooks.attachments = [inner = hooks.attachments](body::BodyState& state,
+                                                                body::SweepShapeSet& shapes) {
+                    const auto f = inner(state, shapes);
+                    EXPECT_EQ(f, body::SweepFault::None);
+                    return state.key == kBipedA ? body::SweepFault::BadShape : f;
+                };
+            });
+        ASSERT_EQ(result.status, body::StepStatus::Published);
+        EXPECT_TRUE(world.last_combat.taken.empty());
+        EXPECT_NE(world.ground.find(kGift), nullptr);
+        EXPECT_TRUE(world.custody.empty());
+        EXPECT_FALSE(world.Hands(kBipedA).object.valid());
+        EXPECT_EQ(world.registry.Find(kBipedA)->shapes, standing_shapes);
+
+        body::RestoredBodies restored;
+        Luminumbra::world::GroundObjectStore reloaded_ground;
+        ASSERT_NO_FATAL_FAILURE(world.SaveAndReload(restored, reloaded_ground));
+    }
+
+    // 2c: Already holding an item, walking forward and pressing Drop while
+    // hooks.attachments faults keeps ownership intact, updates carried pose and leaves Drop queued.
+    {
+        TwoBipedWorld world;
+        for (int i = 0; i < 2; ++i)
+            ASSERT_EQ(world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB)).status,
+                      body::StepStatus::Published);
+        constexpr std::uint64_t kHeld = 83;
+        world.SpawnItem(kHeld, -700, 400);
+        ASSERT_EQ(world
+                      .Step(world.MakeCommand(kBipedA, {TwoBipedWorld::GrabEdge(kHeld)}),
+                            world.MakeCommand(kBipedB))
+                      .status,
+                  body::StepStatus::Published);
+        ASSERT_EQ(world.Hands(kBipedA).object, luminumbra::game::GroundItemKey(kHeld));
+        ASSERT_EQ(world.custody.size(), 1U);
+        const auto pose_before = world.custody.front().object.pose.position_mm;
+        const auto drop_cmd =
+            world.MakeCommand(kBipedA, {world.DropEdge(world.Hands(kBipedA).grab)}, body::kAxisMax);
+        const auto result =
+            world.Step(drop_cmd, world.MakeCommand(kBipedB), {}, [](body::StepHooks& hooks) {
+                hooks.attachments = [inner = hooks.attachments](body::BodyState& state,
+                                                                body::SweepShapeSet& shapes) {
+                    const auto f = inner(state, shapes);
+                    EXPECT_EQ(f, body::SweepFault::None);
+                    return state.key == kBipedA ? body::SweepFault::CastBudget : f;
+                };
+            });
+        ASSERT_EQ(result.status, body::StepStatus::Published);
+        EXPECT_EQ(world.Hands(kBipedA).object, luminumbra::game::GroundItemKey(kHeld));
+        EXPECT_EQ(world.ground.find(kHeld), nullptr);
+        ASSERT_EQ(world.custody.size(), 1U);
+        EXPECT_GT(world.custody.front().object.pose.position_mm[2], pose_before[2])
+            << "carried pose follows the walking holder even when attachment changes are rolled";
+        ASSERT_EQ(world.registry.Find(kBipedA)->ledger.state().ledger.queue.size(), 1U);
+        EXPECT_EQ(world.registry.Find(kBipedA)->ledger.state().ledger.queue.front().edge.sequence,
+                  drop_cmd.edges.front().sequence);
+
+        body::RestoredBodies restored;
+        Luminumbra::world::GroundObjectStore reloaded_ground;
+        ASSERT_NO_FATAL_FAILURE(world.SaveAndReload(restored, reloaded_ground));
+    }
+}
+
+// Finding 3: LiveCombat::Contacts must not overwrite a forced_hold body's melee
+// module slice with post-Begin() MeleeClock state (mid-swing phase advance or guard age).
+TEST(BodyModuleIsolation, HeldBipedDoesNotAdvanceMeleeSliceOrGuardWhileHeld) {
+    // 3a: Held on the final Windup tick must NOT advance elapsed or transition to Release.
+    {
+        TwoBipedWorld world;
+        for (int i = 0; i < 2; ++i)
+            ASSERT_EQ(world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB)).status,
+                      body::StepStatus::Published);
+        ASSERT_EQ(world
+                      .Step(world.MakeCommand(kBipedA, {TwoBipedWorld::MeleeEdge(1)}),
+                            world.MakeCommand(kBipedB))
+                      .status,
+                  body::StepStatus::Published);
+        ASSERT_EQ(world.Melee(kBipedA).phase, body::MeleePhase::Windup);
+        const auto windup = world.Melee(kBipedA).windup;
+        ASSERT_GT(windup, 1U);
+        // Step up to the last Windup tick (elapsed == windup - 1).
+        for (std::uint8_t step = 1; step < windup; ++step) {
+            ASSERT_EQ(world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB)).status,
+                      body::StepStatus::Published);
+        }
+        ASSERT_EQ(world.Melee(kBipedA).phase, body::MeleePhase::Windup);
+        ASSERT_EQ(world.Melee(kBipedA).elapsed, windup - 1U);
+        const auto before_state = world.registry.Find(kBipedA)->ledger.state();
+        const auto before_melee = world.Melee(kBipedA);
+
+        const auto held = world.Step(
+            world.MakeCommand(kBipedA), world.MakeCommand(kBipedB), {}, [](body::StepHooks& hooks) {
+                hooks.decide_modules = [inner = hooks.decide_modules](const body::DecideInput& in,
+                                                                      body::BodyState& proposed,
+                                                                      body::Decision& decision) {
+                    const auto f = inner(in, proposed, decision);
+                    EXPECT_EQ(f, body::SweepFault::None);
+                    return in.key == kBipedA ? body::SweepFault::CastBudget : f;
+                };
+            });
+        ASSERT_EQ(held.status, body::StepStatus::Published);
+        EXPECT_EQ(OutcomeOf(held, kBipedA)->isolation, body::Isolation::Held);
+        EXPECT_EQ(world.registry.Find(kBipedA)->ledger.state().modules, before_state.modules);
+        EXPECT_EQ(world.Melee(kBipedA), before_melee);
+        EXPECT_EQ(world.registry.Find(kBipedA)->ledger.state().stamina, before_state.stamina);
+
+        // Next healthy tick transitions Windup -> Release cleanly.
+        ASSERT_EQ(world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB)).status,
+                  body::StepStatus::Published);
+        EXPECT_EQ(world.Melee(kBipedA).phase, body::MeleePhase::Release);
+    }
+
+    // 3b: Held while guarding must NOT advance guard_age.
+    {
+        TwoBipedWorld world;
+        for (int i = 0; i < 2; ++i)
+            ASSERT_EQ(world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB)).status,
+                      body::StepStatus::Published);
+        ASSERT_EQ(world
+                      .Step(world.MakeCommand(kBipedA, {TwoBipedWorld::GuardEdge()}),
+                            world.MakeCommand(kBipedB))
+                      .status,
+                  body::StepStatus::Published);
+        ASSERT_NE(world.Melee(kBipedA).guard, 0U);
+        ASSERT_EQ(world.Melee(kBipedA).guard_age, 0U);
+        const auto before_state = world.registry.Find(kBipedA)->ledger.state();
+        const auto before_melee = world.Melee(kBipedA);
+
+        const auto held = world.Step(
+            world.MakeCommand(kBipedA), world.MakeCommand(kBipedB), {}, [](body::StepHooks& hooks) {
+                hooks.decide_modules = [inner = hooks.decide_modules](const body::DecideInput& in,
+                                                                      body::BodyState& proposed,
+                                                                      body::Decision& decision) {
+                    const auto f = inner(in, proposed, decision);
+                    EXPECT_EQ(f, body::SweepFault::None);
+                    return in.key == kBipedA ? body::SweepFault::CastBudget : f;
+                };
+            });
+        ASSERT_EQ(held.status, body::StepStatus::Published);
+        EXPECT_EQ(OutcomeOf(held, kBipedA)->isolation, body::Isolation::Held);
+        EXPECT_EQ(world.registry.Find(kBipedA)->ledger.state().modules, before_state.modules);
+        EXPECT_EQ(world.Melee(kBipedA), before_melee);
+    }
+}
+
+// Finding 4: A refused step restores every start checkpoint (both when late is empty
+// and when late is non-empty), and never runs a wasted restart after an unrecoverable fault.
+TEST(BodyModuleIsolation, RefusedStepRestoresCheckpointsAndStopsImmediatelyWhenUnrecoverable) {
+    // 4a: Refusal at kMaxStepRestarts restores external module state and registry shapes.
+    {
+        TwoBipedWorld world;
+        for (int i = 0; i < 2; ++i)
+            ASSERT_EQ(world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB)).status,
+                      body::StepStatus::Published);
+        constexpr std::uint64_t kItem = 91;
+        world.SpawnItem(kItem, 0, 400);
+        const auto shapes_before = world.registry.Find(kBipedA)->shapes;
+        const auto hash_before = body::HashRegistry(world.registry);
+        // Body A claims kItem in Read/Decide, then Contacts returns an invalid owner -> Refused.
+        const auto refused = world.Step(
+            world.MakeCommand(kBipedA, {TwoBipedWorld::GrabEdge(kItem)}),
+            world.MakeCommand(kBipedB),
+            {},
+            [](body::StepHooks& hooks) {
+                hooks.contacts = [inner = hooks.contacts](std::span<body::ContactBody> bodies,
+                                                          body::BodyKey& owner) {
+                    const auto f = inner(bodies, owner);
+                    EXPECT_EQ(f, body::SweepFault::None);
+                    owner = body::BodyKey{body::BodyKind::Avatar, 999, 1}; // not in roster
+                    return body::SweepFault::BadShape;
+                };
+            });
+        EXPECT_EQ(refused.status, body::StepStatus::Refused);
+        EXPECT_EQ(refused.reason, body::RefusalReason::Pairs);
+        EXPECT_EQ(body::HashRegistry(world.registry), hash_before);
+        EXPECT_EQ(world.registry.Find(kBipedA)->shapes, shapes_before);
+        EXPECT_TRUE(world.last_combat.taken.empty())
+            << "refused step must rewind LiveCombat's report via start checkpoints";
+        EXPECT_NE(world.ground.find(kItem), nullptr);
+    }
+
+    // 4b: Body 10 faults (holdable -> added to late) and Body 20 faults in the same
+    // stage (unholdable -> Refused). StepBodies must return Refused on attempt 0
+    // without restarting, and restore all checkpoints.
+    {
+        body::BodyRegistry registry = Build(Roster(), 2);
+        Modules modules;
+        std::uint64_t tick = 1;
+        body::StepHooks hooks = HooksFor(Quiet(Fault::Decide), tick, modules);
+        int decide_calls = 0;
+        hooks.decide_modules =
+            [&](const body::DecideInput& input, body::BodyState&, body::Decision& decision) {
+                ++decide_calls;
+                ++modules.calls[input.key.id];
+                decision = body::DefaultDecision(input);
+                if (input.key == Key(10) || input.key == Key(20))
+                    return body::SweepFault::CastBudget;
+                return body::SweepFault::None;
+            };
+        hooks.settle = [](const body::BodyKey& key, const body::BodyState&) {
+            return key != Key(20); // Body 20 cannot even be held
+        };
+        const auto before = body::HashRegistry(registry);
+        const auto result = body::StepBodies(registry, tick, hooks);
+        EXPECT_EQ(result.status, body::StepStatus::Refused);
+        EXPECT_EQ(result.reason, body::RefusalReason::Sweep);
+        EXPECT_EQ(result.faulted, Key(20));
+        EXPECT_EQ(result.restarts, 0U) << "must not restart once an unholdable body refused";
+        EXPECT_EQ(decide_calls, 2) << "only Body 10 and Body 20 ran on attempt 0";
+        EXPECT_EQ(modules.calls[10], 0) << "start checkpoint restored Body 10";
+        EXPECT_EQ(modules.calls[20], 0) << "start checkpoint restored Body 20";
+        EXPECT_EQ(body::HashRegistry(registry), before);
+    }
+}
+
+// Finding 5: Returning an empty checkpoint closure for any due eligible body must fail
+// closed (refuse the step on module faults), both directly and in a mixed BipedRoster.
+TEST(BodyModuleIsolation, MissingCheckpointRefusesFailClosedInStepAndMixedBipedRoster) {
+    // 5a: Direct StepBodies where Body 20 returns an empty checkpoint closure.
+    for (const Fault fault : {Fault::Decide, Fault::Contacts}) {
+        SCOPED_TRACE(fault == Fault::Decide ? "Decide" : "Contacts");
+        Plan plan{.victim = Key(10), .fault = fault, .from = 1, .until = 1};
+        body::BodyRegistry registry = Build({{Key(10), {0, 0, 0}}, {Key(20), {0, 0, 20000}}}, 2);
+        Modules modules;
+        std::uint64_t tick = 1;
+        body::StepHooks hooks = HooksFor(plan, tick, modules);
+        hooks.checkpoint = [&modules](const body::BodyKey& key) -> std::function<void()> {
+            if (key == Key(20))
+                return {}; // missing checkpoint
+            const int saved = modules.calls[key.id];
+            return [&modules, id = key.id, saved] {
+                modules.calls[id] = saved;
+            };
+        };
+        const auto before = body::HashRegistry(registry);
+        const auto result = body::StepBodies(registry, tick, hooks);
+        EXPECT_EQ(result.status, body::StepStatus::Refused);
+        EXPECT_EQ(body::HashRegistry(registry), before);
+        EXPECT_EQ(modules.calls[10], 0) << "valid checkpoints are still restored on refusal";
+    }
+
+    // 5b: Mixed BipedRoster + non-biped with stateful decide_modules and no checkpoint -> Refused.
+    {
+        const auto policy = body_course::CompilePolicy("balanced");
+        body::BodyRegistry registry;
+        body::BodyState biped_state = body_course::Standing();
+        biped_state.key = kBipedA;
+        biped_state.position_mm = {-5000, 2, 0};
+        body::BodyEntry biped_entry(biped_state, policy->stances.sets[0]);
+        biped_entry.profile = policy->motion;
+        biped_entry.ledger = body::IntentLedger(biped_state, policy->profile->verbs);
+        body::BodyIntentV1 biped_cmd = body_course::Forward();
+        biped_cmd.key = kBipedA;
+        biped_cmd.session_epoch = biped_cmd.control_epoch = 1;
+        biped_cmd.tick = biped_cmd.command_sequence = 1;
+        ASSERT_EQ(biped_entry.ledger.Admit(biped_cmd).status, body::AdmitStatus::Accepted);
+        ASSERT_TRUE(registry.Add(std::move(biped_entry)));
+
+        const body::BodyKey kCreature{body::BodyKind::Creature, 50, 1};
+        body::BodyEntry other_entry(Initial(kCreature, {5000, 0, 0}), Standing());
+        ASSERT_EQ(other_entry.ledger.Admit(Command(kCreature, 1)).status,
+                  body::AdmitStatus::Accepted);
+        ASSERT_TRUE(registry.Add(std::move(other_entry)));
+
+        const body::CollisionLease lease{101, 1, 7, 44};
+        body::MediumView medium;
+        medium.valid = true;
+        medium.generation = lease.generation;
+        medium.tick = 1;
+        medium.edit_revision = lease.edit_revision;
+        medium.count = 1;
+        medium.samples_taken = 2;
+        medium.samples[0].token = 0;
+        medium.samples[0].water = {body::FieldStatus::Absent, -1000.0f, {}};
+        medium.content_hash = body::HashMedium(medium);
+        const auto gather =
+            [](const body::PathBox&, body::CandidateSet& set, body::WorkBudget& work) {
+                const auto f = body::AddCandidate(set, Slab(), work);
+                if (f != body::SweepFault::None)
+                    return f;
+                body::FinalizeCandidates(set);
+                return body::SweepFault::None;
+            };
+
+        // 5b: Host installed stateful decide_modules for non-biped without checkpoint -> fail
+        // closed.
+        {
+            luminumbra::game::BipedRoster roster;
+            ASSERT_TRUE(roster.Add(*registry.Find(kBipedA), policy, {}, medium, lease, 0, gather));
+            int creature_calls = 0;
+            body::StepHooks hooks;
+            hooks.candidates = [](const body::BodyKey&,
+                                  const body::BodyState&,
+                                  body::CandidateSet& set,
+                                  body::WorkBudget& work) {
+                return body::AddCandidate(set, Slab(), work);
+            };
+            hooks.decide_modules = [&creature_calls](const body::DecideInput& in,
+                                                     body::BodyState&,
+                                                     body::Decision& decision) {
+                ++creature_calls;
+                decision = body::DefaultDecision(in);
+                return body::SweepFault::None;
+            };
+            roster.Bind(hooks);
+            hooks.decide_modules = [inner = hooks.decide_modules](const body::DecideInput& in,
+                                                                  body::BodyState& proposed,
+                                                                  body::Decision& decision) {
+                const auto f = inner(in, proposed, decision);
+                return in.key == kBipedA ? body::SweepFault::CastBudget : f;
+            };
+            const auto before = body::HashRegistry(registry);
+            const auto result = body::StepBodies(registry, 1, hooks);
+            roster.End();
+            EXPECT_EQ(result.status, body::StepStatus::Refused);
+            EXPECT_EQ(body::HashRegistry(registry), before);
+            (void)creature_calls;
+        }
+
+        // 5c: Same mixed roster with pure default-motion creature (no extra module hooks) ->
+        // Published.
+        {
+            luminumbra::game::BipedRoster roster;
+            ASSERT_TRUE(roster.Add(*registry.Find(kBipedA), policy, {}, medium, lease, 0, gather));
+            body::StepHooks hooks;
+            hooks.candidates = [](const body::BodyKey&,
+                                  const body::BodyState&,
+                                  body::CandidateSet& set,
+                                  body::WorkBudget& work) {
+                return body::AddCandidate(set, Slab(), work);
+            };
+            roster.Bind(hooks);
+            hooks.decide_modules = [inner = hooks.decide_modules](const body::DecideInput& in,
+                                                                  body::BodyState& proposed,
+                                                                  body::Decision& decision) {
+                const auto f = inner(in, proposed, decision);
+                return in.key == kBipedA ? body::SweepFault::CastBudget : f;
+            };
+            const auto result = body::StepBodies(registry, 1, hooks);
+            roster.End();
+            ASSERT_EQ(result.status, body::StepStatus::Published);
+            EXPECT_EQ(OutcomeOf(result, kBipedA)->isolation, body::Isolation::Held);
+            EXPECT_EQ(OutcomeOf(result, kCreature)->isolation, body::Isolation::None);
+            EXPECT_GT(StateOf(registry, kCreature).position_mm[2], 0);
+        }
+    }
+}
+
+// Finding 7: SweptBoxOf covers mid-path motion that static begin/trial boxes miss,
+// and both SweptBoxOf and PathBoxOf clamp oversized shape counts without OOB reads.
+TEST(BodyModuleIsolation, SweptBoundsCoverMidPathOverlapAndClampOversizedShapes) {
+    const auto touch = [](const body::PathBox& a, const body::PathBox& b) {
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            if (a.max_mm[axis] < b.min_mm[axis] || b.max_mm[axis] < a.min_mm[axis])
+                return false;
+        return true;
+    };
+    constexpr std::int64_t margin = body::kContactGapMm + body::kDistanceSlackMm + 2;
+    const auto shapes = Standing();
+
+    // Mover starts at rest at z = 0, travels +1500 mm to hit a wall at z = 1500 (trial vel = 0).
+    // Pinned peer sits stationary at z = 750 right in the middle of the swept segment.
+    body::BodyState begin_state = Initial(Key(10), {0, 0, 0});
+    body::BodyState trial_state = Initial(Key(10), {0, 0, 1500});
+    body::BodyState pinned_state = Initial(Key(20), {0, 0, 750});
+
+    // Static end-boxes miss the mid-path peer (the bug in the old fallback).
+    const auto old_begin = body::PathBoxOf(begin_state, shapes, margin);
+    const auto old_trial = body::PathBoxOf(trial_state, shapes, margin);
+    const auto old_pinned = body::PathBoxOf(pinned_state, shapes, margin);
+    ASSERT_FALSE(touch(old_begin, old_pinned));
+    ASSERT_FALSE(touch(old_trial, old_pinned));
+
+    // SweptBoxOf covers [start, start + delta_mm] and detects the overlap.
+    body::SweepBody mover;
+    mover.key = Key(10);
+    mover.shapes = shapes;
+    mover.start = {begin_state.position_mm, 0};
+    mover.delta_mm = {0, 0, 1500};
+    body::SweepBody pinned;
+    pinned.key = Key(20);
+    pinned.shapes = shapes;
+    pinned.start = {pinned_state.position_mm, 0};
+    EXPECT_TRUE(touch(body::SweptBoxOf(mover, margin), body::SweptBoxOf(pinned, margin)));
+
+    // Empty shape set returns an inverted box that overlaps nothing.
+    body::SweepBody empty = pinned;
+    empty.shapes = {};
+    EXPECT_FALSE(touch(body::SweptBoxOf(mover, margin), body::SweptBoxOf(empty, margin)));
+
+    // Oversized shape count is clamped cleanly without out-of-bounds reads.
+    body::SweepShapeSet valid_full;
+    valid_full.count = body::kSweepShapeBudget;
+    for (std::size_t i = 0; i < body::kSweepShapeBudget; ++i)
+        valid_full.shapes[i] = shapes.shapes[0];
+    body::SweepShapeSet oversized = valid_full;
+    oversized.count = body::kSweepShapeBudget + 6;
+    EXPECT_EQ(body::PathBoxOf(begin_state, oversized, margin).min_mm,
+              body::PathBoxOf(begin_state, valid_full, margin).min_mm);
+    EXPECT_EQ(body::PathBoxOf(begin_state, oversized, margin).max_mm,
+              body::PathBoxOf(begin_state, valid_full, margin).max_mm);
+    body::SweepBody full_body = mover;
+    full_body.shapes = valid_full;
+    body::SweepBody over_body = mover;
+    over_body.shapes = oversized;
+    EXPECT_EQ(body::SweptBoxOf(over_body, margin).min_mm,
+              body::SweptBoxOf(full_body, margin).min_mm);
+    EXPECT_EQ(body::SweptBoxOf(over_body, margin).max_mm,
+              body::SweptBoxOf(full_body, margin).max_mm);
+}
+
+// Finding 8: A touching peer hitting a forced_hold body must get the real mass-weighted
+// pair impulse split (not 50/50), and a forced_hold body must report zero applied impulse.
+TEST(BodyModuleIsolation, TouchingHeldBodyKeepsMassWeightedImpulseAndZeroesAppliedImpulse) {
+    constexpr std::uint32_t kHeavyMassG = 80000;
+    constexpr std::uint32_t kLightMassG = 10000;
+    const auto make_roster = [] {
+        body::BodyRegistry reg;
+        for (const auto& [key, z] :
+             {std::pair{Key(10), std::int64_t{0}}, std::pair{Key(20), std::int64_t{650}}}) {
+            body::BodyEntry entry(Initial(key, {0, 0, z}), Standing());
+            for (std::uint64_t tick = 1; tick <= 2; ++tick) {
+                body::BodyIntentV1 cmd = Command(key, tick);
+                cmd.axes[static_cast<std::size_t>(body::BodyAxis::Forward)] =
+                    (key == Key(20) && tick == 2) ? static_cast<std::int16_t>(-body::kAxisMax) : 0;
+                cmd.pace = (key == Key(20) && tick == 2) ? 65535 : 0;
+                EXPECT_EQ(entry.ledger.Admit(cmd).status, body::AdmitStatus::Accepted);
+            }
+            EXPECT_TRUE(reg.Add(std::move(entry)));
+        }
+        return reg;
+    };
+
+    // Reference: Body 10 stands still cleanly with mass 80 kg; Body 20 (10 kg) runs into it.
+    body::BodyRegistry ref = make_roster();
+    body::StepHooks ref_hooks;
+    ref_hooks.candidates = [](const body::BodyKey&,
+                              const body::BodyState&,
+                              body::CandidateSet& set,
+                              body::WorkBudget& budget) {
+        return body::AddCandidate(set, Slab(), budget);
+    };
+    ref_hooks.decide = [](const body::DecideInput& in) {
+        body::Decision d = body::DefaultDecision(in);
+        d.mass_g = in.key == Key(10) ? kHeavyMassG : kLightMassG;
+        return d;
+    };
+    ASSERT_EQ(body::StepBodies(ref, 1, ref_hooks).status, body::StepStatus::Published);
+    ASSERT_EQ(body::StepBodies(ref, 2, ref_hooks).status, body::StepStatus::Published);
+    ASSERT_EQ(ref.Find(Key(10))->pending.size(), 1U);
+    ASSERT_EQ(ref.Find(Key(20))->pending.size(), 1U);
+    const auto ref_heavy = ref.Find(Key(10))->pending.front().delta_mm_s;
+    const auto ref_light = ref.Find(Key(20))->pending.front().delta_mm_s;
+    // 80 kg vs 10 kg => light body receives ~8x the impulse of the heavy body.
+    ASSERT_GT(std::abs(ref_light[2]), std::abs(ref_heavy[2]) * 4);
+
+    // Fault run: Tick 1 publishes (recording mass_g = 80000 on Body 10), then tick 2 has
+    // a queued incoming impulse on Body 10 and faults in decide_modules before setting mass_g.
+    body::BodyRegistry faulty = make_roster();
+    std::uint64_t tick = 1;
+    body::StepHooks hooks;
+    hooks.candidates = ref_hooks.candidates;
+    hooks.checkpoint = [](const body::BodyKey&) {
+        return std::function<void()>([] {});
+    };
+    hooks.decide_modules =
+        [&tick](const body::DecideInput& in, body::BodyState&, body::Decision& d) {
+            if (tick == 2 && in.key == Key(10))
+                return body::SweepFault::CastBudget; // faults before populating d.mass_g
+            d = body::DefaultDecision(in);
+            d.mass_g = in.key == Key(10) ? kHeavyMassG : kLightMassG;
+            return body::SweepFault::None;
+        };
+    ASSERT_EQ(body::StepBodies(faulty, 1, hooks).status, body::StepStatus::Published);
+    faulty.Find(Key(10))->pending.push_back({1, Key(20), {0, 0, 500}});
+    tick = 2;
+    const auto step2 = body::StepBodies(faulty, 2, hooks);
+    ASSERT_EQ(step2.status, body::StepStatus::Published);
+    EXPECT_EQ(OutcomeOf(step2, Key(10))->isolation, body::Isolation::Held);
+    EXPECT_EQ(PublicationOf(step2, Key(10))->impulse_applied_mm_s,
+              (std::array<std::int32_t, 3>{0, 0, 0}))
+        << "a forced_hold body discarded incoming impulses and must not report them as applied";
+    ASSERT_EQ(faulty.Find(Key(10))->pending.size(), 1U);
+    ASSERT_EQ(faulty.Find(Key(20))->pending.size(), 1U);
+    EXPECT_EQ(faulty.Find(Key(10))->pending.front().delta_mm_s, ref_heavy);
+    EXPECT_EQ(faulty.Find(Key(20))->pending.front().delta_mm_s, ref_light);
+}
+
+// Finding 9: GroundActions::Save/Restore and BipedRoster/LiveCombat checkpoints restore
+// in place without ending object lifetime while pointers/references exist.
+TEST(BodyModuleIsolation, CheckpointsRestoreInPlaceWithoutEndingObjectLifetime) {
+    static_assert(std::is_copy_assignable_v<body::GroundActions::Snapshot>);
+    const auto policy = body_course::CompilePolicy("balanced");
+    body::BodyState state = body_course::Standing();
+    state.key = kBipedA;
+    body::BodyEntry entry(state, policy->stances.sets[0]);
+    body::CandidateSet frozen;
+    body::WorkBudget work;
+    body::GroundActions actions{{*policy->profile, policy->stances, {}}, entry, frozen, work};
+    const body::GroundActions* const addr = &actions;
+    const body::GroundActions& ref = actions;
+
+    const auto saved = actions.Save();
+    actions.biped.input.load.gear_g = 1234;
+    actions.biped.input.posture.lean_lock = true;
+    actions.biped.input.turn_cap = 512;
+    actions.work.casts.accepted = 7;
+    actions.memory.rearm = 5;
+    actions.water.immersed_mm = 300;
+    actions.modifiers.mass_g = 99999;
+    actions.travel.count = 2;
+    actions.fault = body::SweepFault::CastBudget;
+    actions.incident_y_mm_s = -4321;
+
+    actions.Restore(saved);
+    EXPECT_EQ(&actions, addr);
+    EXPECT_EQ(ref.biped.input.load.gear_g, saved.input.load.gear_g);
+    EXPECT_EQ(ref.biped.input.posture.lean_lock, saved.input.posture.lean_lock);
+    EXPECT_EQ(ref.biped.input.turn_cap, saved.input.turn_cap);
+    EXPECT_EQ(ref.work, saved.work);
+    EXPECT_EQ(ref.memory.rearm, saved.memory.rearm);
+    EXPECT_EQ(ref.water.immersed_mm, saved.water.immersed_mm);
+    EXPECT_EQ(ref.modifiers.mass_g, saved.modifiers.mass_g);
+    EXPECT_EQ(ref.travel.count, saved.travel.count);
+    EXPECT_EQ(ref.fault, saved.fault);
+    EXPECT_EQ(ref.incident_y_mm_s, saved.incident_y_mm_s);
+
+    // Repeated rollbacks in one tick through BipedRoster + LiveCombat stay coherent.
+    TwoBipedWorld world;
+    for (int i = 0; i < 2; ++i)
+        ASSERT_EQ(world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB)).status,
+                  body::StepStatus::Published);
+    const auto result = world.Step(
+        world.MakeCommand(kBipedA, {}, body::kAxisMax),
+        world.MakeCommand(kBipedB, {}, body::kAxisMax),
+        {},
+        [](body::StepHooks& hooks) {
+            hooks.decide_modules = [inner = hooks.decide_modules](const body::DecideInput& in,
+                                                                  body::BodyState& proposed,
+                                                                  body::Decision& decision) {
+                const auto f = inner(in, proposed, decision);
+                return in.key == kBipedA ? body::SweepFault::CastBudget : f;
+            };
+            hooks.attachments = [inner = hooks.attachments](body::BodyState& s,
+                                                            body::SweepShapeSet& shapes) {
+                const auto f = inner(s, shapes);
+                return s.key == kBipedB ? body::SweepFault::CastBudget : f;
+            };
+        });
+    ASSERT_EQ(result.status, body::StepStatus::Published);
+    EXPECT_EQ(result.restarts, 2U);
+    EXPECT_EQ(OutcomeOf(result, kBipedA)->isolation, body::Isolation::Held);
+    EXPECT_EQ(OutcomeOf(result, kBipedB)->isolation, body::Isolation::Rolled);
+    ASSERT_EQ(world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB)).status,
+              body::StepStatus::Published);
+}
+
+// Finding 10: A Contacts fault on an already-isolated body must not overwrite its
+// earlier Sweep cause with Pairs.
+TEST(BodyModuleIsolation, ContactsFaultDoesNotOverwriteEarlierSweepCause) {
+    body::BodyRegistry registry;
+    for (const auto& [key, at] : {std::pair{Key(10), std::array<std::int64_t, 3>{-20000, 2, 0}},
+                                  std::pair{Key(20), std::array<std::int64_t, 3>{0, 2, 0}}}) {
+        body::BodyState state = Initial(key, at);
+        state.support.kind = body::SupportKind::Rigid;
+        state.support.normal[1] = body::kQ15One;
+        state.support.support_id = body::TargetDigest(Slab().target);
+        body::BodyEntry entry(state, Standing());
+        body::BodyIntentV1 cmd = Command(key, 1);
+        if (key == Key(20)) {
+            cmd.axes[static_cast<std::size_t>(body::BodyAxis::Strafe)] = body::kAxisMax;
+        }
+        ASSERT_EQ(entry.ledger.Admit(cmd).status, body::AdmitStatus::Accepted);
+        ASSERT_TRUE(registry.Add(std::move(entry)));
+    }
+    body::SweepCandidate wall;
+    wall.kind = body::CandidateKind::Box;
+    wall.priority = body::Obstruction::Solid;
+    wall.target.kind = body::CandidateKind::Box;
+    wall.target.geometry = body::detail::SolidId({1, 1, 0}, 2);
+    wall.origin_mm = {0, 1000, 1360};
+    wall.half_mm = {20000, 1000, 1000};
+
+    body::StepHooks hooks;
+    hooks.checkpoint = [](const body::BodyKey&) {
+        return std::function<void()>([] {});
+    };
+    hooks.candidates = [wall](const body::BodyKey& key,
+                              const body::BodyState&,
+                              body::CandidateSet& set,
+                              body::WorkBudget& budget) {
+        if (const auto f = body::AddCandidate(set, Slab(), budget); f != body::SweepFault::None)
+            return f;
+        if (key == Key(20)) {
+            if (const auto f = body::AddCandidate(set, wall, budget); f != body::SweepFault::None)
+                return f;
+            // Leave exactly one motion pass so Pass 0 moves to the wall and Pass 1 hits PassBudget.
+            for (std::uint32_t i = 0; i + 1 < body::kSweepPassBudget; ++i)
+                (void)body::WorkBudget::take(budget.passes, body::kSweepPassBudget);
+        }
+        return body::SweepFault::None;
+    };
+    hooks.contacts = [](std::span<body::ContactBody> bodies, body::BodyKey& owner) {
+        for (const auto& participant : bodies) {
+            if (participant.begin.key == Key(20) && !participant.dropped) {
+                owner = Key(20);
+                return body::SweepFault::PairBudget;
+            }
+        }
+        return body::SweepFault::None;
+    };
+    const auto result = body::StepBodies(registry, 1, hooks);
+    ASSERT_EQ(result.status, body::StepStatus::Published);
+    EXPECT_EQ(result.contact_passes, 1U);
+    const auto* outcome = OutcomeOf(result, Key(20));
+    ASSERT_NE(outcome, nullptr);
+    EXPECT_EQ(outcome->isolation, body::Isolation::Stopped);
+    EXPECT_EQ(outcome->fault, body::SweepFault::PassBudget);
+    EXPECT_EQ(outcome->cause, body::RefusalReason::Sweep);
+}
+
+// Finding 12: IntegrateAndConstrain must skip posture expansion (expand_to) when
+// ProveTurn or GrantTurn already faulted.
+TEST(BodyModuleIsolation, TurnFaultSkipsPostureExpansion) {
+    body::SweepShapeSet crouched;
+    crouched.count = 1;
+    crouched.shapes[0] = {.role = 0, .index = 0, .a = {0, 300, 0}, .b = {0, 900, 0}, .radius = 300};
+    const auto standing = Standing();
+
+    body::CandidateSet scene;
+    body::WorkBudget gather_budget;
+    ASSERT_EQ(body::AddCandidate(scene, Slab(), gather_budget), body::SweepFault::None);
+    body::FinalizeCandidates(scene);
+
+    body::BodyState state = Initial(Key(10), {0, 2, 0});
+    state.support.kind = body::SupportKind::Rigid;
+    state.support.support_id = body::TargetDigest(Slab().target);
+    state.support.normal[1] = body::kQ15One;
+
+    // 3 casts left: pass 0 takes #1, support takes #2, ProveTurn base takes #3, and
+    // ProveTurn target fails with CastBudget (1 rejected cast). expand_to must not run.
+    body::WorkBudget budget;
+    budget.casts.accepted = body::kSweepCastBudget - 3;
+    body::MotionRequest request;
+    request.delta_yaw = 10 * 256;
+    request.expand_to = &standing;
+    body::MotionResult motion;
+    const auto fault = body::IntegrateAndConstrain(
+        state, crouched, request, scene, body::MotionProfile{}, budget, motion);
+    EXPECT_EQ(fault, body::SweepFault::CastBudget);
+    EXPECT_FALSE(motion.expanded);
+    EXPECT_FALSE(motion.expansion_refused);
+    EXPECT_EQ(budget.casts.rejected, 1U);
 }
 
 } // namespace
