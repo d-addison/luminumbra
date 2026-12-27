@@ -2064,6 +2064,17 @@ void ServerWorldRunner::ComputeWorldHashAndSubHashes(
         timing->replay_checkpoint_ms += ElapsedMs(start);
 }
 
+void ServerWorldRunner::CaptureLockstepHashes(std::uint64_t tick, HashCheckpoint& out) {
+    Persistence::WorldStreamingStateSubHashes sub;
+    std::string world_hash;
+    ComputeWorldHashAndSubHashes(world_hash, sub);
+    out.tick = tick;
+    out.world_hash = std::move(world_hash);
+    out.terrain = std::move(sub.terrain);
+    out.water = std::move(sub.water);
+    out.entities = std::move(sub.entities);
+}
+
 void ServerWorldRunner::CollectAutosave(ServerTickReport& report, bool wait) {
     if (!m_session)
         return;

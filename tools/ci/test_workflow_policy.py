@@ -2869,8 +2869,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "linux": "80521a0f89a1c466382c22fd4957f0aac869a6c5c53196bb1a1c299f48d793df",
             "anomaly-sweep": "775f8df9f9311f6108024ae43f8f2e0d51901dec6c6f8d4b6ef3a21d316652fe",
             # Runs in the pinned image and follows the base-loaded native route.
-            # #85 adds the shared socket tests and a two-process GNS loopback run.
-            "gns-compile-probe": "70c718980a2bb7b644cc5ad2ffff0f72e88a95e15cfbd5d53be64a1fb6b289d8",
+            # Both session models now run over impaired loopback alongside the clean pair.
+            "gns-compile-probe": "d425ce9dd785c9df7a290ecac96f423c6ba3d03ff344c11eaa832c418fa46458",
             # Adds the headless Vulkan device and pass parity suites.
             "diligent-rhi": "37d7cd30b398bb65e5a1f3ebf739ec4ce46bce15391a0997dfbbb94d237a53ce",
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",

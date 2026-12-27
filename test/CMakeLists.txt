@@ -831,6 +831,23 @@ add_test(NAME LockstepReconnectSeparateProcesses
         "${CMAKE_CURRENT_SOURCE_DIR}/common/lockstep_reconnect_process.py" "$<TARGET_FILE:runtime_join_test>")
 set_tests_properties(LockstepReconnectSeparateProcesses PROPERTIES TIMEOUT 120)
 
+if(LUMINUMBRA_ENABLE_GNS)
+    set(gns_driver "${CMAKE_SOURCE_DIR}/tools/qualify/gns_matrix.py")
+    add_test(NAME GnsFaultSmoke
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${gns_driver}" --suite ci
+                --peer "$<TARGET_FILE:runtime_join_test>" --out "${CMAKE_BINARY_DIR}/gns-runs")
+    set_tests_properties(GnsFaultSmoke PROPERTIES TIMEOUT 450)
+    add_custom_target(gns_fault_matrix
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${gns_driver}" --suite full
+                --peer "$<TARGET_FILE:runtime_join_test>" --out "${CMAKE_BINARY_DIR}/gns-runs"
+        DEPENDS runtime_join_test
+        USES_TERMINAL VERBATIM)
+endif()
+
+add_test(NAME MultiplayerEvidence
+    COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/qualify/test_multiplayer.py")
+
 add_test(NAME ServerSessionProcesses
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/common/server_session_process.py"
             "$<TARGET_FILE:luminumbra_server_app>" "$<IF:$<BOOL:${LUMINUMBRA_ENABLE_ASAN}>,1000,450>")
@@ -4988,6 +5005,9 @@ endif()
 # with --gtest_also_run_disabled_tests. CTest must not register them: the JUnit
 # merge refuses any disabled total. Exclude exact names only, so a real test that
 # someone disables still reaches the gate and fails it.
+# Invoked once per process by GnsFaultSmoke and gns_fault_matrix with a role file.
+set(LUMINUMBRA_MANUAL_GTESTS_runtime_join_test
+    "GnsProcessTest.DISABLED_Peer")
 set(LUMINUMBRA_MANUAL_GTESTS_worldgen_preview_test
     "WorldgenPreviewTest.DISABLED_MenuPlate")
 set(LUMINUMBRA_MANUAL_GTESTS_ui_smoke_test
@@ -5090,6 +5110,7 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
                        ENVIRONMENT "LUMINUMBRA_SHADER_CACHE=0")
     else()
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
+            ${_lum_discovery_filter}
             TEST_LIST ${_lum_gtest_target}_TESTS)
     endif()
 endforeach()

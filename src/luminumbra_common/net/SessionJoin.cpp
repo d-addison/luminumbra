@@ -613,6 +613,8 @@ bool SessionJoinHost::Handle(Member& member, const SessionFrame& frame, SessionJ
             SessionInputMsg input;
             if (!DecodeSessionInput(frame, input))
                 return invalid();
+            if (input.epoch != member.epoch)
+                ++m_otherEpochInputs;
             if (!member.driven || input.epoch != member.epoch ||
                 input.sequence <= member.sequence) {
                 ++m_ignoredInputs;
@@ -930,6 +932,7 @@ SessionJoinStatus SessionJoinHost::status() const {
     result.checkpoints = static_cast<std::size_t>(std::ranges::count_if(
         m_checkpoints, [](const auto& held) { return !held.bytes.expired(); }));
     result.ignored_inputs = m_ignoredInputs;
+    result.other_epoch_inputs = m_otherEpochInputs;
     result.last_refusal = m_lastRefusal;
     return result;
 }

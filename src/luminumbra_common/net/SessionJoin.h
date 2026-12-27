@@ -148,6 +148,9 @@ struct SessionJoinStatus {
     // Distinct checkpoints still held for a transfer.
     std::size_t checkpoints = 0;
     std::uint64_t ignored_inputs = 0;
+    // Those among them that named another epoch than the one of their player. Only a frame
+    // from an earlier link can do that, so a peer with no such frame sees none.
+    std::uint64_t other_epoch_inputs = 0;
     SessionJoinRefusal last_refusal = SessionJoinRefusal::None;
 };
 
@@ -385,6 +388,7 @@ private:
     };
     std::vector<HeldCheckpoint> m_checkpoints;
     std::uint64_t m_ignoredInputs = 0;
+    std::uint64_t m_otherEpochInputs = 0;
     SessionJoinRefusal m_lastRefusal = SessionJoinRefusal::None;
 };
 
@@ -502,6 +506,8 @@ public:
     }
 
 private:
+    // Reaches the link, for tests that send frames that a client never would.
+    friend struct SessionJoinTestPeer;
     // Opens the encrypted link first, then asks to join.
     void Ask();
     [[nodiscard]] SessionProofContext Context() const;

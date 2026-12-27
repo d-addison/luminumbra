@@ -138,9 +138,11 @@ public:
     // Call between ticks. Work in flight at a boundary or a changed cold generation makes a
     // try fail; a few tries in a row may do so before the result is Failed.
     [[nodiscard]] Net::JoinWork Poll(Net::JoinCheckpoint& output);
-    // Of the last capture or encode. Read it after Poll returns Ready or Failed.
+    // Of the last capture or encode that finished: Poll returned Ready or Failed for it. It is
+    // empty until then and is replaced only on the calling thread, after the worker has
+    // stopped, so it is safe to read at any time between Poll calls.
     [[nodiscard]] const RuntimeCheckpointReport& report() const {
-        return m_report;
+        return m_published;
     }
 
 private:
@@ -150,7 +152,9 @@ private:
     GameSession& m_host;
     RuntimeCheckpointLimits m_limits;
     unsigned m_failures = 0;
+    // The worker fills this while it encodes. Nothing else reads it until the worker is joined.
     RuntimeCheckpointReport m_report;
+    RuntimeCheckpointReport m_published;
     std::unique_ptr<RuntimeCheckpoint> m_frozen;
     // Written by the worker before m_done, read after it.
     std::string m_bytes;

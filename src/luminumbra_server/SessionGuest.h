@@ -148,6 +148,8 @@ public:
     std::function<void()> before_replace;
 
 private:
+    // Reaches the join, for tests that send frames that a guest never would.
+    friend struct SessionGuestTestPeer;
     struct Restore {
         std::uint64_t tick;
         std::stop_source stop;

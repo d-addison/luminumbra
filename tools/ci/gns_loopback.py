@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Run one host and one joiner over GameNetworkingSockets on loopback (#85).
+"""Run one host and one joiner over GameNetworkingSockets on loopback.
 
-Needs a server built with -DLUMINUMBRA_ENABLE_GNS=ON. This is the only CI run
-of the real GNS library: the unit tests of the shared socket code use a fake
-SDK. It is one clean connection, not the fault and load matrix of #85.
+Needs a server built with -DLUMINUMBRA_ENABLE_GNS=ON. For populated worlds
+under transport faults, see tools/qualify/gns_matrix.py.
 """
 
 from __future__ import annotations

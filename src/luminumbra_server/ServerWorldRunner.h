@@ -30,6 +30,7 @@
 #include "RegionalCadenceWorkload.h"
 #include "ServerStageTelemetry.h"
 #include "TerrainEditRoster.h"
+#include "luminumbra_common/HashCheckpoint.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/net/ReplicationEndpoint.h"
@@ -502,6 +503,12 @@ public:
     void ComputeWorldHashAndSubHashes(std::string& out_world_hash,
                                       Persistence::WorldStreamingStateSubHashes& out_sub,
                                       ServerTickTiming* timing = nullptr);
+
+    // What a lockstep peer exchanges at a checkpoint: the composite hash and every section,
+    // including the avatars and bodies. The composite from ComputeWorldHash() alone leaves
+    // the player state out, so a peer that only compared it could not see that state diverge.
+    // Throws as ComputeWorldHashAndSubHashes does.
+    void CaptureLockstepHashes(std::uint64_t tick, HashCheckpoint& out);
 
     //  heavy oracle support: persists the COMPLETE in-memory streamed-
     // chunk snapshot via WorldSaveService::save_world, regardless of the voxel
