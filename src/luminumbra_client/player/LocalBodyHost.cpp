@@ -187,8 +187,6 @@ void LocalBodyHost::ReleaseControls() {
     m_commands.Clear();
     m_owners = {};
     m_seedKeyArmed = false;
-    m_commands.Clear();
-    m_seedKeyArmed = false;
     m_keysDown.reset();
     m_mouseDown.reset();
     m_mouseToolPressed = false;
