@@ -1,6 +1,6 @@
 {
  "schema": "luminumbra.hand_standard.v1",
- "source": "Owner's shared hand standard of 27 Dec 2026 (issue #3053). Owner numbers: palm tolerance 10 %, round grips 22-45 mm, flat parts 3-12 mm, control reach 55-75 mm. Measured from the accepted Sen, Ilo and dipsnout hands (identical): grip point offset from the wrist and palm width 65.6 mm. Proposed by the checker, not by the owner: grip position tolerance 5 mm, direction tolerance 5 degrees, hold_wrap_fraction (the holders must reach this fraction of the widest round grip's circumference), item.* (section window and flat/round split), and the follower names hold_f1_1..3.",
+ "source": "Owner's shared hand standard of 27 Dec 2026 (issue #3053). Owner numbers: palm tolerance 10 %, round grips 22-45 mm, flat parts 3-12 mm, control reach 55-75 mm. Measured from the accepted Sen, Ilo and dipsnout hands (identical): grip point offset from the wrist and palm width 65.6 mm, in the anatomical frame below (for these hands the same numbers as in the forearm bone's own axes). Proposed by the checker, not by the owner: grip position tolerance 5 mm, direction tolerance 5 degrees, hold_wrap_fraction (the holders must reach this fraction of the widest round grip's circumference), item.* (section window and flat/round split), digits.closing_min, skin.bind_tolerance_mm and skin.min_vertices, and the follower names hold_f1_1..3. Derived from owner numbers: the palm surface lies half the thinnest to half the widest round grip (11-22.5 mm) from the grip point.",
  "joints": {
   "forearm": "forearm_{side}",
   "wrist": "hand_{side}",
@@ -10,6 +10,15 @@
   "forearm": "The grip point and palm are measured against the forearm.",
   "wrist": "The wrist is where the palm starts.",
   "grip": "grip_r and grip_l are where every tool is held."
+ },
+ "anatomical_frame": {
+  "root": "base",
+  "forward": [
+   0,
+   0,
+   1
+  ],
+  "role": "y runs up the forearm along the forearm bone's long axis, z is the model root's forward axis taken across y, x completes the set. A forearm bone rolled about its length does not change it."
  },
  "groups": {
   "thumb": {
@@ -21,6 +30,20 @@
   "hold": {
    "role": "The holders stay closed around the grip while the pointer moves. Two groups are not enough."
   }
+ },
+ "digits": {
+  "closing_axis": [
+   1,
+   0,
+   0
+  ],
+  "spread_axis": [
+   0,
+   0,
+   1
+  ],
+  "closing_min": 0.2,
+  "role": "Right hand, in the anatomical frame (the left hand mirrors x): every digit runs from its root toward the closing side by at least closing_min of its length, and the roots lie in the order pointer, holders, extra holders from the thumb side (+z), the thumb on the pointer's side."
  },
  "legacy_names": {
   "main": {
@@ -70,8 +93,13 @@
   75
  ],
  "hold_wrap_fraction": 0.5,
+ "skin": {
+  "bind_tolerance_mm": 0.5,
+  "min_vertices": 3,
+  "role": "The skin must be bound where the nodes put the joints (the hand is measured in the node pose); the mesh needs a surface on the palm and on each digit group."
+ },
  "item": {
-  "axis_radius_mm": 120,
+  "axis_radius_mm": 60,
   "section_radius_mm": 50,
   "flat_ratio": 1.5,
   "ignore_prefixes": [

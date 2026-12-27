@@ -10,7 +10,7 @@ in plain words, what breaks the standard.
     python3 -I -B tools/assets/hand_standard.py MODEL.glb --item ITEM.json [--item-model ITEM.glb]
     python3 -I -B tools/assets/hand_standard.py --item ITEM.json --item-model ITEM.glb
 
-MODEL.glb is a character model or just its skeleton. --people RACE=DIR checks the model that the
+MODEL.glb is a character model with its skinned mesh (a file with joints only fails). --people RACE=DIR checks the model that the
 recipe tools/assets/character_kits/RACE.json names inside DIR, and says which playable people of
 data/common/game/races.json was left out.
 
@@ -21,14 +21,16 @@ ITEM.json is either a grip sheet or an item contract:
 * an item contract (tools/assets/item_contract.schema.json) already names the grip socket of each
   action, the part held there and its controls; the grips and controls are taken from it.
 
-Either way the model is read with item_geometry.Scene, the reader the contract checks use, and a
-skeleton is read with the GLB reader of tools/blender/validate_glb.py.
+Either way the item model is read with item_geometry.Scene, the reader the contract checks use.
+A character model is read with the GLB reader of tools/blender/validate_glb.py: its joints in the
+node pose, its skin and the first skinned mesh in that same rest pose.
 
 --legacy-names accepts the digit names index/middle/ring of the first delivered hands as the
 pointer, the hold and its follower. That is reported as a note: the standard names are the ones
 the tool model data will use. --measure prints the measured numbers as well.
 
-Exit status 1 when anything breaks the standard, 2 for a file that cannot be read.
+Exit status 0 when the standard is kept, 1 when anything breaks it, 2 for a file or an item
+description that cannot be read.
 """
 
 from __future__ import annotations
@@ -86,7 +88,10 @@ class Findings:
 # ---------------------------------------------------------------- skeleton
 
 class Skeleton:
-    """Bind-pose joints of a glTF file: world matrices by node name."""
+    """Bind-pose joints of a glTF file: world matrices by node name.
+
+    A node with a rotation that is not a unit quaternion (zero, NaN), a zero scale or a number
+    that is not finite is refused: a file like that has no pose to measure."""
 
     def __init__(self, document: dict):
         nodes = document.get("nodes", [])
@@ -94,39 +99,70 @@ class Skeleton:
         for index, node in enumerate(nodes):
             for child in node.get("children", []):
                 parent[child] = index
-        self.world: dict[str, np.ndarray] = {}
-        cache: dict[int, np.ndarray] = {}
+        self.nodes = nodes
+        self.skin_joints = {j for skin in document.get("skins", []) for j in skin.get("joints", [])}
+        self.by_index: dict[int, np.ndarray] = {}
 
-        def matrix(index: int, depth: int = 0) -> np.ndarray:
-            if index in cache:
-                return cache[index]
+        def local(index: int) -> np.ndarray:
+            node = nodes[index]
+            where = f"node {node.get('name', index)!r}"
+            matrix = np.eye(4)
+            if "matrix" in node:
+                values = self._numbers(node["matrix"], 16, f"{where}: matrix")
+                matrix = values.reshape(4, 4).T
+                if abs(np.linalg.det(matrix[:3, :3])) < 1e-12:
+                    raise Unreadable(f"{where}: the matrix has a zero scale")
+                return matrix
+            rot = self._numbers(node.get("rotation", [0, 0, 0, 1]), 4, f"{where}: rotation")
+            length = float(np.linalg.norm(rot))
+            if abs(length - 1.0) > 1e-3:
+                raise Unreadable(f"{where}: the rotation {rot.tolist()} is not a unit quaternion "
+                                 f"(length {length:g})")
+            scale = self._numbers(node.get("scale", [1, 1, 1]), 3, f"{where}: scale")
+            if (np.abs(scale) < 1e-9).any():
+                raise Unreadable(f"{where}: the scale {scale.tolist()} has a zero")
+            matrix[:3, :3] = item_geometry.rotation(rot / length) * scale
+            matrix[:3, 3] = self._numbers(node.get("translation", [0, 0, 0]), 3,
+                                          f"{where}: translation")
+            return matrix
+
+        def world(index: int, depth: int = 0) -> np.ndarray:
+            if index in self.by_index:
+                return self.by_index[index]
             if depth > len(nodes):
                 raise Unreadable("the node hierarchy loops")
-            node = nodes[index]
-            if "matrix" in node:
-                local = np.array(node["matrix"], dtype=float).reshape(4, 4).T
-            else:
-                local = np.eye(4)
-                rot = np.array(node.get("rotation", [0, 0, 0, 1]), dtype=float)
-                local[:3, :3] = (item_geometry.rotation(rot / np.linalg.norm(rot))
-                                 * np.array(node.get("scale", [1, 1, 1]), dtype=float))
-                local[:3, 3] = node.get("translation", [0, 0, 0])
-            above = matrix(parent[index], depth + 1) if index in parent else np.eye(4)
-            cache[index] = above @ local
-            return cache[index]
+            above = world(parent[index], depth + 1) if index in parent else np.eye(4)
+            self.by_index[index] = above @ local(index)
+            return self.by_index[index]
 
+        candidates: dict[str, list[int]] = {}
         for index, node in enumerate(nodes):
-            name = node.get("name")
-            if name and name not in self.world:  # detail levels repeat names: the first wins
-                self.world[name] = matrix(index)
+            world(index)
+            if node.get("name"):
+                candidates.setdefault(node["name"], []).append(index)
+        # A name used by several nodes means the skin's own joint, when exactly one of them is.
+        self.index: dict[str, int] = {}
+        self.ambiguous: dict[str, int] = {}
+        for name, found in candidates.items():
+            joints = [i for i in found if i in self.skin_joints]
+            self.index[name] = joints[0] if len(joints) == 1 else found[0]
+            if len(found) > 1 and len(joints) != 1:
+                self.ambiguous[name] = len(found)
+        self.world: dict[str, np.ndarray] = {n: self.by_index[i] for n, i in self.index.items()}
+
+    @staticmethod
+    def _numbers(values, count: int, what: str) -> np.ndarray:
+        try:
+            array = np.array(values, dtype=float)
+        except (TypeError, ValueError):
+            array = np.array([math.nan])
+        if array.shape != (count,) or not np.isfinite(array).all():
+            raise Unreadable(f"{what} is not {count} finite numbers")
+        return array
 
     @classmethod
     def from_glb(cls, path: Path) -> "Skeleton":
-        try:
-            document, _ = validate_glb.parse_glb(Path(path))
-        except (OSError, validate_glb.GlbError) as error:
-            raise Unreadable(f"{path}: {error}") from error
-        return cls(document)
+        return Model.from_glb(path).skeleton
 
     def has(self, name: str) -> bool:
         return name in self.world
@@ -137,6 +173,23 @@ class Skeleton:
     def frame(self, name: str) -> np.ndarray:
         rot = self.world[name][:3, :3]
         return rot / np.linalg.norm(rot, axis=0)
+
+
+class Model:
+    """A character model: the glTF document, its binary part and the skeleton read from it."""
+
+    def __init__(self, document: dict, blob: bytes | None = None):
+        self.document = document
+        self.blob = blob
+        self.skeleton = Skeleton(document)
+
+    @classmethod
+    def from_glb(cls, path: Path) -> "Model":
+        try:
+            document, blob = validate_glb.parse_glb(Path(path))
+        except (OSError, validate_glb.GlbError) as error:
+            raise Unreadable(f"{path}: {error}") from error
+        return cls(document, blob)
 
 
 def mirror_x(vector) -> np.ndarray:
@@ -158,34 +211,73 @@ def _triple(vector) -> str:
     return "(" + ", ".join(f"{v:.1f}" for v in vector) + ")"
 
 
+def anatomical_frame(skeleton: Skeleton, std: dict, side: str) -> np.ndarray | None:
+    """The hand's own axes (columns x, y, z), the same for any roll of the forearm bone.
+
+    y runs up the forearm: the axis of the forearm bone that lies along forearm to wrist, so a bone
+    rolled about its length gives the same y. z is the body's forward direction (the model root's
+    axis named in the standard) taken across y, and x completes the right-handed set. The left
+    hand is built the same way; its x then runs the other way, so a left hand that is the mirror
+    of the right measures the same numbers with x negated."""
+    joints = {key: pattern.format(side=side) for key, pattern in std["joints"].items()}
+    along = skeleton.point(joints["forearm"]) - skeleton.point(joints["wrist"])
+    if float(np.linalg.norm(along)) < 1e-6:
+        return None
+    bone = skeleton.frame(joints["forearm"])
+    along = along / np.linalg.norm(along)
+    column = int(np.argmax(np.abs(bone.T @ along)))
+    y = bone[:, column] * (1.0 if bone[:, column] @ along >= 0 else -1.0)
+    spec = std["anatomical_frame"]
+    body = skeleton.frame(spec["root"]) if skeleton.has(spec["root"]) else np.eye(3)
+    forward = body @ np.array(spec["forward"], dtype=float)
+    z = forward - (forward @ y) * y
+    if float(np.linalg.norm(z)) < 0.1:
+        return None
+    z = z / np.linalg.norm(z)
+    return np.stack([np.cross(y, z), y, z], axis=1)
+
+
 # ---------------------------------------------------------------- bone names
 
-def group_bones(std: dict, side: str, legacy: bool) -> dict[str, list[str]]:
-    """Bone names of each working group's own chain for one side."""
+def group_bones(skeleton: Skeleton, std: dict, side: str, legacy: bool) -> dict[str, list[str]]:
+    """Bone names of each working group's own chain for one side.
+
+    The standard names always count; with legacy the delivered names (index/middle) count too, and
+    a hand that already has the standard names keeps them."""
     main = std["legacy_names"]["main"] if legacy else {}
-    return {group: [f"{main.get(group, group)}_{n}_{side}" for n in (1, 2, 3)]
-            for group in std["groups"]}
+    out = {}
+    for group in std["groups"]:
+        bases = [group] + ([main[group]] if group in main else [])
+        base = next((b for b in bases if skeleton.has(f"{b}_1_{side}")), group)
+        out[group] = [f"{base}_{n}_{side}" for n in (1, 2, 3)]
+    return out
 
 
-def follower_chains(skeleton: Skeleton, std: dict, side: str, legacy: bool) -> dict[str, list[list[str]]]:
-    """Extra digits that follow a group: hold_f1_1_r ... (legacy names: the ring digit)."""
+def follower_chains(skeleton: Skeleton, std: dict, side: str, legacy: bool
+                    ) -> tuple[dict[str, list[list[str]]], list[list[str]]]:
+    """Extra digits that follow a group (hold_f1_1_r ..., legacy: the ring digit), and the ones
+    that lack a segment, as lists of the missing bones."""
     found: dict[str, list[list[str]]] = {group: [] for group in std["groups"]}
+    broken: list[list[str]] = []
     pattern = re.compile(rf"^({'|'.join(std['groups'])})_f(\d+)_([123])_{side}$")
-    chains: dict[tuple[str, str], dict[int, str]] = {}
+    chains: dict[tuple[str, str], list[str]] = {}
     for name in skeleton.world:
         match = pattern.match(name)
         if match:
-            chains.setdefault((match[1], match[2]), {})[int(match[3])] = name
-    for (group, _), segments in sorted(chains.items()):
-        if sorted(segments) == [1, 2, 3]:
-            found[group].append([segments[n] for n in (1, 2, 3)])
+            chains.setdefault((match[1], match[2]), []).append(name)
+    candidates = [(group, [f"{group}_f{number}_{n}_{side}" for n in (1, 2, 3)])
+                  for (group, number) in sorted(chains)]
     if legacy:
-        for group, bases in std["legacy_names"]["followers"].items():
-            for base in bases:
-                chain = [f"{base}_{n}_{side}" for n in (1, 2, 3)]
-                if all(skeleton.has(bone) for bone in chain):
-                    found[group].append(chain)
-    return found
+        candidates += [(group, [f"{base}_{n}_{side}" for n in (1, 2, 3)])
+                       for group, bases in std["legacy_names"]["followers"].items()
+                       for base in bases if skeleton.has(f"{base}_1_{side}")]
+    for group, chain in candidates:
+        missing = [bone for bone in chain if not skeleton.has(bone)]
+        if missing:
+            broken.append(missing)
+        else:
+            found[group].append(chain)
+    return found, broken
 
 
 def chain_length_mm(skeleton: Skeleton, chain: list[str]) -> float:
@@ -195,18 +287,27 @@ def chain_length_mm(skeleton: Skeleton, chain: list[str]) -> float:
 
 # ---------------------------------------------------------------- hands
 
+def side_axes(std: dict, side: str) -> tuple[np.ndarray, np.ndarray]:
+    """Closing direction and thumb-side direction of a hand's palm, in its own axes."""
+    digits = std["digits"]
+    closing = np.array(digits["closing_axis"], dtype=float)
+    spread = np.array(digits["spread_axis"], dtype=float)
+    return (closing if side == "r" else mirror_x(closing)), (spread if side == "r" else mirror_x(spread))
+
+
 def measure_hand(skeleton: Skeleton, std: dict, side: str, legacy: bool) -> dict:
     """The numbers the standard talks about, for one hand; absent ones are left out."""
     joints = {key: pattern.format(side=side) for key, pattern in std["joints"].items()}
     out: dict = {}
+    frame = (anatomical_frame(skeleton, std, side)
+             if all(skeleton.has(joints[k]) for k in ("forearm", "wrist")) else None)
     grip = None
-    if all(skeleton.has(joints[k]) for k in ("forearm", "wrist", "grip")):
-        forearm = skeleton.frame(joints["forearm"])
+    if frame is not None and skeleton.has(joints["grip"]):
         grip = skeleton.point(joints["grip"])
-        out["grip_offset_mm"] = forearm.T @ (grip - skeleton.point(joints["wrist"]))
-        out["grip_rotation"] = forearm.T @ skeleton.frame(joints["grip"])
-    bones = group_bones(std, side, legacy)
-    followers = follower_chains(skeleton, std, side, legacy)
+        out["grip_offset_mm"] = frame.T @ (grip - skeleton.point(joints["wrist"]))
+        out["grip_rotation"] = frame.T @ skeleton.frame(joints["grip"])
+    bones = group_bones(skeleton, std, side, legacy)
+    followers, _ = follower_chains(skeleton, std, side, legacy)
     roots = [chain[0] for group in ("pointer", "hold")
              for chain in [bones[group]] + followers[group] if skeleton.has(chain[0])]
     if len(roots) >= 2:
@@ -225,6 +326,48 @@ def measure_hand(skeleton: Skeleton, std: dict, side: str, legacy: bool) -> dict
     return out
 
 
+def check_digits(skeleton: Skeleton, std: dict, where: str, side: str, bones: dict,
+                 followers: dict, frame: np.ndarray, findings: Findings) -> None:
+    """The digits against the grip and the palm: closing side, the order of the roots, the thumb
+    side. Number, length and shape of the digits are free; where they sit and which way they
+    close is not, so a mirrored, turned or swapped hand fails."""
+    wrist = skeleton.point(std["joints"]["wrist"].format(side=side))
+    closing, spread = side_axes(std, side)
+    minimum = std["digits"]["closing_min"]
+
+    def local(bone: str) -> np.ndarray:
+        return frame.T @ (skeleton.point(bone) - wrist)
+
+    chains = [(group, chain) for group in std["groups"]
+              for chain in [bones[group]] + followers[group]
+              if all(skeleton.has(bone) for bone in chain)]
+    for group, chain in chains:
+        way = local(chain[2]) - local(chain[0])
+        length = float(np.linalg.norm(way))
+        share = float(way @ closing / length) if length > 1e-9 else 0.0
+        if not share >= minimum:
+            findings.fault(
+                f"{where}: the {group} digit {chain[0]} to {chain[2]} closes "
+                f"{'away from' if share < 0 else 'hardly toward'} the grip side: {share * 100:.0f} % "
+                f"of its length runs toward the closing direction, at least {minimum * 100:.0f} % "
+                "is needed. The hand looks mirrored or turned about the forearm.")
+    order = [("pointer", bones["pointer"][0])] + [("hold", bones["hold"][0])] + [
+        ("hold follower", chain[0]) for chain in followers["hold"]]
+    placed = [(label, bone, float(local(bone) @ spread)) for label, bone in order
+              if skeleton.has(bone)]
+    for (label_a, bone_a, a), (label_b, bone_b, b) in zip(placed, placed[1:]):
+        if not a > b:
+            findings.fault(
+                f"{where}: the digit roots are in the wrong order along the hand: {bone_a} "
+                f"({label_a}) must lie nearer the thumb side than {bone_b} ({label_b}) but is "
+                f"{b - a:.0f} mm further from it. The order from the thumb side is pointer, "
+                "holders, extra holders.")
+    thumb, hold = bones["thumb"][0], bones["hold"][0]
+    if skeleton.has(thumb) and skeleton.has(hold) and not local(thumb) @ spread > local(hold) @ spread:
+        findings.fault(f"{where}: {thumb} lies on the far side of {hold}; the thumb belongs on the "
+                       "pointer's side of the holders, across from the grip.")
+
+
 def check_hand(skeleton: Skeleton, std: dict, who: str, side: str, legacy: bool,
                findings: Findings) -> dict:
     where = f"{who}, {SIDES[side]} hand"
@@ -232,16 +375,33 @@ def check_hand(skeleton: Skeleton, std: dict, who: str, side: str, legacy: bool,
     for key, bone in joints.items():
         if not skeleton.has(bone):
             findings.fault(f"{where}: {bone} is missing. {std['joint_roles'][key]}")
-    bones = group_bones(std, side, legacy)
+    bones = group_bones(skeleton, std, side, legacy)
+    followers, broken = follower_chains(skeleton, std, side, legacy)
     for group, chain in bones.items():
         absent = [bone for bone in chain if not skeleton.has(bone)]
         if absent:
             findings.fault(f"{where}: the {group} group is incomplete, {', '.join(absent)} "
                            f"missing. {std['groups'][group]['role']}")
-    if legacy and not skeleton.has(f"pointer_1_{side}") and skeleton.has(bones["pointer"][0]):
+    for missing in broken:
+        findings.fault(f"{where}: an extra digit is incomplete, {', '.join(missing)} missing.")
+    needed = list(joints.values()) + [b for chain in bones.values() for b in chain] + [
+        b for chains in followers.values() for chain in chains for b in chain]
+    for name in sorted(set(needed) & set(skeleton.ambiguous)):
+        findings.fault(f"{where}: {skeleton.ambiguous[name]} nodes are named {name}, and none of "
+                       "them alone is a joint of the skin; the checker cannot tell which is the bone.")
+    old = any(not chain[0].startswith(tuple(std["groups"])) for chain in bones.values())
+    if legacy and old:
         findings.note(f"{where}: uses the old digit names index/middle/ring; the standard names "
                       "are pointer_1..3 and hold_1..3, extra digits hold_f1_1..3.")
     numbers = measure_hand(skeleton, std, side, legacy)
+    have_frame = all(skeleton.has(joints[k]) for k in ("forearm", "wrist"))
+    frame = anatomical_frame(skeleton, std, side) if have_frame else None
+    if have_frame and frame is None:
+        findings.fault(f"{where}: {joints['forearm']} and {joints['wrist']} sit in one place or "
+                       "the forearm points along the body's forward direction, so the roll of the "
+                       "hand cannot be told.")
+    if frame is not None and skeleton.has(joints["wrist"]):
+        check_digits(skeleton, std, where, side, bones, followers, frame, findings)
 
     grip = std["grip_point"]
     if "grip_offset_mm" in numbers:
@@ -291,6 +451,152 @@ def check_skeleton(skeleton: Skeleton, std: dict, who: str,
     return findings, numbers
 
 
+# ---------------------------------------------------------------- skin and mesh
+
+COMPONENTS = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
+WIDTHS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
+
+
+def read_accessor(document: dict, blob: bytes | None, index: int) -> np.ndarray:
+    """One accessor as a float (or integer) array with a row per element."""
+    try:
+        accessor = document["accessors"][index]
+        view = document["bufferViews"][accessor["bufferView"]]
+        dtype = np.dtype(COMPONENTS[accessor["componentType"]])
+        columns = WIDTHS[accessor["type"]]
+        stride = view.get("byteStride", dtype.itemsize * columns)
+        start = view.get("byteOffset", 0) + accessor.get("byteOffset", 0)
+        rows = np.ndarray((accessor["count"], columns), dtype, blob, start, (stride, dtype.itemsize))
+    except (KeyError, IndexError, TypeError, ValueError) as error:
+        raise Unreadable(f"accessor {index} cannot be read ({error!r})") from error
+    if accessor.get("normalized"):
+        return rows.astype(float) / np.iinfo(dtype).max
+    return rows.astype(float if dtype.kind == "f" else np.int64)
+
+
+def skinned_vertices(model: Model):
+    """Names of the skin's joints, their inverse bind matrices and the first skinned mesh's
+    vertices with the four strongest influences: (names, joint node indexes, ibm, positions,
+    joints, weights); None when the file has no skinned mesh."""
+    document = model.document
+    nodes = [n for n in document.get("nodes", []) if "mesh" in n and "skin" in n]
+    if not nodes or model.blob is None:
+        return None
+    node = nodes[0]
+    try:
+        skin = document["skins"][node["skin"]]
+        indexes = list(skin["joints"])
+        names = [document["nodes"][i].get("name", "") for i in indexes]
+        if "inverseBindMatrices" in skin:
+            ibm = read_accessor(document, model.blob, skin["inverseBindMatrices"]
+                                ).reshape(-1, 4, 4).transpose(0, 2, 1)
+        else:
+            ibm = np.broadcast_to(np.eye(4), (len(indexes), 4, 4))
+        positions, joints, weights = [], [], []
+        for primitive in document["meshes"][node["mesh"]]["primitives"]:
+            attributes = primitive["attributes"]
+            if "JOINTS_0" not in attributes or "WEIGHTS_0" not in attributes:
+                raise Unreadable("a primitive of the skinned mesh has no JOINTS_0 and WEIGHTS_0")
+            positions.append(read_accessor(document, model.blob, attributes["POSITION"]))
+            joints.append(read_accessor(document, model.blob, attributes["JOINTS_0"]).astype(int))
+            weights.append(read_accessor(document, model.blob, attributes["WEIGHTS_0"]))
+    except (KeyError, IndexError, TypeError) as error:
+        raise Unreadable(f"the skinned mesh cannot be read ({error!r})") from error
+    positions, joints, weights = np.vstack(positions), np.vstack(joints), np.vstack(weights)
+    if len(ibm) != len(indexes) or not np.isfinite(ibm).all() or (
+            np.abs(np.linalg.det(ibm[:, :3, :3])) < 1e-12).any():
+        raise Unreadable("the skin's inverse bind matrices are not finite or have a zero scale")
+    if len(ibm) != len(indexes) or joints.max(initial=0) >= len(indexes) or not (
+            np.isfinite(positions).all() and np.isfinite(weights).all() and np.isfinite(ibm).all()):
+        raise Unreadable("the skin has a joint count, an index or a number that does not fit")
+    return names, indexes, ibm, positions, joints, weights
+
+
+def check_skin(model: Model, std: dict, who: str, legacy: bool, findings: Findings) -> dict:
+    """The hands as the skin and mesh have them in the rest pose the nodes show.
+
+    Joints are measured in the node pose, so the skin must have been bound in the same pose; the
+    mesh must have a surface on the palm and on each working group, and that palm surface must lie
+    where handles of the whole round-grip range sit against the grip point."""
+    skeleton = model.skeleton
+    skinned = skinned_vertices(model)
+    if skinned is None:
+        findings.fault(f"{who}: the file has no skinned mesh; the hands are only joints, so the "
+                       "palm and the digits cannot be seen or held against anything.")
+        return {}
+    names, indexes, ibm, positions, joints, weights = skinned
+    slot = {index: i for i, index in enumerate(indexes)}
+    skin_std = std["skin"]
+    palette = np.stack([skeleton.by_index[index] @ ibm[i] for i, index in enumerate(indexes)])
+    rest = np.zeros_like(positions)
+    for lane in range(joints.shape[1]):
+        matrix = palette[joints[:, lane]]
+        moved = (matrix[:, :3, :3] @ positions[:, :, None])[..., 0] + matrix[:, :3, 3]
+        rest += moved * weights[:, lane:lane + 1]
+    rest *= 1000.0
+    numbers: dict = {}
+    window = [low / 2 for low in std["round_grip_mm"]]
+    for side in SIDES:
+        where = f"{who}, {SIDES[side]} hand"
+        row: dict = {}
+        numbers[side] = row
+        bones = group_bones(skeleton, std, side, legacy)
+        followers, _ = follower_chains(skeleton, std, side, legacy)
+        chains = {group: [bones[group]] + followers[group] for group in std["groups"]}
+        joint_names = [std["joints"][k].format(side=side) for k in ("forearm", "wrist")]
+        checked = [n for n in joint_names + [b for rows in chains.values() for c in rows for b in c]
+                   if skeleton.has(n)]
+        outside = [n for n in checked if skeleton.index[n] not in slot]
+        if outside:
+            findings.fault(f"{where}: {', '.join(outside)} is not a joint of the skin, so the mesh "
+                           "cannot follow it.")
+        worst = max(((float(np.linalg.norm(
+            np.linalg.inv(ibm[slot[skeleton.index[n]]])[:3, 3] * 1000.0 - skeleton.point(n))), n)
+            for n in checked if skeleton.index[n] in slot), default=(0.0, ""))
+        row["bind_gap_mm"] = worst[0]
+        if worst[0] > skin_std["bind_tolerance_mm"]:
+            findings.fault(
+                f"{where}: the skin was bound with {worst[1]} {worst[0]:.1f} mm from where the "
+                f"node pose puts it (at most {skin_std['bind_tolerance_mm']:g} mm). The hand is "
+                "measured in the node pose but the mesh was made in another pose.")
+        roots = [chain[0] for rows in chains.values() for chain in rows]
+        palm_slots = [slot[skeleton.index[n]] for n in [joint_names[1]] + roots
+                      if skeleton.has(n) and skeleton.index[n] in slot]
+
+        def influence(wanted):
+            return (weights * np.isin(joints, wanted)).sum(axis=1)
+
+        palm = influence(palm_slots) >= 0.5
+        grip = std["joints"]["grip"].format(side=side)
+        if int(palm.sum()) < skin_std["min_vertices"]:
+            findings.fault(f"{where}: no mesh is skinned to the palm ({joint_names[1]} and the "
+                           "digit roots); the hand has no surface.")
+        elif skeleton.has(grip):
+            gap = float(np.linalg.norm(rest[palm] - skeleton.point(grip), axis=1).min())
+            row["palm_surface_mm"] = gap
+            if not window[0] <= gap <= window[1]:
+                findings.fault(
+                    f"{where}: the palm surface lies {gap:.1f} mm from {grip}; handles of "
+                    f"{std['round_grip_mm'][0]:g}-{std['round_grip_mm'][1]:g} mm sit against a "
+                    f"palm {window[0]:g}-{window[1]:g} mm from the grip point. The mesh and the "
+                    "grip point do not agree on where the hand holds.")
+        for group, rows in chains.items():
+            wanted = [slot[skeleton.index[b]] for chain in rows[:1] for b in chain
+                      if skeleton.has(b) and skeleton.index[b] in slot]
+            if wanted and int((influence(wanted) >= 0.5).sum()) < skin_std["min_vertices"]:
+                findings.fault(f"{where}: no mesh is skinned to the {group} digit "
+                               f"({rows[0][0]} to {rows[0][2]}); it has no surface.")
+    return numbers
+
+
+def check_model(model: Model, std: dict, who: str, legacy: bool = False) -> tuple[Findings, dict]:
+    """Joints, digits and skinned mesh of a character model."""
+    findings, numbers = check_skeleton(model.skeleton, std, who, legacy)
+    for side, row in check_skin(model, std, who, legacy, findings).items():
+        numbers[side].update(row)
+    return findings, numbers
+
+
 # ---------------------------------------------------------------- items
 
 def read_sheet(path: Path, model: Path | None = None) -> dict:
@@ -311,21 +617,32 @@ def read_sheet(path: Path, model: Path | None = None) -> dict:
         raise Unreadable(f"{path}: no model named; pass --item-model")
     sheet["model_path"] = Path(model)
     sheet.setdefault("id", Path(path).stem)
+    try:
+        for grip in sheet.get("grips", []):
+            grip["socket"]
+        for control in sheet.get("controls", []):
+            control["node"]
+    except (KeyError, TypeError) as error:
+        raise Unreadable(f"{path}: a grip needs a socket and a control needs a node "
+                         f"({error!r})") from error
     return sheet
 
 
 def sheet_from_contract(contract: dict) -> dict:
     """Grips and controls of an item contract: what each action holds, and its controls."""
-    parts = contract["parts"]
-    grips: dict[str, dict] = {}
-    for action in contract["actions"].values():
-        for hold in action.get("holds", []):
-            grips.setdefault(hold["socket"], {"socket": hold["socket"], "kind": "auto",
-                                              "parts": [parts[hold["part"]]["surface"]]})
-    first = next(iter(grips), "grip_r")
-    controls = [{"id": key, "node": parts[control["part"]]["surface"], "socket": first,
-                 "digit": "thumb" if control["probe"].startswith("thumb") else "pointer"}
-                for key, control in sorted(contract.get("controls", {}).items())]
+    try:
+        parts = contract["parts"]
+        grips: dict[str, dict] = {}
+        for action in contract["actions"].values():
+            for hold in action.get("holds", []):
+                grips.setdefault(hold["socket"], {"socket": hold["socket"], "kind": "auto",
+                                                  "parts": [parts[hold["part"]]["surface"]]})
+        first = next(iter(grips), "grip_r")
+        controls = [{"id": key, "node": parts[control["part"]]["surface"], "socket": first,
+                     "digit": "thumb" if control["probe"].startswith("thumb") else "pointer"}
+                    for key, control in sorted(contract.get("controls", {}).items())]
+    except (KeyError, TypeError, AttributeError) as error:
+        raise Unreadable(f"the item contract lacks or misuses {error!r}") from error
     return {"schema": SHEET_SCHEMA, "id": contract.get("id", "item"),
             "grips": list(grips.values()), "controls": controls}
 
@@ -351,7 +668,11 @@ class ItemModel:
 
     def triangles(self, name: str) -> np.ndarray:
         if name not in self.cache:
-            local = self.scene.triangles(name)
+            try:
+                local = self.scene.triangles(name)
+            except (item_geometry.Invalid, KeyError, ValueError) as error:
+                raise Unreadable(f"the part {name!r} cannot be read as a rigid part ({error})"
+                                 ) from error
             world = self.scene.bind_world[name]
             self.cache[name] = (local.reshape(-1, 3) @ world[:3, :3].T
                                 + world[:3, 3]).reshape(-1, 3, 3) * 1000.0
@@ -371,10 +692,34 @@ def cut(triangles: np.ndarray, origin: np.ndarray, axis: np.ndarray) -> np.ndarr
     return np.concatenate(points)
 
 
-def handle_axis(points: np.ndarray, origin: np.ndarray, radius: float) -> np.ndarray:
+def surface_points(triangles: np.ndarray, origin: np.ndarray, radius: float,
+                   step: float) -> np.ndarray:
+    """Points over the triangles within radius of origin, never further apart than about step.
+
+    A low-poly handle is a few big faces whose corners lie far off; only points over the faces
+    themselves show which way the handle runs."""
+    for _ in range(8):
+        low, high = triangles.min(axis=1), triangles.max(axis=1)
+        reach = np.linalg.norm(np.maximum(0.0, np.maximum(low - origin, origin - high)), axis=1)
+        triangles = triangles[reach <= radius]
+        edges = np.linalg.norm(triangles - np.roll(triangles, 1, axis=1), axis=2).max(axis=1)
+        big = edges > step
+        if not big.any() or len(triangles) > 200000:
+            break
+        a, b, c = (triangles[big][:, i] for i in range(3))
+        ab, bc, ca = (a + b) / 2, (b + c) / 2, (c + a) / 2
+        halves = [np.stack(t, axis=1) for t in ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))]
+        triangles = np.concatenate([triangles[~big]] + halves)
+    return triangles.mean(axis=1)
+
+
+def handle_axis(triangles: np.ndarray, origin: np.ndarray, radius: float) -> np.ndarray:
+    points = surface_points(triangles, origin, radius, 10.0)
     near = points[np.linalg.norm(points - origin, axis=1) <= radius]
     if len(near) < 3:
         near = points
+    if len(near) < 3:
+        near = triangles.mean(axis=1)
     _, _, rows = np.linalg.svd(near - near.mean(axis=0), full_matrices=False)
     return rows[0]
 
@@ -391,7 +736,7 @@ def section_of(model: ItemModel, nodes: list[str], origin: np.ndarray, axis,
     if axis is not None:
         direction = np.array(axis, dtype=float) / np.linalg.norm(axis)
     else:
-        direction = handle_axis(every.reshape(-1, 3), origin, std["item"]["axis_radius_mm"])
+        direction = handle_axis(every, origin, std["item"]["axis_radius_mm"])
     points = cut(every, origin, direction)
     if len(points) < 3:
         return None
@@ -402,8 +747,14 @@ def section_of(model: ItemModel, nodes: list[str], origin: np.ndarray, axis,
         return None
     # The thinnest width over all directions, and the extent across it. A principal-axis box
     # would report a square section along its diagonal, 1.4 times too wide.
-    _, _, rows = np.linalg.svd(flat - flat.mean(axis=0), full_matrices=False)
-    plane = np.stack([flat @ rows[0], flat @ rows[1]], axis=1)
+    # Coordinates in the plane across the handle, the grip point at (0, 0). Both basis vectors
+    # must lie in that plane: the singular vectors of a 3-column cloud need not, when the section
+    # is a line, and the grip point's offset would then be lost.
+    side = np.cross(direction, [1.0, 0.0, 0.0] if abs(direction[0]) < 0.9 else [0.0, 1.0, 0.0])
+    side /= np.linalg.norm(side)
+    across = np.stack([flat @ side, flat @ np.cross(direction, side)], axis=1)
+    _, _, rows = np.linalg.svd(across - across.mean(axis=0), full_matrices=False)
+    plane = across @ rows.T
     best = None
     for degrees in np.arange(0.0, 180.0, 0.5):
         angle = math.radians(degrees)
@@ -412,9 +763,13 @@ def section_of(model: ItemModel, nodes: list[str], origin: np.ndarray, axis,
         low, high = plane @ thin, plane @ wide
         width = float(low.max() - low.min())
         if best is None or width < best[0]:
-            best = (width, float(high.max() - high.min()),
-                    float(np.hypot((low.max() + low.min()) / 2, (high.max() + high.min()) / 2)))
-    return {"major_mm": max(best[:2]), "minor_mm": min(best[:2]), "centre_off_mm": best[2]}
+            extent = float(high.max() - high.min())
+            # How far the grip point (the origin of the plane) lies outside the section's own
+            # rectangle, measured along its thin and its wide side separately.
+            miss = (max(0.0, abs(float(low.max() + low.min())) / 2 - width / 2),
+                    max(0.0, abs(float(high.max() + high.min())) / 2 - extent / 2))
+            best = (width, extent, float(np.hypot(*miss)))
+    return {"major_mm": max(best[:2]), "minor_mm": min(best[:2]), "outside_mm": best[2]}
 
 
 def grip_kind(section: dict, std: dict, kind: str) -> str:
@@ -455,10 +810,12 @@ def check_item(sheet: dict, std: dict, hands: dict | None = None) -> tuple[Findi
             continue
         kind = grip_kind(section, std, grip.get("kind", "auto"))
         numbers["grips"][socket] = dict(section, kind=kind)
-        if section["centre_off_mm"] > section["major_mm"] / 2:
+        tolerance = std["grip_point"]["position_tolerance_mm"]
+        if section["outside_mm"] > tolerance:
             findings.fault(
-                f"{who}: {socket} is {section['centre_off_mm']:.0f} mm beside the middle of the "
-                f"handle, which is {section['major_mm']:.0f} mm across; the grip point must lie in it.")
+                f"{who}: {socket} is {section['outside_mm']:.0f} mm away from the handle, which "
+                f"is {section['major_mm']:.0f} x {section['minor_mm']:.0f} mm across (at most "
+                f"{tolerance:g} mm allowed); the grip point must lie on it, not in the air.")
             continue
         if kind == "round":
             low, high = std["round_grip_mm"]
@@ -558,7 +915,7 @@ def main(argv: list[str] | None = None, out=None) -> int:
         subjects = [(m.stem, m) for m in args.models] + people_models(args.people)
         hands: dict = {}
         for label, path in subjects:
-            findings, hands = check_skeleton(Skeleton.from_glb(path), std, label, args.legacy_names)
+            findings, hands = check_model(Model.from_glb(path), std, label, args.legacy_names)
             report(label, findings, out)
             failed |= bool(findings.faults)
             if args.measure:
