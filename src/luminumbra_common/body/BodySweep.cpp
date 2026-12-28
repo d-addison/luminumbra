@@ -1157,6 +1157,28 @@ SweepFault TriangleCandidate(const Triangle& triangle, SweepCandidate& out) {
     return SweepFault::None;
 }
 
+bool BodyBoundsOverlap(const SweepShapeSet& a,
+                       const SweepPose& at,
+                       const SweepShapeSet& b,
+                       const SweepPose& other,
+                       std::int64_t margin_mm) {
+    const auto bounds = [](const SweepShapeSet& shapes, const SweepPose& pose) {
+        Bounds result;
+        for (std::size_t i = 0; i < shapes.count; ++i) {
+            const auto box =
+                ShapeBounds(shapes.shapes[i], FromArray(pose.position_mm), pose.yaw, {}, 0);
+            result.add(box.lo);
+            result.add(box.hi);
+        }
+        return result;
+    };
+    if (!a.count || !b.count || a.count > kSweepShapeBudget || b.count > kSweepShapeBudget)
+        return true; // Let the caller report the invalid shape set.
+    auto query = bounds(a, at);
+    query.grow(margin_mm);
+    return query.overlaps(bounds(b, other));
+}
+
 SweepFault BodyCandidates(const BodyKey& key,
                           const SweepShapeSet& shapes,
                           const std::array<std::int64_t, 3>& origin_mm,
@@ -1409,6 +1431,14 @@ SweepFault ResolveBodyPairs(std::span<const SweepBody> bodies,
                             WorkBudget& budget,
                             PairResolution& out,
                             bool material_contact) {
+    return ResolveBodyPairs(bodies, budget, out, material_contact, {});
+}
+
+SweepFault ResolveBodyPairs(std::span<const SweepBody> bodies,
+                            WorkBudget& budget,
+                            PairResolution& out,
+                            bool material_contact,
+                            std::span<const std::uint8_t> frozen) {
     out = {};
     std::vector<const SweepBody*> order;
     order.reserve(bodies.size());
@@ -1424,6 +1454,7 @@ SweepFault ResolveBodyPairs(std::span<const SweepBody> bodies,
         const auto& body = *order[i];
         if (body.shapes.count > kSweepShapeBudget) {
             out.fault = SweepFault::ShapeBudget;
+            out.faulted.push_back(static_cast<std::size_t>(order[i] - bodies.data()));
             return out.fault;
         }
         const Vec3i start = FromArray(body.start.position_mm);
@@ -1443,8 +1474,34 @@ SweepFault ResolveBodyPairs(std::span<const SweepBody> bodies,
             if (CompareKeys(order[i]->key, order[j]->key) == 0 || !bounds[i].overlaps(bounds[j])) {
                 continue;
             }
+            const auto fixed = [&](std::size_t k) {
+                const auto at = static_cast<std::size_t>(order[k] - bodies.data());
+                return at < frozen.size() && frozen[at] != 0;
+            };
+            if (fixed(i) && fixed(j)) {
+                continue; // neither path can change: nothing to resolve
+            }
+            const auto blame = [&](std::size_t k) {
+                out.faulted.push_back(static_cast<std::size_t>(order[k] - bodies.data()));
+            };
             if (!WorkBudget::take(budget.pairs, kSweepPairBudget)) {
                 out.fault = SweepFault::PairBudget;
+                // A crowd: every body that overlaps another and can still be
+                // changed. Listed without spending budget, in key order.
+                for (std::size_t a = 0; a < order.size(); ++a) {
+                    for (std::size_t b = a + 1; b < order.size(); ++b) {
+                        if (CompareKeys(order[a]->key, order[b]->key) != 0 &&
+                            bounds[a].overlaps(bounds[b]) && !(fixed(a) && fixed(b))) {
+                            for (const std::size_t k : {a, b}) {
+                                const auto at = static_cast<std::size_t>(order[k] - bodies.data());
+                                if (std::find(out.faulted.begin(), out.faulted.end(), at) ==
+                                    out.faulted.end())
+                                    out.faulted.push_back(at);
+                            }
+                        }
+                    }
+                }
+                std::sort(out.faulted.begin(), out.faulted.end());
                 break;
             }
             ++out.pairs_tested;
@@ -1462,6 +1519,7 @@ SweepFault ResolveBodyPairs(std::span<const SweepBody> bodies,
                                                   scratch);
                 fault != SweepFault::None) {
                 out.fault = fault;
+                blame(j);
                 break;
             }
             SweepMotion motion;
@@ -1473,6 +1531,9 @@ SweepFault ResolveBodyPairs(std::span<const SweepBody> bodies,
             if (const auto fault = CastShapes(first.shapes, motion, others.view(), hits);
                 fault != SweepFault::None) {
                 out.fault = fault;
+                blame(i);
+                blame(j);
+                std::sort(out.faulted.begin(), out.faulted.end());
                 break;
             }
             if (!material_contact || !hits.empty())

@@ -169,12 +169,15 @@ TEST(GroundCoverContract, CoarseRocksKeepClosedHullsAndBushesKeepLeavesAtEveryDi
     const auto bushes = ExtractBlock(source, "void BuildProcgenBushPalette(");
     ASSERT_FALSE(rocks.empty());
     ASSERT_FALSE(bushes.empty());
+    ExpectContains(bushes, "rp.register_procgen_mesh(base, mesh(0));");
     for (int lod = 1; lod <= 3; ++lod) {
         const auto call = "rp.register_procgen_mesh(base + \".lod" + std::to_string(lod) + "\", ";
         ExpectContains(
             rocks, call + "BuildGroundCoverMesh(lo, hi, " + (lod == 3 ? "true" : "false") + "));");
-        ExpectContains(bushes, call + "mesh(" + (lod == 3 ? "2" : "1") + "));");
+        ExpectContains(bushes, call + "mesh(" + std::to_string(lod) + "));");
     }
+    ExpectContains(bushes, "rp.register_procgen_mesh(base, mesh(0));");
+    ExpectContains(bushes, "rp.share_leaf_texture(base);");
     EXPECT_EQ(rocks.find("Billboard"), std::string::npos);
     EXPECT_EQ(bushes.find("BuildGroundCover"), std::string::npos);
     const auto upload = ExtractBlock(source, "BuildGroundCoverMesh(");
@@ -721,6 +724,7 @@ TEST(FarWorldFogContract, FinalFadeFollowsBothCapsAndKeepsUnderwaterSeparate) {
     const auto compose = ExtractBlock(source, "vec4 composeFinalFog(");
     ExpectContains(compose, "float fog = min(analyticFog, 0.94);");
     ExpectContains(compose, "float outFog = clamp(fog * fx.a + fxFog, 0.0, 0.94);");
+    ExpectContains(compose, "vec3 blended_num = inscatter * fog * fx.a + fxL;");
     const auto fade = compose.find("float finalTransmittance");
     ASSERT_NE(fade, std::string::npos);
     EXPECT_LT(compose.find("fog = outFog;"), fade);
@@ -804,15 +808,20 @@ TEST(FarWorldPositionContract, EveryGbufferDepthWriterConsumesTheSharedLadderPro
     ExpectContains(plant, "m_shader->setMat4(\"projection\", projection);");
     const auto pipeline = ReadShader("src/luminumbra_client/rendering/RenderPipeline.cpp");
     const auto stage = ExtractBlock(pipeline, "void RenderPipeline::execute_stage_gbuffer(");
-    ExpectContains(stage, "? gbuffer_ctx.gbuffer_projection");
+    ExpectContains(stage, "gbuffer_ctx.gbuffer_projection");
+    ExpectContains(stage, "if (!gbuffer_ctx.far_world_ladder)");
 }
 
 TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
     const std::string source = ReadShader("res/shaders/skybox.frag");
     ASSERT_FALSE(source.empty());
 
-    ExpectContains(source, "float lowCov = cloudCoverageAt(viewDir.xz * tEnter)");
-    ExpectContains(source, "float highCov = cloudCoverageAt(viewDir.xz * tExit)");
+    ExpectContains(source, "float lowCov = cloudCoverageAt(u_cloudEye.xz + viewDir.xz * tEnter)");
+    ExpectContains(source, "float highCov = cloudCoverageAt(u_cloudEye.xz + viewDir.xz * tExit)");
+    ExpectContains(source, "float toBase = cloudSlabBottom() - u_cloudEye.y;");
+    ExpectContains(source, "cloudSlabTop() - u_cloudEye.y");
+    ExpectContains(source, "vec3 p = u_cloudEye + viewDir * t;");
+    ExpectContains(source, "vec3 deckBase = u_cloudEye + viewDir * deckDistance");
     ExpectContains(source, "midCov = max(midCov, max(lowCov, highCov))");
     ExpectContains(source, "float stormGate = 1.0 - smoothstep(0.05, 0.35, u_stormSkyFloor)");
     ExpectContains(source, "overcastGate * stormGate");
@@ -882,8 +891,8 @@ TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizo
 
     const auto floor = ExtractBlock(source, "vec3 nightSkyFloor(");
     ExpectContains(floor, "smoothstep(-0.35, 0.6, viewDir.y)");
-    ExpectContains(floor, "vec3(0.010, 0.020, 0.050)");
-    ExpectContains(floor, "vec3(0.004, 0.009, 0.028)");
+    ExpectContains(floor, "vec3(0.004, 0.009, 0.024)");
+    ExpectContains(floor, "vec3(0.0015, 0.004, 0.014)");
 
     const auto main = ExtractBlock(source, "void main()");
     EXPECT_EQ(source.find("vec3(0.006, 0.012, 0.03)"), std::string::npos);
@@ -1005,8 +1014,8 @@ TEST(GlassOitContract, DestroyedBeforeLightingDepthInEveryLifecyclePath) {
     // candidates. In either case every framebuffer precedes depth storage.
     const auto storage = ReadShader("src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp");
     const auto retire = ExtractBlock(storage, "void RenderResourceRegistry::destroy_all_owned()");
-    const auto delete_fbos = retire.find("glDeleteFramebuffers(");
-    const auto delete_depth = retire.find("glDeleteRenderbuffers(");
+    const auto delete_fbos = retire.find("retire(fbo_entry, glDeleteFramebuffers)");
+    const auto delete_depth = retire.find("retire(rb_entry, glDeleteRenderbuffers)");
     ASSERT_NE(delete_fbos, std::string::npos);
     ASSERT_NE(delete_depth, std::string::npos);
     EXPECT_LT(delete_fbos, delete_depth);
@@ -1947,10 +1956,14 @@ TEST(FarWorldWaterContract, ProductionWaterUsesIndependentReadinessAndCombinedSu
     // the current snapshot is waiting for adoption. Check calls within their
     // owning functions without depending on local names or line wrapping.
     const auto draw = ExtractBlock(pipeline, "void RenderPipeline::execute_stage_opaque_snapshot(");
-    EXPECT_TRUE(std::regex_search(draw, std::regex(R"(\.\s*PresentedLadderWaterEligible\s*\()")));
-    ExpectContains(draw, "m_frame_water_input.draw_items.push_back(");
+    ExpectContains(draw, "m_water_draw_preparation.prepare(renderable_chunk_snapshots,");
+    const auto builder = ReadShader("src/luminumbra_client/rendering/DrawPreparation.h");
+    const auto assembly = ExtractBlock(builder, "void prepare(");
+    EXPECT_TRUE(
+        std::regex_search(assembly, std::regex(R"(\.\s*PresentedLadderWaterEligible\s*\()")));
+    ExpectContains(assembly, "m_input.draw_items.push_back(");
     const auto water = ExtractBlock(pipeline, "void RenderPipeline::execute_stage_water(");
-    ExpectContains(water, "const auto& water_input = m_frame_water_input;");
+    ExpectContains(water, "const auto& water_input = m_water_draw_preparation.input();");
     EXPECT_TRUE(std::regex_search(water, std::regex(R"(water_ctx\s*,\s*water_input\s*,)")));
     const auto prepare = ExtractBlock(pipeline, "void RenderPipeline::prepare_frame(");
     EXPECT_TRUE(

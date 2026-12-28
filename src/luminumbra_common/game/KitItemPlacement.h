@@ -2,12 +2,15 @@
 
 #include "ItemCatalogue.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <glm/glm.hpp>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace luminumbra::game {
 
@@ -30,6 +33,11 @@ public:
     // The single item whose render reference names the requested part, joined under the same
     // manifest pin the browser verified. Throws std::invalid_argument with the refusal reason.
     [[nodiscard]] const ItemDefinition& Resolve(const KitPartRequest& request) const;
+    // The pinned kit part that an item type renders, at the origin. Empty for a type that is
+    // unknown or has no render reference.
+    [[nodiscard]] std::optional<KitPartRequest> PartOf(std::uint32_t type) const;
+    // Every item type that PartOf knows a part for, in ascending order.
+    [[nodiscard]] std::vector<std::uint32_t> TypesWithParts() const;
 
 private:
     ItemCatalogue items;
@@ -86,6 +94,27 @@ inline const ItemDefinition& KitItemJoin::Resolve(const KitPartRequest& request)
     return *named.front();
 }
 
+inline std::optional<KitPartRequest> KitItemJoin::PartOf(std::uint32_t type) const {
+    const auto* item = items.FindByType(type);
+    if (!item || !item->render)
+        return std::nullopt;
+    const auto part = ParseKitPartReference(item->render->model_id);
+    if (!part)
+        return std::nullopt;
+    const auto* pin = pins.Pin(part->kit);
+    if (!pin)
+        return std::nullopt;
+    return KitPartRequest{std::string(part->kit), std::string(part->part), *pin};
+}
+
+inline std::vector<std::uint32_t> KitItemJoin::TypesWithParts() const {
+    std::vector<std::uint32_t> types;
+    for (const auto& [type, name] : items.Types())
+        if (PartOf(type))
+            types.push_back(type);
+    return types;
+}
+
 inline KitPartPlacement
 PlaceKitItems(std::function<KitItemJoin()> load, KitItemSpawn spawn, KitPlacementRefused refused) {
     return [load = std::move(load), spawn = std::move(spawn), refused = std::move(refused)](
@@ -93,6 +122,12 @@ PlaceKitItems(std::function<KitItemJoin()> load, KitItemSpawn spawn, KitPlacemen
         try {
             const auto join = load();
             const auto& item = join.Resolve(request);
+            // A power cell or a socketed tool is one individual item with a serial from the
+            // world's allocator. A kit can only say "a thing of this kind", so it never makes one.
+            if (item.kind == ItemKind::Cell || item.socket) {
+                refused(item.id + " is an individual item and a kit cannot place it.");
+                return false;
+            }
             if (spawn(item, request.position))
                 return true;
             refused("The world refused to place " + item.id + ".");

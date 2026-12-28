@@ -1,0 +1,19 @@
+{
+  "schema": "luminumbra.particle_emitter.v1",
+  "name": "fire_smoke",
+  "type": 0,
+  "spawn_rate": 9.0,
+  "lifetime": 5.0,
+  "origin": [0.0, 0.9, 0.0],
+  "origin_extent": [0.15, 0.1, 0.15],
+  "base_velocity": [0.0, 0.9, 0.0],
+  "velocity_jitter": 0.12,
+  "size_curve": [0.15, 0.35, 0.6, 0.85, 1.1],
+  "color_r_curve": [0.6, 0.6, 0.6, 0.6, 0.6],
+  "color_g_curve": [0.6, 0.6, 0.6, 0.6, 0.6],
+  "color_b_curve": [0.62, 0.62, 0.62, 0.62, 0.62],
+  "color_a_curve": [0.0, 0.22, 0.16, 0.08, 0.0],
+  "atlas_layer": 4,
+  "blend": "alpha",
+  "wind_response": 0.35
+}

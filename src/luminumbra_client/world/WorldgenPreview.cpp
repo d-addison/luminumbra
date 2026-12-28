@@ -53,6 +53,10 @@ constexpr int kRenderLod0Radius = kSurfaceRadius;
 constexpr float kPreviewFarInnerRadiusM =
     static_cast<float>((kSurfaceRadius - 1) * Luminumbra::CHUNK_SIZE_X);
 
+// Upload batches a new preview world may take before its first frame. The slice needs about
+// seven; the bound only keeps a refused upload from holding the menu.
+constexpr int kMaxEntryUploadBatches = 32;
+
 // foliage fade band. The preview is a tight diorama (radius_4 ring
 // around the center), so keep the fade end well inside the streamed footprint —
 // near a believable carpet, no foliage past the bounded slice.
@@ -63,6 +67,12 @@ constexpr float kFoliagePreviewDensityScale = 1.6f; // showcase density (render-
 
 Luminumbra::Vec3 WorldgenPreview::look_at_center() {
     return Luminumbra::Vec3(kCenterX, kCenterY, kCenterZ);
+}
+
+Luminumbra::Vec3 WorldgenPreview::figure_stand() const {
+    if (!m_world)
+        return Luminumbra::Vec3(0.0f);
+    return Luminumbra::Vec3(kCenterX, m_world->GetTerrainHeightAt(kCenterX, kCenterZ), kCenterZ);
 }
 
 WorldgenPreview::WorldgenPreview() {
@@ -411,7 +421,7 @@ void WorldgenPreview::rebuild_foliage_if_needed(Rendering::RenderPipeline& pipel
     // No wind in the static diorama (the shader still animates sway via u_time);
     // pass the live world as the surface-query context (height/slope/moisture).
     foliage->set_wind(glm::vec2(0.0f, 0.0f));
-    Rendering::FoliageScatterContext ctx{m_world.get()};
+    Rendering::FoliageScatterContext ctx{m_world.get(), true};
     foliage->rebuild_instances(m_foliage_scatter,
                                &Rendering::FoliageSurfaceQuery,
                                &ctx,
@@ -652,6 +662,21 @@ bool WorldgenPreview::render_to_backbuffer(Rendering::RenderPipeline& pipeline, 
     // game render never inherits the preview's fixed anchor.
     pipeline.set_far_lod_enabled(true);
     pipeline.set_far_lod_preview_anchor(look_at_center(), kPreviewFarInnerRadiusM);
+    // The far ground is cut away over the slice, so a slice whose meshes are still queued for
+    // the card is a hole with sky in it. Upload a new world's meshes before showing it.
+    if (m_presented_generation != m_rebuild_generation) {
+        for (int batch = 0; batch < kMaxEntryUploadBatches; ++batch) {
+            pipeline.render_frame(m_registry,
+                                  *m_world,
+                                  cam,
+                                  0.0f,
+                                  /*wireframe*/ false,
+                                  Rendering::UploadPresentation::Loading);
+            if (pipeline.render_uploads_settled())
+                break;
+        }
+        m_presented_generation = m_rebuild_generation;
+    }
     pipeline.render_frame(m_registry, *m_world, cam, dt, /*wireframe*/ false);
     pipeline.clear_far_lod_preview_anchor();
     return true;

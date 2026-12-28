@@ -3,8 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <iomanip>
-#include <sstream>
+#include <string_view>
 
 namespace Luminumbra::Authoring::Detail {
 namespace {
@@ -75,10 +74,14 @@ std::string Sha256(std::span<const std::uint8_t> bytes) {
     for (std::size_t i = 0; i < 8; ++i)
         block[63 - i] = static_cast<unsigned char>(bit_count >> (i * 8));
     Compress(state, block);
-    std::ostringstream output;
-    output << std::hex << std::setfill('0');
-    for (const auto word : state)
-        output << std::setw(8) << word;
-    return output.str();
+    // The digest occupies a fixed-width field, even if the host groups hexadecimal digits.
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string output;
+    output.reserve(64);
+    for (const auto word : state) {
+        for (int shift = 28; shift >= 0; shift -= 4)
+            output.push_back(hex.at((word >> shift) & 15u));
+    }
+    return output;
 }
 } // namespace Luminumbra::Authoring::Detail

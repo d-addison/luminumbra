@@ -1,0 +1,51 @@
+{
+  "schema": "luminumbra.place.v1",
+  "id": "net-mender-home",
+  "region": "wetland",
+  "kind": "home",
+  "users": ["net-mender"],
+  "making_level": 2,
+  "extent_mm": [10000, 6000],
+  "spots": [
+    {"id": "door", "kind": "door", "x_mm": -5000, "z_mm": 0, "yaw_deg": 270, "radius_mm": 900, "groups": []},
+    {"id": "hearth", "kind": "fire", "x_mm": 3500, "z_mm": -3000, "yaw_deg": 0, "radius_mm": 1200, "groups": [{"id": "hearth-things", "tags": ["hearth_gear"], "min": 6, "max": 8, "ring_min_mm": 300, "ring_max_mm": 1400}, {"id": "hearth-old", "tags": ["hearth_gear"], "min": 1, "max": 2, "ring_min_mm": 300, "ring_max_mm": 1400, "layers": ["past"]}]},
+    {"id": "bed", "kind": "bed", "x_mm": 3500, "z_mm": 3000, "yaw_deg": 90, "radius_mm": 1400, "groups": [{"id": "bed-things", "tags": ["bedding"], "min": 5, "max": 6, "ring_min_mm": 400, "ring_max_mm": 1700}, {"id": "bed-old", "tags": ["bedding"], "min": 1, "max": 2, "ring_min_mm": 400, "ring_max_mm": 1700, "layers": ["past"]}]},
+    {"id": "net-bench", "kind": "bench", "x_mm": -500, "z_mm": 3300, "yaw_deg": 180, "radius_mm": 1400, "surface_mm": 700, "groups": [{"id": "bench-top", "tags": ["net_work"], "min": 6, "max": 7, "ring_min_mm": 0, "ring_max_mm": 600, "on": "surface"}, {"id": "bench-floor", "tags": ["net_work"], "min": 2, "max": 3, "ring_min_mm": 900, "ring_max_mm": 1600}]},
+    {"id": "store", "kind": "store", "x_mm": -3000, "z_mm": -3700, "yaw_deg": 0, "radius_mm": 1300, "surface_mm": 600, "groups": [{"id": "store-top", "tags": ["store_goods"], "min": 3, "max": 4, "ring_min_mm": 0, "ring_max_mm": 600, "on": "surface"}, {"id": "store-floor", "tags": ["store_goods"], "min": 4, "max": 5, "ring_min_mm": 500, "ring_max_mm": 1500}]},
+    {"id": "yard", "kind": "path", "x_mm": -8000, "z_mm": 0, "yaw_deg": 270, "radius_mm": 2200, "groups": [{"id": "yard-things", "tags": ["yard_scrap"], "min": 8, "max": 10, "ring_min_mm": 600, "ring_max_mm": 2400}, {"id": "yard-goods", "tags": ["store_goods"], "min": 3, "max": 4, "ring_min_mm": 600, "ring_max_mm": 2400}]}
+  ],
+  "lines": [
+    {"id": "door-to-hearth", "width_mm": 900, "points": [[-5000, 0], [-2500, 0], [1500, -1500], [3500, -2200]]},
+    {"id": "to-bench", "width_mm": 900, "points": [[-2500, 0], [-500, 1800]]},
+    {"id": "to-store", "width_mm": 900, "points": [[-2500, 0], [-3000, -2600]]},
+    {"id": "to-bed", "width_mm": 900, "points": [[-500, 1800], [2500, 2200]]},
+    {"id": "yard-path", "width_mm": 900, "points": [[-9500, 0], [-5000, 0]]}
+  ],
+  "calm": [
+    {"id": "calm-south", "x_mm": 0, "z_mm": -3600, "radius_mm": 1000},
+    {"id": "calm-east", "x_mm": 3500, "z_mm": 0, "radius_mm": 900}
+  ],
+  "hidden": [
+    {"id": "under-the-bed-board", "x_mm": 5800, "z_mm": 4400, "radius_mm": 600, "tags": ["hidden_find"], "min": 1, "max": 2},
+    {"id": "behind-the-store", "x_mm": -5600, "z_mm": -4300, "radius_mm": 500, "tags": ["hidden_find"], "min": 1, "max": 1}
+  ],
+  "plant_groups": [
+    {"id": "yard-north", "x_mm": -8000, "z_mm": -3200, "radius_mm": 1800, "kinds": ["raincomb", "hollow-reed", "ribbon-weed", "fibre-plant", "glass-sedge", "tile-back", "honey-chime", "stilt-tree", "cupwort"], "min": 9, "max": 12, "reactions": [{"kind": "trampled", "near": "yard-path", "radius_mm": 1500, "permille": 700}, {"kind": "cut", "near": "yard", "radius_mm": 3000, "permille": 400}, {"kind": "climbing", "near": "door", "radius_mm": 3500, "permille": 300}]},
+    {"id": "yard-south", "x_mm": -8000, "z_mm": 3200, "radius_mm": 1800, "kinds": ["bell-tree", "berry-bush", "ground-cover", "wild-root", "garden-greens", "cupwort", "hollow-reed", "raincomb"], "min": 8, "max": 10, "reactions": [{"kind": "harvested", "near": "yard", "radius_mm": 3000, "permille": 350}, {"kind": "trampled", "near": "yard-path", "radius_mm": 1500, "permille": 600}]},
+    {"id": "drying-bundles", "x_mm": -4800, "z_mm": -4300, "radius_mm": 1500, "kinds": ["fibre-plant", "hollow-reed", "wild-root", "garden-greens", "raincomb", "cupwort"], "min": 6, "max": 7, "reactions": [{"kind": "drying", "near": "store", "radius_mm": 3000, "permille": 1000}]}
+  ],
+  "wear": [
+    {"id": "soot-hearth", "kind": "soot", "at": "hearth", "radius_mm": 1300, "strength": 200, "count": 3},
+    {"id": "mud-door", "kind": "mud", "at": "door", "radius_mm": 1500, "strength": 220, "count": 3},
+    {"id": "stain-bench", "kind": "stain", "at": "net-bench", "radius_mm": 900, "strength": 120, "count": 2},
+    {"id": "trodden-main", "kind": "trodden", "at": "door-to-hearth", "radius_mm": 450, "strength": 180, "count": 6},
+    {"id": "trodden-yard", "kind": "trodden", "at": "yard-path", "radius_mm": 450, "strength": 200, "count": 4},
+    {"id": "dust-south", "kind": "dust", "at": "calm-south", "radius_mm": 900, "strength": 160, "count": 3},
+    {"id": "dust-east", "kind": "dust", "at": "calm-east", "radius_mm": 800, "strength": 140, "count": 2}
+  ],
+  "views": [
+    {"id": "from-door", "x_mm": -4300, "z_mm": 0, "yaw_deg": 90, "fov_deg": 160, "range_mm": 9000, "plants": "none"},
+    {"id": "from-bed-side", "x_mm": 6800, "z_mm": 0, "yaw_deg": 270, "fov_deg": 170, "range_mm": 12000, "plants": "none"},
+    {"id": "yard-from-door", "x_mm": -3500, "z_mm": 0, "yaw_deg": 270, "fov_deg": 150, "range_mm": 9500, "plants": "required"}
+  ]
+}

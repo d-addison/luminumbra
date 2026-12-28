@@ -12,15 +12,24 @@ set(SERVER_ENGINE_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/modes/WindBench.cpp"
 )
 
+# A running world, hosted or joined. The server program and the client's own multiplayer
+# worlds share it.
+set(SESSION_WORLD_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/BalancedBodies.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ServerWorldRunner.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/HostSecret.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/PrivateKeyFile.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ServerWorldSession.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/GuestForecast.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/SessionGuest.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/SessionHost.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/TerrainEditRoster.cpp"
+)
+
 set(SERVER_APP_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../startup/RuntimeEntry.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/main_server.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/BalancedBodies.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/ServerWorldRunner.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/ServerWorldSession.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/SessionGuest.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/NetSession.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/TerrainEditRoster.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Gns.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Heavy.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Lockstep.cpp"

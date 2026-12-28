@@ -1,9 +1,9 @@
 # Placeable prop containers {#prop-containers}
 
 Containers give placeable props (chests, jars, baskets, racks, crates) an item
-store. The engine knows item ids, integer counts, per-item mass in grams,
-volume in millilitres and tags. The game builds the engine's `ItemTraitsTable`
-when it loads the item catalogue.
+store. The engine knows item ids, integer counts, condition, batch dates,
+per-item mass in grams, volume in millilitres and tags. The game builds the
+engine's `ItemTraitsTable` when it loads the item catalogue.
 
 The runtime is opt-in. A world with zero container components does no work,
 writes no save member, adds no authority hash bytes and sends no replication
@@ -15,7 +15,7 @@ bytes. Hashes without containers stay byte-identical to the legacy goldens.
 | --- | --- | --- |
 | Item catalogue | `src/luminumbra_common/game/ItemCatalogue.h` and `data/common/items/items.json` | Defines the stored items and their physical traits. |
 | Ground objects | `src/luminumbra_common/world/GroundObjectStore.h` | Persistent loose objects. Orthogonal to stored stacks. |
-| Seed inventory | `FarmingSystem.h`, dormant | Not a general inventory. |
+| Seed inventory | `FarmingSystem.h` | Planting seeds have their own count. |
 | Carry mass | the [body controller design](plans/body-controller.md) | The carried `ItemStore` sums into the same mass total. |
 | Authority contributors | `src/luminumbra_common/persistence/AuthorityContributor.h` | The hash and canonical-state hook. |
 
@@ -25,9 +25,28 @@ under `src/luminumbra_common/containers/`.
 ## Catalogue items {#prop-containers-items}
 
 Each catalogue entry requires `mass_g` and `volume_ml` as unsigned 32-bit
-integers per unit. A `farming-seed` weighs 1 g and occupies 1 mL. Items have
-no tags and use `kMaxStackCount` as the per-slot ceiling. The container's
-mass and volume limits still apply to the whole store.
+integers per unit. A `farming-seed` weighs 1 g and occupies 1 mL. Each item
+can set its own `stack` ceiling up to `kMaxStackCount`. The container's mass
+and volume limits apply to the whole store.
+
+The optional `kind` defaults to `plain`. Tools and food require zero payload.
+
+- A `tool` takes one slot and starts at condition 100. Its `tool_action` names
+  the work it serves and `wear_per_use` is an integer from 1 to 100.
+  Optional `repair_material` names another catalogue item. A successful use
+  subtracts wear down to zero. Work speed ranges from half to full speed
+  in equal increments. A worn-out tool stays in the world.
+- A `food` item records the world tick when its batch was made, including
+  tick zero. Raw, cooked and dried `food_state` values require a positive
+  `keep_ticks` duration at 30 ticks per second. When the elapsed ticks reach
+  that duration, the food is spoiled and cannot be eaten. `spoils_into`
+  can name a spoiled catalogue item. Otherwise the same id represents the
+  spoiled batch. Burnt and spoiled states have no further transition.
+
+Freshness is computed on demand. A split copies the date. When two batches
+merge, the receiving stack keeps the older date so adding fresh food can
+never extend the life of an older batch. Any units left in the source keep
+their original date. Picking up or putting down a batch also keeps its date.
 
 Use `ItemDefinition::container_id` for stacks. For names starting with a
 letter, the game replaces each hyphen with an underscore, so `farming-seed`
@@ -102,7 +121,16 @@ names; this slice plays nothing.
 ## Persistence {#prop-containers-persistence}
 
 `SerializeContainerSnapshot` writes the canonical binary form `CTN1`
-(little-endian, ascending identity id, trailing FNV-1a checksum). Zero
+with format version 2 (little-endian, ascending identity id, trailing FNV-1a
+checksum). Each slot stores an unsigned byte of condition and an unsigned
+64-bit batch tick after the count. When any container holds a serialized item
+(a power cell, or a tool with a cell socket) or counts charge from an anchor
+tick, the whole file is written as version 3 instead: each record gains the
+64-bit charge anchor tick after the lock code, and each slot gains the tool
+serial, the cell serial, charge, progress, the damaged flag and the last turn
+stamp after the batch tick. Every other world keeps the version 2 bytes and
+hash. Version 2 reads back with no cells and a zero anchor; an unknown version
+is refused, and a build from before cells refuses version 3 whole. Zero
 containers serialize to zero bytes. The same bytes are the canonical state of
 `ContainerAuthorityContributor`, so registering the contributor changes no hash
 until a container exists.
@@ -148,20 +176,21 @@ zero-container world hash goldens are unchanged.
 
 The composite world hash binds the canonical container state through
 `ContainerAuthorityContributor`. An empty registry contributes nothing, so the
-legacy bytes are preserved. `kAuthorityRulesRevision` moved from 18 to 19 for
-active-region sessions only (the scoped bump), so peers and recordings that
-disagree about container rules are refused. Sessions without active regions
-stay at revision 17.
+legacy bytes are preserved. Peers must agree on the authority rules and
+the content digest, which includes the catalogue and its container definitions.
 
 ## Replication {#prop-containers-replication}
 
-`ContainerReplication.h` is a standalone delta codec (`CNR1`). Each container
+`ContainerReplication.h` is a standalone delta codec (`CNR3`). Each container
 carries a `u32` revision that bumps on every authoritative change.
 `BuildContainerDelta` sends records whose revision differs from the client's
 acknowledged revision, sorted by id, under a record budget (default 64) and a
 byte budget (default 16384, always admitting at least one record). Containers
 that leave the interest filter or the world are reported as removed. The lock
-code is never sent; clients see only `locked`. A dropped message strands
+code is never sent; clients see only `locked`. Every slot carries its whole
+item state, and every record its charge anchor tick; a message that names one
+serial twice, or a tick later than its own, is refused, and so is the earlier
+`CNR2` layout. A dropped message strands
 nothing, because unacknowledged revisions are re-sent. Budgets are counts and
 bytes, never milliseconds.
 
@@ -170,7 +199,7 @@ bytes, never milliseconds.
 Two frame kinds wrap the codec payloads in the usual envelope (type byte, `u32`
 length, payload), each bounded by `kMaxContainerFramePayloadBytes`:
 
-- `ContainerDelta` (server to client) holds the encoded `CNR1` delta, which
+- `ContainerDelta` (server to client) holds the encoded `CNR3` delta, which
   carries the server tick.
 - `ContainerAck` (client to server) holds `CNA1`, the revisions the client has
   applied.
@@ -186,6 +215,37 @@ refuses malformed frames. `ReplicationClient` applies a delta into
 `container_mirror()`, drops stale or reordered ticks, and sends an ack on the
 next pump. The lock code never reaches the wire. The fixed `ReplEntityState` is
 left unchanged.
+
+## The pack and the chest page {#prop-containers-pack}
+
+In solo play, press **B** or hold the right bumper and press **Y** to drop one
+planting seed a metre ahead. Guard defaults to **0**. Both actions can be rebound
+in Controls. Planting, harvesting and dropping share a seed count saved with the
+world. Seeds in pack slots are separate. Older worlds start with five planting seeds.
+
+Each player has a pack of twelve places besides the hand (`world/BodyPacks.h`). It
+is part of the authoritative session state: saved with the world, sent to joining
+players and changed only by the host. An item's `stack` in `items.json` limits
+how many share a place.
+
+The pack stays with its body for as long as the session keeps the player's place:
+five minutes after a lost connection, and thirty after the host restarted. Whoever
+returns with their credential in that time has it back. When the place expires, or
+the player gives it up by leaving the session, the whole pack stands where the body
+was, as one `dropped_pack` container. Anybody can open it. It is not solid, does
+not decay, and goes once it is empty and closed. When the world cannot hold another
+container, the record of the pack stays in the save and an error names the body.
+What was in the hand joins the pack when the place expires. Without room, or when the
+player left by choice, it lies on the ground and decays like anything else there.
+
+The page shows a chest on the left and the pack and hand on the right. A click
+brings a place to the other side, and a drag names the place it goes to. Every
+button is a session action, so a host checks a visitor's request again and
+refuses what no longer fits. The pack key opens the pack without a chest, with
+an Eat button on food. H, or the left bumper, takes the selected item into the hand.
+
+`tools/assets/render_item_pictures.py` draws a picture of each item that names a
+model (`render`). Items without a model show a drawn placeholder shape.
 
 ## Next wave needs {#prop-containers-next}
 

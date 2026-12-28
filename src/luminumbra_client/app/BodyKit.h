@@ -10,6 +10,7 @@
 // core clips are staged separately so their absence falls back to procedural motion instead of
 // refusing the kit.
 
+#include "luminumbra_common/animation/ActionSet.h"
 #include "luminumbra_common/animation/BodyPalette.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
@@ -43,12 +44,16 @@ struct BodyKit {
     std::map<std::string, BodyKitClip> coreClips; // biped core clips that are present
     std::vector<std::string> missingCoreClips;    // core clips covered by procedural motion
     std::array<luminumbra::body::BodyPalette, 3> palettes; // near, mid, far
+    std::shared_ptr<const luminumbra::animation::ActionSet> actions;
 };
 
 // Admit a published rig generation. The manifest bytes must hash to the reviewed digest, the
 // whole generation must verify, and every file must still match its manifest digest after it
 // was read. Throws std::invalid_argument("<rule>: <message>") and returns nothing on failure.
 [[nodiscard]] BodyKit LoadBodyKit(const std::filesystem::path& manifestPath,
-                                  std::string_view expectedManifestSha256);
+                                  std::string_view expectedManifestSha256,
+                                  const std::filesystem::path& actionsPath = {},
+                                  std::string_view expectedActionsSha256 = {},
+                                  luminumbra::animation::AnimDecodeBudget* budget = nullptr);
 
 } // namespace Luminumbra::Client::App

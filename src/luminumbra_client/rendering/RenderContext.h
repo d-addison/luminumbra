@@ -8,9 +8,11 @@
 #include "RenderResourceRegistry.h"
 #include "luminumbra/core/Types.h"
 
+#include <array>
 #include <cstddef>
 #include <glm/glm.hpp>
 #include <memory>
+#include <optional>
 #include <vector>
 
 // Group L `isolation` points at the harness IsolationConfig (fwd-decl only).
@@ -31,8 +33,9 @@ class SHIELD_WorldSystem;
 namespace Luminumbra::Rendering {
 
 namespace Rhi {
+class SceneTextures;
 struct GBufferSamples;
-}
+} // namespace Rhi
 class Camera;
 class RenderView;
 
@@ -105,10 +108,11 @@ struct RenderContext {
             return false;
         if (!offscreen_active)
             return !presentation && !preview_source;
-        if (!registry->valid(presentation))
+        // A device without OpenGL draws to the preview itself, not to a local import of it.
+        if (presentation != preview_source && !registry->valid(presentation))
             return false;
         if (!preview_source)
-            return true;
+            return static_cast<bool>(presentation);
         const auto source = preview_owner.lock();
         return source && source->valid(preview_source);
     }
@@ -147,8 +151,11 @@ struct RenderContext {
     Rhi::TextureHandle terrain_roughness{}; // <- m_terrainRoughnessArray
     int terrain_roughness_valid = 0;        // <- m_terrainRoughnessValid
     Rhi::TextureHandle skinned_textures{};  // <- m_skinnedTextureArray
-    int skinned_albedo_layer = 0;           // <- m_skinnedAlbedoLayer
-    int skinned_normal_layer = 0;           // <- m_skinnedNormalLayer
+    Rhi::TextureHandle skinned_normals{};
+    int skinned_albedo_layer = 0; // <- m_skinnedAlbedoLayer
+    int skinned_normal_layer = 0; // <- m_skinnedNormalLayer
+    // Which image each texture set of a moving model uses. Null in scenes without sets.
+    Rhi::SceneTextures* scene_textures = nullptr;
 
     // Group G — aether field (Lighting).
     Rhi::TextureHandle aether_field{}; // <- m_aetherFieldTexture
@@ -191,7 +198,12 @@ struct RenderContext {
         nullptr;                                           // <- &shadow_map.light_space_matrices
     const std::vector<PointLight>* point_lights = nullptr; // <- &m_point_lights_this_frame
     std::size_t strike_light_count = 0; // Prefix of point_lights from active strikes.
-    CloudRenderState cloud_state{};     // <- m_cloud_state (by value)
+    // Depth around the one light that casts shadows, and its place in point_lights.
+    Rhi::TextureHandle local_shadow{};
+    const std::array<glm::mat4, 6>* local_shadow_matrices = nullptr;
+    int local_shadow_light = -1;
+    Rhi::CloudShadowField cloud_field{};
+    CloudRenderState cloud_state{};                        // <- m_cloud_state (by value)
     const WeatherRenderState* weather_state = nullptr;     // <- &m_weather_state
     WeatherType weather_type = WeatherType::None;          // <- m_weather_type
     float weather_intensity = 0.0f;                        // <- m_weather_intensity
@@ -214,10 +226,11 @@ struct RenderContext {
     // Group L — GBuffer frame state.
     const glm::vec4* frustum_planes = nullptr;   // <- frustum_planes[6] built in render_frame
     glm::vec2 taau_jitter_ndc = glm::vec2(0.0f); // <- taau_jitter_ndc()
-    glm::mat4 prev_view_proj = glm::mat4(0.0f);  // <- prev_view_proj()
-    bool prev_view_proj_valid = false;           // true after first frame and outside resets
-    float prev_time = 0.0f;                      // <- prev_time()
-    bool motion_history_valid = false;           // previous frame view/time valid for motion
+    std::optional<glm::vec3> prev_eye{};
+    glm::mat4 prev_view_proj = glm::mat4(0.0f); // <- prev_view_proj()
+    bool prev_view_proj_valid = false;          // true after first frame and outside resets
+    float prev_time = 0.0f;                     // <- prev_time()
+    bool motion_history_valid = false;          // previous frame view/time valid for motion
     const Client::ScenarioHarness::IsolationConfig* isolation = nullptr; // <- &m_isolation_config
 
     // Group M — stat out-pointers (passes that mutate stats in-place).

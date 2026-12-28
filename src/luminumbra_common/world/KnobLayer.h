@@ -137,7 +137,8 @@ nlohmann::json& WriteKnobLayer(nlohmann::json& preset,
                                const std::vector<KnobOverride>& overrides);
 
 // Resolve generation_params from a knob layer: overlay(ApplyKnobLayer(baseline,
-// knobs), overrides). The override application matches the client BuildCustomPreset
+// knobs), overrides), then ReconcileRiverTerraces against the FINAL rivers_enabled
+// flag. The override application matches the client BuildCustomPreset
 // semantics (typed, dotted-path writes under /generation_params). Numeric strings
 // must be complete, finite and in range; integers allow a zero fractional suffix.
 // Invalid numeric overrides are ignored. This is the
@@ -145,5 +146,16 @@ nlohmann::json& WriteKnobLayer(nlohmann::json& preset,
 nlohmann::json ResolveKnobLayer(const nlohmann::json& baseline,
                                 const KnobVector& knobs,
                                 const std::vector<KnobOverride>& overrides);
+
+// Reconcile river terraces against the FINAL rivers_enabled flag once knobs and
+// overrides have both been applied. A preset whose terraces are on while rivers
+// are off refuses to load ("river_terrace_step_m needs rivers_enabled"), so the
+// terrace step is cleared (off) whenever rivers are off. This runs AFTER the
+// sparse override overlay (ResolveKnobLayer, and the client's BuildCustomPreset),
+// never inside ApplyKnobLayer: a wetness knob may turn rivers off before a later
+// Rivers-on override turns them back on, and clearing terraces early would drop
+// them on that reverse path. Pure, idempotent; a preset with no river-terrace
+// key is left unchanged.
+void ReconcileRiverTerraces(nlohmann::json& preset);
 
 } // namespace Luminumbra::world

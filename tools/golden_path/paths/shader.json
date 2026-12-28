@@ -1,0 +1,41 @@
+{
+  "version": 2,
+  "id": "shader",
+  "extends": "code",
+  "focus": "Change a shader: compile it for every backend, compare pictures and measure cost.",
+  "steps": [],
+  "add": [
+    {
+      "id": "shader_compile",
+      "after": "profile",
+      "inputs": [
+        "project_profile"
+      ],
+      "outputs": {
+        "shader_compile": "application/json"
+      },
+      "check": "Compile for every shader language of the profile and record the output of each compiler.",
+      "approve": "tool",
+      "feedback": "profile",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "golden_picture",
+      "after": "shader_compile",
+      "inputs": [],
+      "outputs": {
+        "golden_picture": "application/json"
+      },
+      "check": "Record the picture before the change from a fixed scene for comparison.",
+      "approve": "tool",
+      "feedback": "profile",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    }
+  ]
+}

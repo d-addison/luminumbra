@@ -552,6 +552,10 @@ void ParticlePass::set_emitter_spawn_scale(uint32_t emitter_id, float scale) {
     }
 }
 
+float ParticlePass::AmbientMoteFade(float camera_metres) {
+    return glm::smoothstep(4.0f, 9.0f, camera_metres);
+}
+
 void ParticlePass::update_ambient_motes(const std::filesystem::path& root_path,
                                         const glm::vec3& camera_position) {
     if (m_ambient_emitter_index == kMaxEmitters) {
@@ -647,15 +651,21 @@ void ParticlePass::retire_switched_precipitation() {
 }
 
 void ParticlePass::retire_emitter_particles(uint32_t emitter_index) {
-    // The ring is bounded by kMaxInstances; scan only once per type switch.
+    std::array<bool, kMaxEmitters> retire{};
+    retire[emitter_index] = true;
+    retire_emitters_particles(retire);
+}
+
+void ParticlePass::retire_emitters_particles(const std::array<bool, kMaxEmitters>& retire) {
+    // One sweep of the ring however many emitters retire; it is bounded by kMaxInstances.
     for (std::size_t slot = 0; slot < m_particles.size(); ++slot) {
         auto& particle = m_particles[slot];
-        if (particle.alive && particle.emitter_index == emitter_index) {
+        if (particle.alive && retire[particle.emitter_index]) {
             release_slot(slot);
             --m_live_count;
         }
     }
-    // Prepared instance records may still contain the retired precipitation.
+    // Prepared instance records may still contain the retired particles.
     m_frame_instance_count = 0;
 }
 
@@ -743,14 +753,7 @@ void ParticlePass::bind_waterfall_frame(std::span<const Falls::Spray> selected) 
         }
     }
     if (purge) {
-        for (std::size_t slot = 0; slot < m_particles.size(); ++slot) {
-            auto& particle = m_particles[slot];
-            if (particle.alive && retire[particle.emitter_index]) {
-                release_slot(slot);
-                --m_live_count;
-            }
-        }
-        m_frame_instance_count = 0;
+        retire_emitters_particles(retire);
     }
     std::size_t next = 0;
     for (auto& emitter : m_active_emitters) {
@@ -1026,7 +1029,11 @@ void ParticlePass::update(float dt) {
         rec.color[0] = to_unorm8(emitter.data.r_curve.sample(life_t));
         rec.color[1] = to_unorm8(emitter.data.g_curve.sample(life_t));
         rec.color[2] = to_unorm8(emitter.data.b_curve.sample(life_t));
-        rec.color[3] = to_unorm8(emitter.data.a_curve.sample(life_t));
+        float alpha = emitter.data.a_curve.sample(life_t);
+        if (p.emitter_index == m_ambient_emitter_index)
+            alpha *=
+                AmbientMoteFade(glm::distance(p.pos, emitter.world_origin - emitter.data.origin));
+        rec.color[3] = to_unorm8(alpha);
         rec.atlas_layer = emitter.data.atlas_layer;
         // Pack rotation as snorm8 (angle/pi in [-1,1]) and the per-emitter streak
         // aspect as unorm8 (aspect/kMaxStreakAspect). Round particles carry aspect
@@ -1081,6 +1088,7 @@ void ParticlePass::update(float dt) {
 
     m_frame_instance_count = written;
     append_effect_instances(dst, history_dst);
+    m_buffers.publish(m_ring_cursor, m_frame_instance_count);
     report_new_refusals();
 }
 

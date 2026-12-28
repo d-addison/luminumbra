@@ -6,6 +6,7 @@
 #include "LandmarkVolumes.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/world/BiomeTable.h"
+#include "luminumbra_common/world/MarchingCubes.h"
 
 #include <algorithm>
 #include <array>
@@ -53,6 +54,9 @@ struct FoliageClimateGrid {
     }
 };
 
+using FoliageWaterGrid = World::MarchingCubes::WaterSurface;
+inline constexpr float kRootClearance = 0.18f;
+
 struct FoliageScatterInput {
     glm::ivec2 chunk_xz{0, 0};
     glm::vec3 origin{0.0f};
@@ -64,6 +68,22 @@ struct FoliageScatterInput {
     float density = 0.0f;
     std::optional<glm::vec4> density_corners{};
     std::shared_ptr<const FoliageClimateGrid> climate{};
+    // Sea level is implicit, so inland dry columns need no grid.
+    std::shared_ptr<const FoliageWaterGrid> water{};
+
+    void set_water(FoliageWaterGrid surface) {
+        if (surface.quads.empty())
+            water.reset();
+        else if (!water || *water != surface)
+            water = std::make_shared<const FoliageWaterGrid>(std::move(surface));
+    }
+
+    bool submerged(float x, float height, float z) const {
+        if (!water || height > water->maximum + kRootClearance)
+            return false;
+        const float level = water->at((x - origin.x) / extent_m, (z - origin.z) / extent_m);
+        return height <= level + kRootClearance;
+    }
 
     template<class Sample>
     void sample_climate(const World::BiomeTable& table, Sample sample) {
@@ -167,9 +187,9 @@ inline float foliage_size_jitter(std::uint64_t variant_hash) {
 }
 
 // A footprint has one immutable set of candidate coordinates and choices.
-// The fourth word is zero for rejection. Positive values encode one plus
-// (local accepted ordinal * 256 + card index). At most 21 bits, exactly
-// representable in the existing 16-byte surface slot.
+// The fourth word is zero for rejection. Its magnitude encodes one plus
+// (ordinal before bank and landmark masks * 256 + card index). Only the owner
+// changes its sign to hide a flooded root without losing the original choice.
 struct FoliagePlacement {
     static constexpr std::uint32_t kCandidates = 8192;
     std::uint64_t basis;
@@ -213,15 +233,12 @@ struct FoliagePlacement {
     fill(std::vector<glm::vec4>& grid, const FoliageScatterInput& chunk, Query query) const {
         grid.resize(kCandidates);
         glm::vec4 first{0};
-        std::uint32_t accepted = 0;
+        std::uint32_t next_ordinal = 0;
         for (std::uint32_t i = 0; i < kCandidates; ++i) {
             auto& hit = grid[i];
-            hit = sample(chunk, i, query);
-            if (cover && hit.w > 0) {
-                if (accepted == 0)
-                    first = hit;
-                hit.w += static_cast<float>(256u * accepted++);
-            }
+            hit = terrain_sample(chunk, i, query, &next_ordinal);
+            if (cover && hit.w > 0 && first.w == 0)
+                first = hit;
         }
         return first;
     }
@@ -256,7 +273,21 @@ struct FoliagePlacement {
     }
 
     template<typename Query>
-    glm::vec4 sample(const FoliageScatterInput& chunk, std::uint32_t candidate, Query query) const {
+    glm::vec4 sample(const FoliageScatterInput& chunk,
+                     std::uint32_t candidate,
+                     Query query,
+                     std::uint32_t* next_ordinal = nullptr) const {
+        const auto hit = terrain_sample(chunk, candidate, query, next_ordinal);
+        if (cover && hit.w > 0 && chunk.submerged(hit.x, hit.y, hit.z))
+            return {};
+        return hit;
+    }
+
+    template<typename Query>
+    glm::vec4 terrain_sample(const FoliageScatterInput& chunk,
+                             std::uint32_t candidate,
+                             Query query,
+                             std::uint32_t* next_ordinal) const {
         if (cover && cover->keyed && candidate >= count) {
             return {};
         }
@@ -319,9 +350,12 @@ struct FoliagePlacement {
         if (hit.slope >= card.max_slope || hit.moisture < card.wetness.x ||
             hit.moisture > card.wetness.y)
             return {};
+        // Removing a tuft must not promote an unrelated root elsewhere in
+        // the column through the radial cutoff. Masks leave holes in the order.
+        const auto ordinal = next_ordinal ? (*next_ordinal)++ : 0u;
         if (landmarks && !landmarks->allows({x, z}, card.height * foliage_size_jitter(h3), h0))
             return {};
-        return {x, hit.height, z, static_cast<float>(index + 1)};
+        return {x, hit.height, z, static_cast<float>(256u * ordinal + index + 1)};
     }
 };
 
@@ -350,8 +384,9 @@ struct FoliageMeshPayload {
 };
 
 struct FoliageGroundVersion {
-    std::uint64_t mesh = 0;    // Column mesh revision (world epoch when absent).
-    std::uint64_t support = 0; // Exact scatter footprint signature.
+    std::uint64_t mesh = 0;       // Column mesh revision (world epoch when absent).
+    std::uint64_t support = 0;    // Exact scatter footprint signature.
+    std::uint64_t visibility = 0; // Set only for published samples consumed by kit plants.
     bool operator==(const FoliageGroundVersion&) const = default;
 };
 

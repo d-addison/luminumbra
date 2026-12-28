@@ -167,6 +167,8 @@ struct SkinnedDraw {
     std::span<const IndexRange> ranges = {};
     EntityID entity = entt::null;
     std::uintptr_t skeleton = 0;
+    // Page or shared arrays in albedo, normal, surface order. Albedo is required if supplied.
+    std::array<TextureHandle, 3> maps = {};
 };
 
 // Depth-only skinned caster. The palette must already fit the storage: this

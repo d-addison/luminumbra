@@ -1,0 +1,13 @@
+{
+  "schema": "luminumbra.character_looks.v1",
+  "checks": [
+    {"name": "crawl on flat ground", "kind": "ground", "clip": "crawl", "frames": 16, "below_cm": 1.0, "above_cm": 1.2},
+    {"name": "pale crest blade from the front", "kind": "visible_share", "clip": "idle", "parts": ["quill2"], "around": ["quill"], "views": [0, 20, -20], "more_than": 0.5},
+    {"name": "shins through the coat, crouch walk", "kind": "crossings", "clip": "crouch_walk", "frames": 12, "parts": ["leggings"], "cover": ["skirt"], "fewer_than": 500},
+    {"name": "arms through the coat, crouch walk", "kind": "crossings", "clip": "crouch_walk", "frames": 12, "parts": ["arm", "top"], "cover": ["skirt"], "fewer_than": 1500},
+    {"name": "sleeves in the coat, crouch", "kind": "crossings", "clip": "crouch", "frames": 4, "parts": ["arm", "top"], "cover": ["skirt"], "fewer_than": 200},
+    {"name": "nothing shows through the coat, run", "kind": "islands", "clip": "run", "frames": 24, "cover": ["skirt"], "views": [0, 30, -30, 90, -90], "less_than_cm2": 0.8},
+    {"name": "cowl is smooth", "kind": "folds", "clip": "idle", "parts": ["cowl"], "fewer_than": 550},
+    {"name": "trousers between top and belt, crawl", "kind": "bare_band", "clip": "crawl", "frames": 4, "parts": ["leggings"], "cover": ["skirt"], "around": ["strap"], "band_cm": 27, "less_than_cm2": 12}
+  ]
+}

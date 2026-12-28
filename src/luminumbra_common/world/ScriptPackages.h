@@ -32,6 +32,9 @@ public:
     // Checks the packages against each other. All of them are admitted, or none. On refusal,
     // `error` names the package.
     //
+    // The tier is sim_script for a package with scripts and sim_data for one without. A
+    // sim_data package cannot depend on a sim_script package. Both get the same checks.
+    //
     // A save holds at most ComponentRegistry::kMaxBytes for all components together. Admission
     // refuses packages that could go over that limit, so that play cannot reach a state that
     // does not save. RegisterScriptPackages checks again with the host's own components.

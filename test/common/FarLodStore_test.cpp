@@ -17,6 +17,7 @@
 #include "world/WorldStreamingState.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1454,4 +1455,103 @@ TEST(FarLodStore, TerrainParamsHashTracksHydraulicKernel) {
 
     // Re-pinned for unconditional shaping after cave_style/shaping_enabled retirement.
     EXPECT_EQ(ComputeTerrainParamsHash(enabled, seed), 0x47800606d5b30551ull);
+}
+
+namespace {
+// FNV-1a, written out here so the test does not lean on the code it checks.
+u64 ContinueFnv(u64 hash, const void* data, std::size_t size) {
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    for (std::size_t i = 0; i < size; ++i) {
+        hash ^= static_cast<u64>(bytes[i]);
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+// What the cache key must add for crease relief: marker byte 7, then nine floats in
+// declaration order (little-endian bytes of each float).
+u64 CreaseBlockAfter(u64 hash, const TerrainGenParams& p) {
+    const unsigned char marker = 7;
+    hash = ContinueFnv(hash, &marker, 1);
+    for (const float value : {p.ridge_amplitude,
+                              p.ridge_frequency,
+                              p.ridge_width,
+                              p.ridge_variation,
+                              p.gorge_depth,
+                              p.gorge_frequency,
+                              p.gorge_width,
+                              p.gorge_variation,
+                              p.crease_onset}) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        const std::array<unsigned char, 4> le{static_cast<unsigned char>(bits),
+                                              static_cast<unsigned char>(bits >> 8),
+                                              static_cast<unsigned char>(bits >> 16),
+                                              static_cast<unsigned char>(bits >> 24)};
+        hash = ContinueFnv(hash, le.data(), le.size());
+    }
+    return hash;
+}
+
+TerrainGenParams CreaseParams() {
+    TerrainGenParams params = FixtureParams();
+    params.surface_sampling_revision = Luminumbra::Systems::kClimateTerrainRevision;
+    params.ridge_amplitude = 120.0f;
+    params.ridge_frequency = 0.0007f;
+    params.ridge_width = 0.25f;
+    params.ridge_variation = 0.4f;
+    params.gorge_depth = 50.0f;
+    params.gorge_frequency = 0.0011f;
+    params.gorge_width = 0.3f;
+    params.gorge_variation = 0.6f;
+    params.crease_onset = -0.1f;
+    return params;
+}
+} // namespace
+
+TEST(FarLodStore, CreaseTermsJoinTheCacheKeyExactlyWhenTheyAreOn) {
+    constexpr int seed = 424242;
+    TerrainGenParams off = CreaseParams();
+    off.ridge_amplitude = 0.0f;
+    off.gorge_depth = 0.0f;
+    const u64 base = ComputeTerrainParamsHash(off, seed);
+
+    // Off: the other crease fields are inert, so the key is the one the world always had.
+    TerrainGenParams inert = off;
+    inert.ridge_frequency *= 2.0f;
+    inert.ridge_width *= 0.5f;
+    inert.ridge_variation = 0.9f;
+    inert.gorge_frequency *= 2.0f;
+    inert.gorge_width *= 0.5f;
+    inert.gorge_variation = 0.9f;
+    inert.crease_onset = 0.4f;
+    EXPECT_EQ(ComputeTerrainParamsHash(inert, seed), base);
+
+    // On: the key is the off key continued by the documented block, in that order.
+    const TerrainGenParams on = CreaseParams();
+    EXPECT_EQ(ComputeTerrainParamsHash(on, seed), CreaseBlockAfter(base, on));
+    EXPECT_NE(ComputeTerrainParamsHash(on, seed), base);
+
+    // Either term alone switches the block on, and every field moves the key.
+    TerrainGenParams ridge_only = on;
+    ridge_only.gorge_depth = 0.0f;
+    EXPECT_EQ(ComputeTerrainParamsHash(ridge_only, seed), CreaseBlockAfter(base, ridge_only));
+    TerrainGenParams gorge_only = on;
+    gorge_only.ridge_amplitude = 0.0f;
+    EXPECT_EQ(ComputeTerrainParamsHash(gorge_only, seed), CreaseBlockAfter(base, gorge_only));
+
+    using Field = float TerrainGenParams::*;
+    for (const Field field : {&TerrainGenParams::ridge_amplitude,
+                              &TerrainGenParams::ridge_frequency,
+                              &TerrainGenParams::ridge_width,
+                              &TerrainGenParams::ridge_variation,
+                              &TerrainGenParams::gorge_depth,
+                              &TerrainGenParams::gorge_frequency,
+                              &TerrainGenParams::gorge_width,
+                              &TerrainGenParams::gorge_variation,
+                              &TerrainGenParams::crease_onset}) {
+        TerrainGenParams changed = on;
+        changed.*field += 0.01f;
+        EXPECT_NE(ComputeTerrainParamsHash(changed, seed), ComputeTerrainParamsHash(on, seed));
+    }
 }

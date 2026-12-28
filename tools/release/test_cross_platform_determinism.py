@@ -22,7 +22,7 @@ import v1_milestone_gate as milestone
 COMMIT = "a" * 40
 LANES = ("linux-gcc", "linux-clang", "windows-msvc", "windows-ucrt64")
 GATE = "cross-platform-determinism"
-GOLDEN = "045f7c2f0645bcce"
+GOLDEN = "a8b294d5135ce3f4"
 
 
 def make_bundles(commit=COMMIT):
@@ -44,8 +44,8 @@ def make_bundles(commit=COMMIT):
         "commit": commit,
         "binary_sha256": str(index) * 64,
         "hash_revision": 1,
-        "historical": scenario(21, GOLDEN, GOLDEN),
-        "shipping": dict(scenario(26, "b" * 16, "c" * 16), schedule_sha256="d" * 64),
+        "historical": scenario(22, GOLDEN, GOLDEN),
+        "shipping": dict(scenario(27, "b" * 16, "c" * 16), schedule_sha256="d" * 64),
     } for index, lane in enumerate(LANES, 1)]
 
 
@@ -234,7 +234,7 @@ class CaptureTests(unittest.TestCase):
         from native_regions import build_lrec
 
         version = "1.0.0-rc.1+aaaaaaaaaaaa"
-        identity = {"version": version, "git_sha": COMMIT[:12], "authority_rules_revision": 26}
+        identity = {"version": version, "git_sha": COMMIT[:12], "authority_rules_revision": 27}
         start = "1" * 16
         calls = []
 
@@ -248,10 +248,11 @@ class CaptureTests(unittest.TestCase):
             world = GOLDEN if historical else "c" * 16
             if "--record" in command:
                 calls.append("record")
-                revision = 21 if historical else 26
+                revision = 22 if historical else 27
                 raw = bytearray(build_lrec(
                     revision=revision if failure != "boot" else 19, preset="default", seed=seed,
-                    engine_version=version, start_hash=start, identity="d" * 16))
+                    engine_version=version, start_hash=start, identity="d" * 16,
+                    packages=() if historical else (("containers", 1),)))
                 struct.pack_into("<Q", raw, 10, 89 if failure == "ticks" else 90)
                 if historical:
                     struct.pack_into("<II", raw, 34, 4, 2)
@@ -285,6 +286,7 @@ class CaptureTests(unittest.TestCase):
                 self.assertIn(mode, command)
                 calls.append(mode)
                 fields = "terrain water entities wind weather aether aether_state scents ecology plants"
+                fields += " components containers destruction trace_fields"
                 if not historical:
                     fields += " regions creatures items pages"
                 hashes = dict.fromkeys(fields.split(), "c" * 16)
@@ -292,6 +294,11 @@ class CaptureTests(unittest.TestCase):
                          "sub_hashes": dict(hashes, mesh=mesh)} for mesh in ("one", "two")]
                 if failure == "sub-hash":
                     runs[1]["sub_hashes"]["water"] = "a" * 16
+                if failure == "containers" and not historical:
+                    runs[1]["sub_hashes"]["containers"] = "a" * 16
+                if failure == "missing-containers" and not historical:
+                    for row in runs:
+                        del row["sub_hashes"]["containers"]
                 artifact = {
                     "schema": "luminumbra.server_tick.v1", "passed": failure != "smoke",
                     "deterministic": True, "sub_hashes_match": True, "preset": "default",
@@ -303,7 +310,7 @@ class CaptureTests(unittest.TestCase):
             Path(command[-1]).write_text(json.dumps(artifact), encoding="utf-8")
 
         for failure in ("", "checkout", "stale", "boot", "ticks", "divergence",
-                        "smoke", "sub-hash", "schedule"):
+                        "smoke", "sub-hash", "containers", "missing-containers", "schedule"):
             calls.clear()
             head = COMMIT[:12] + "b" * 28 if failure == "checkout" else COMMIT
             if failure == "stale":
@@ -317,13 +324,19 @@ class CaptureTests(unittest.TestCase):
                 if failure == "schedule":
                     with self.assertRaisesRegex(ValueError, "schedule checksum"):
                         gate.capture(Path(__file__), LANES[0], COMMIT)
+                elif failure == "containers":
+                    with self.assertRaisesRegex(gates.GateError, "shipping: smoke sub-hash"):
+                        gate.capture(Path(__file__), LANES[0], COMMIT)
+                elif failure == "missing-containers":
+                    with self.assertRaisesRegex(gates.GateError, "shipping: missing simulation"):
+                        gate.capture(Path(__file__), LANES[0], COMMIT)
                 elif failure:
                     with self.assertRaises(gates.GateError):
                         gate.capture(Path(__file__), LANES[0], COMMIT)
                 else:
                     captured = gate.capture(Path(__file__), LANES[0], COMMIT)
                     self.assertEqual(captured["historical"]["end_world_hash"], GOLDEN)
-                    self.assertEqual(captured["shipping"]["authority_rules_revision"], 26)
+                    self.assertEqual(captured["shipping"]["authority_rules_revision"], 27)
                     self.assertEqual(calls, ["record", "replay", "--smoke",
                                              "record", "replay", "--smoke-moving"])
 

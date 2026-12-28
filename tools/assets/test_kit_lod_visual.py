@@ -14,8 +14,10 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import parts_library as parts
 import kit_turntable
-from fixtures.make_fixtures import write_glb
-from test_kit_lods import peaked_triangle
+import make_matlib_seed
+from fixtures.make_fixtures import make_document, write_garden, write_glb
+from test_kit_lods import REGISTRY, identity, peaked_triangle
+from test_matlib import surface as library_surface
 from test_part_admission import part, surface, texture
 
 args = None
@@ -59,6 +61,42 @@ class LodVisual(unittest.TestCase):
 
     def admit(self):
         return parts.admit(self.pin(), self.source, None, args.processor, renderer=args.renderer)
+
+    def test_growth_order_library_capture(self):
+        directory = self.root / "seed"
+        pin = make_matlib_seed.generate(directory)
+        options = [directory, pin, REGISTRY]
+        garden = self.root / "garden"
+        garden.mkdir()
+        doc, binary = make_document(skinned=False)
+        doc["materials"] = [library_surface(pin, "wood_trim", strip="rail")]
+        doc["meshes"][0]["primitives"][0]["material"] = 0
+        manifest = write_garden(garden, doc, binary)
+        members = {p.name: identity(p) for p in garden.iterdir()}
+        kit = parts.Kit("garden-v1", {}, members, parts.file_digest(manifest))
+        compiled = parts.admit(kit, garden, None, args.processor, options, renderer=args.renderer)
+        report = self.report.parent / "garden-v1.json"
+        result = json.loads(report.read_bytes())
+        self.assertTrue(result["passed"])
+        levels = result["parts"]["leaf"]["levels"]
+        self.assertEqual([row["level"] for row in levels], [1, 2, 3, 4])
+        self.assertTrue(all(row["views"][0]["reference_pixels"] > 0 for row in levels))
+
+        # A bad generated trim binding must reach the renderer, even with an intact mesh.
+        work = self.root / "compiled"
+        source = json.loads(manifest.read_bytes())
+        verified = parts.compile_static_lods(kit, garden, source, args.processor, work,
+                                             ["--matlib", *options])
+        self.assertEqual(verified, compiled)
+        sidecar = work / "leaf.lod2.lmesh.matlib.json"
+        table = json.loads(sidecar.read_bytes())
+        table["ranges"][0]["strip"] = "missing"
+        sidecar.write_text(json.dumps(table), encoding="utf-8")
+        plants = parts.asset_kit.plant_members(source["parts"])
+        with self.assertRaisesRegex(ValueError, "matlib.strip"):
+            kit_turntable.compare_lods(garden, work, args.processor, args.renderer, verified,
+                                       report, plants=plants, pack=parts.load_library(options),
+                                       library_args=options)
 
     def test_replay_and_role_limits(self):
         # A one-pixel front-view shift at the world switch. The generated

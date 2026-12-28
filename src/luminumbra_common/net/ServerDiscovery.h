@@ -29,7 +29,7 @@ struct DiscoveryIdentity {
     std::string preset;
     std::string system_config_identity;
     std::string preset_content_hash;
-    // Engine version, replication version and mod set.
+    // Engine version, replication version, mod set and rock kit.
     SessionProtocol protocol = {};
 
     bool operator==(const DiscoveryIdentity&) const = default;
@@ -43,6 +43,7 @@ enum class ServerMismatch {
     None,
     Protocol, // Lockstep, replication or engine version.
     Mods,
+    RockKit, // Another rock content pack, or a pack on one side only.
     TickRate,
     Configuration,
     World

@@ -5,17 +5,22 @@
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "../core/JobSystem.h"
+#include "../core/Steps.h"
 #include "../world/ActivationResidencyIndex.h"
 #include "../world/BiomeTable.h"
 #include "../world/Chunk.h"
 #include "../world/FarLodStore.h"
 #include "../world/FarVolume.h"
+#include "../world/LakeField.h"
+#include "../world/RegionCache.h"
 #include "../world/RockField.h"
+#include "../world/SceneSolids.h"
 #include "../world/SimulationTerrain.h"
 #include "../world/StructurePlacement.h"
 #include "../world/WorldgenDependencySnapshot.h"
 #include "FastNoise/FastNoise.h"
 #include "core/Profiler.h"
+#include "core/WaterSeedColumnCache.h"
 #include "entt/entity/registry.hpp"
 #include <array>
 #include <atomic>
@@ -33,8 +38,10 @@
 #include <set>
 #include <shared_mutex>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -46,21 +53,41 @@ struct SimulationTerrainSource;
 } // namespace Luminumbra::Persistence
 
 namespace Luminumbra::World {
+class LandmarkVolumes;
 struct WaterfallSite;
-}
+} // namespace Luminumbra::World
 
 namespace Luminumbra::world {
 class GameSession;
 }
 
+namespace Luminumbra::World {
+struct StartChoice;
+}
+
 namespace Luminumbra::Systems {
 
+class FarDensityBlock;
+class FarDensityJobs;
 class PhysicsSystem;
 class WaterSystem;
 class WeatherSystem;                               // Weather-driven rain passthrough.
 inline constexpr int kSurfaceSamplingRevision = 2; // Complete material and activation sampling.
 inline constexpr int kClimateTerrainRevision = 3;
 inline constexpr int kCaveRoofTerrainRevision = 4;
+// Opt-in rule for where a new world's player begins (generation_params.start). Absent, the start
+// is the ring search of World::TerrainSpawn, bit for bit. Present, the start is the first place
+// outward from the origin that has dry ground to walk away from and a landmark in sight a walk
+// of min_walk_s to max_walk_s away (see world/LandmarkStart.h). It does not shape terrain.
+struct StartLandmarkRule {
+    bool enabled = false;
+    float min_relief_m = 100.0f;
+    float min_walk_s = 300.0f;
+    float max_walk_s = 600.0f;
+    float search_radius_m = 1024.0f; // candidates lie within this distance of the origin
+    int max_candidates = 64;         // hard cap on candidates judged
+};
+
 struct TerrainGenParams {
     // The preset load result carries its immutable inputs through parameter
     // adoption (including GameSession create/open). Null retains direct loading.
@@ -133,9 +160,31 @@ struct TerrainGenParams {
     float peaks_amplitude = 90.0f;
     float domain_warp_amplitude = 30.0f;
     float domain_warp_frequency = 0.006f;
+    // Crease relief: long crest belts and gorges cut from zero-lines of two
+    // noise fields (seeds +13 / +15). Metres of crest rise / floor depth; zero
+    // disables the term, which then costs nothing and leaves every height
+    // bit-identical. Honoured only from the climate-terrain revision on.
+    float ridge_amplitude = 0.0f;
+    float ridge_frequency = 0.0012f;
+    float ridge_width = 0.5f;     // |noise| at which a belt flank reaches the ground
+    float ridge_variation = 0.0f; // 0..1, share of crest rise lost at saddles
+    float gorge_depth = 0.0f;
+    float gorge_frequency = 0.0010f;
+    float gorge_width = 0.4f;     // |noise| at which a gorge wall meets the plateau
+    float gorge_variation = 0.0f; // 0..1, share of depth lost at fords
+    float crease_onset = -0.2f;   // continentalness above which creases fade in
     std::vector<std::array<float, 2>> continental_spline;
     std::vector<std::array<float, 2>> erosion_spline;
     std::vector<std::array<float, 2>> peaks_spline;
+    // Crowns: relief above the peaks spline. The spline output is capped at 1 so every
+    // column past its last rising point is one flat shelf; a crown adds a ridged
+    // second layer over the columns whose peaks/valleys value passes crown_start, so
+    // towers end in spires and notches. Off when crown_height_m is 0, which takes no
+    // extra noise sample and changes nothing (byte-zero drift).
+    float crown_height_m = 0.0f;    // metres at full peaks/valleys, no erosion
+    float crown_start = 0.62f;      // peaks/valleys value where the crown begins
+    float crown_frequency = 0.006f; // crown feature scale, per metre
+    int crown_sharpness = 2; // whole exponent on the ridged value: higher is sparser, sharper
 
     // ---  biome selection (enabled by default) ---
     // Biomes are opt-in via the preset block "biomes": {"table": "..."}. When
@@ -187,19 +236,24 @@ struct TerrainGenParams {
     float river_pv_max = -0.85f;   // valleys band upper edge (folded PV)
     float river_depth = 8.0f;      // metres of generated depth at full river influence
     float river_max_carve = 60.0f; // clamp on terrain lowered into the channel
-    // Lakes (elevation lakes): where the lake field (smooth FBM, seed +11) exceeds
-    // lake_threshold, the terrain is carved into a basin BELOW the LOCAL surface
-    // level (ContinentalBaseHeight - lake_bank_offset), not below SEA_LEVEL — so a
-    // basin on a mountain or in a valley gets a lake at THAT elevation (alpine
-    // tarns, valley pools), held by its higher rim. WaterLevelAt returns that local
-    // surface for the water mesh + the WaterSystem initial rest level. Finite
-    // hydrology can drain it. Sea-level oceans still form wherever the
-    // continental base dips below SEA_LEVEL. Disabled -> byte-zero drift.
+    // River terraces: after the channel is carved, the bed is lowered onto flat treads
+    // joined by short falls, spaced river_terrace_step_m apart in height. The generated
+    // water level follows the bed, so every tread holds a level pool. Weighted by river
+    // influence above river_terrace_min_influence so the banks blend into the plain
+    // channel. Off when the step is 0 or rivers are off (byte-zero drift).
+    float river_terrace_step_m = 0.0f;
+    float river_terrace_min_influence = 0.1f;
+    float river_terrace_riser = 0.4f; // share of each step spent falling (rest is tread)
+    // Lakes: World::LakeField lays one flat lake inside a closed contour of the lake
+    // noise (smooth FBM, seed +11) above lake_threshold. Its level stands lake_bank_offset
+    // below the lowest finished ground along its shore, so the ground always holds it.
+    // The basin is carved below that level. WaterLevelAt returns the level for the water
+    // mesh and the WaterSystem's initial rest level. Finite hydrology can drain it.
     bool lakes_enabled = true;
     float lake_frequency = 0.0009f; // ~1100 m feature scale
     float lake_threshold = 0.52f;   // lake field value above which a lake forms (moderate)
     float lake_depth = 5.0f;        // metres the basin floor sits below the lake surface
-    float lake_max_carve = 22.0f;   // clamp on terrain lowered into the basin
+    float lake_max_carve = 16.0f;   // clamp on terrain lowered into the basin
     float lake_bank_offset = 2.0f;  // lake surface sits this far below the local land level (banks)
     // fnv1a64 of the canonicalized biome table content, stamped by the world
     // system when it loads the table (0 when biomes are disabled or the table
@@ -241,7 +295,19 @@ struct TerrainGenParams {
     float hydro_evaporation = 0.20f;
     float hydro_sediment_capacity = 0.40f;
     float hydro_max_offset = 24.0f; // clamp |offset| (m)
+    StartLandmarkRule start;        // not terrain: where the player begins
 };
+
+// True when crease relief shapes the heights: from the climate-terrain revision on,
+// with a ridge or gorge term set. Crest tops can then fall between the five column
+// samples, so activation spans read a finer lattice (see compute_column_surface_span).
+// Every other world keeps the five-point policy bit for bit.
+inline bool CreaseReliefActive(const TerrainGenParams& params) {
+    return params.surface_sampling_revision >= kClimateTerrainRevision &&
+           (params.ridge_amplitude > 0.0f || params.gorge_depth > 0.0f);
+}
+// Samples per axis of that finer lattice: four metre pitch across a 16 m column.
+inline constexpr std::size_t kCreaseSpanLattice = 5;
 
 // Immutable value data handed to far-LOD workers.  The capture owns these
 // payloads and never exposes a mutable streamed Chunk beyond the owner thread.
@@ -298,6 +364,14 @@ struct ChunkLOD {
 };
 
 class WaterSystem;
+
+// A rectangle of ground in metres, edges included.
+struct GroundArea {
+    float min_x = 0.0f;
+    float min_z = 0.0f;
+    float max_x = 0.0f;
+    float max_z = 0.0f;
+};
 
 class SHIELD_WorldSystem {
     friend class FarDensityRow;
@@ -571,6 +645,44 @@ public:
     [[nodiscard]] std::uint64_t water_seed_terrain_generation() const {
         return m_water_seed_terrain_generation.load(std::memory_order_acquire);
     }
+
+    // Which path asked for a column's water seed inputs. Used only to count work.
+    enum class WaterSeedSite : std::uint8_t {
+        GenerationJob,
+        MeshingJob,
+        MeshingScratch,
+        DurableLoad,
+        kCount
+    };
+    // Deterministic work counts of the water seed inputs, per site. A column is one
+    // 16 x 16 grid: computing one costs 256 height and 256 water-level samples, a hit
+    // costs none. Diagnostic only: never hashed, persisted or read by simulation.
+    struct WaterSeedWork {
+        static constexpr std::size_t kSites = static_cast<std::size_t>(WaterSeedSite::kCount);
+        std::array<std::uint64_t, kSites> requested{};
+        std::array<std::uint64_t, kSites> cache_hits{};
+        std::array<std::uint64_t, kSites> computed{};
+        // Cache accesses that gave up because another thread held the same stripe.
+        std::uint64_t busy_lookups = 0;
+        std::uint64_t busy_stores = 0;
+        static constexpr std::uint64_t kSamplesPerColumn = HighWaterSeedInputs::kCells;
+        [[nodiscard]] std::uint64_t total_requested() const;
+        [[nodiscard]] std::uint64_t total_cache_hits() const;
+        [[nodiscard]] std::uint64_t total_computed() const;
+        // Height samples taken (the water-level samples are the same number).
+        [[nodiscard]] std::uint64_t height_samples() const {
+            return total_computed() * kSamplesPerColumn;
+        }
+    };
+    [[nodiscard]] WaterSeedWork water_seed_work() const;
+    // Fills the High grid for `coords`, once per column. Call under the world's sampling
+    // scope, like ComputeHighWaterSeedInputs. Bit-identical to that function.
+    void ComputeHighWaterSeedColumn(HighWaterSeedInputs& inputs,
+                                    const IVec3& coords,
+                                    WaterSeedSite site) const;
+    [[nodiscard]] std::size_t water_seed_cache_resident_bytes() const {
+        return m_water_seed_columns.resident_bytes();
+    }
     // the single cave-carve composition point. Samples the cheese BODY noise
     // and adds spaghetti EDGE tunnels and Worley caverns via order-free max. Called identically
     // by every density site (mesh / collision / query) so they cannot disagree.
@@ -619,6 +731,8 @@ public:
         float level;
     };
     GeneratedWater GeneratedWaterAt(float world_x, float world_z) const;
+    // Whether a lake lookup here is already computed and will not wait. True without lakes.
+    bool LakesReadyAt(float world_x, float world_z) const;
     float WaterLevelAt(float world_x, float world_z) const;
 
     static constexpr std::int64_t kImmersionMarginMm = 50;
@@ -672,7 +786,31 @@ public:
     // only the high-frequency carve needs this; the perimeter skirts mask the
     // residual full-res-ring vs coarse-tile seam, as documented in the mesher.
     float GetTerrainHeightAtCoarse(float world_x, float world_z, int sample_step) const;
+
+    // The shaped-height fields of one column. A caller that needs both the coarse height and the
+    // layer sample of the SAME column (the coarse mesher: height first, then the vertex material)
+    // evaluates the shaped height once and hands the result to both. Only a step of one or
+    // smaller takes the full-resolution path without retaining the fields.
+    struct ColumnHeights {
+        float base_noise = 0.0f;
+        float pre_island_height = 0.0f;
+        float island_noise = 0.0f;
+        float island_mask = 1.0f;
+        float final_height = 0.0f;
+        bool island_applied = false;
+        bool valid = false;
+    };
+    // Same value as the three-argument form, and fills `column` with the shaped-height fields the
+    // call evaluated on the way (valid == false when it evaluated none).
+    float GetTerrainHeightAtCoarse(float world_x,
+                                   float world_z,
+                                   int sample_step,
+                                   ColumnHeights& column) const;
     WorldGenLayerSample SampleWorldGenLayers(const Vec3& world_pos) const;
+    // Same value as SampleWorldGenLayers(world_pos) when `column` came from the column at
+    // (world_pos.x, world_pos.z); an invalid `column` evaluates the height itself.
+    WorldGenLayerSample SampleWorldGenLayers(const Vec3& world_pos,
+                                             const ColumnHeights& column) const;
 
     // ---  biome selection ---
     // Whether biomes are active (preset opted in AND the table loaded).
@@ -839,6 +977,23 @@ public:
     void debug_set_waterfall_crest_columns(std::vector<ChunkID> columns);
 
     // --- API for WorldGenViewer ---
+    // The start chosen for this seed and these params (World::ChooseStart), computed once.
+    // `compute` runs outside every world lock; two racing callers both compute and keep the first
+    // result, which is the same value. Cleared when the seed or params change.
+    std::shared_ptr<const World::StartChoice>
+    CachedStart(const std::function<std::shared_ptr<const World::StartChoice>()>& compute) const;
+
+    // Pins the start of a world whose start is already recorded: a saved world's spawn point, or
+    // the answer creation just computed. Every later query, and so every site rule, reads it
+    // instead of searching again, which is what keeps an existing world's start where it was
+    // saved when the search or its constants are tuned. Cleared with the memo when the seed or
+    // params change.
+    void RecordStart(std::shared_ptr<const World::StartChoice> chosen) const;
+    std::shared_ptr<const World::StartChoice> CachedStartIfKnown() const {
+        const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
+        return m_chosen_start;
+    }
+
     const TerrainGenParams& get_params() const {
         return m_params;
     }
@@ -847,6 +1002,14 @@ public:
     // seed. Minimal insertion - no height/noise path is touched.
     int get_seed() const {
         return m_seed;
+    }
+    // Views that wild plants keep clear of. They decide which trees can be tended, so every peer
+    // must publish the same ones, before the world is shown or simulated.
+    void set_landmarks(std::shared_ptr<const World::LandmarkVolumes> landmarks) {
+        m_landmarks = std::move(landmarks);
+    }
+    const std::shared_ptr<const World::LandmarkVolumes>& landmarks() const {
+        return m_landmarks;
     }
     void set_params(const TerrainGenParams& params);
     void set_seed(int seed);
@@ -881,15 +1044,35 @@ public:
                                 PhysicsSystem* physics_system,
                                 int surface_radius,
                                 int collision_radius,
-                                int render_lod0_radius = -1);
+                                int render_lod0_radius = -1,
+                                const std::stop_token& stop = {});
+    // The same in parts, for a caller that must not wait. Paused, it relies on this world and the
+    // physics system staying alive, on this thread, and on nobody streaming or digging: it owns
+    // its chunks, so doing so is safe, but the surface would not be settled at the end. Until the
+    // end a chunk may lack skirts or collision, so do not draw. Drop unfinished steps before
+    // clear_world. A stop request ends it early, as it does the blocking call.
+    Core::Steps PrepareSurfaceNear(Vec3 world_pos,
+                                   PhysicsSystem* physics_system,
+                                   int surface_radius,
+                                   int collision_radius,
+                                   int render_lod0_radius = -1,
+                                   std::stop_token stop = {});
     // Entry/capture only, after terrain publication: mesh water in the existing surface band.
     // Fresh grids are temporary presentation inputs; authority, inventory and tick stay intact.
     // Refuses missing/unfinished terrain or partial saved grids. Bounded as surface admission.
     // Offline time-lapse modes may also seed live grids for their rain/drain setup;
     // this opt-in never steps water and must not be used for lockstep presentation.
+    // An optional admission callback bounds seed borders and scratch meshes per frame.
+    // On a yield, the next call revalidates the band and skips already published work.
     bool PrepareInitialWaterPresentationNear(const Vec3& world_pos,
                                              int surface_radius,
-                                             bool initialize_capture_water = false);
+                                             bool initialize_capture_water = false,
+                                             const std::function<bool()>& admit = {});
+    // The same in parts, under the same rule as PrepareSurfaceNear.
+    Core::Steps PresentInitialWaterNear(Vec3 world_pos,
+                                        int surface_radius,
+                                        bool initialize_capture_water = false,
+                                        std::function<bool()> admit = {});
     const StreamingBudgetFrameStats& get_last_streaming_budget_stats() const {
         return m_last_streaming_budget_stats;
     }
@@ -997,6 +1180,12 @@ public:
     // fill on every tick.
     void debug_set_streaming_radius_cap(int cap_chunks) {
         m_streaming_radius_cap = cap_chunks;
+    }
+    // Test-only hook invoked on the owner thread after each joined surface-build
+    // sub-batch (completed, total). Unset in production.
+    void
+    debug_set_surface_build_batch_observer(std::function<void(std::size_t, std::size_t)> observer) {
+        m_debug_surface_build_batch_observer = std::move(observer);
     }
 
     // Owner-thread rendering only. All residents prefer the complete Y=0
@@ -1138,6 +1327,8 @@ public:
     // Settles the capped scheduler prefix, including budget-deferred requests,
     // promotion stages and hydro callbacks, for synchronous observations.
     void wait_for_streaming_jobs();
+    // The same in parts: stops wherever that function would wait for jobs.
+    Core::Steps SettleStreamingJobs();
     // Fence and publish admitted work, including both promotion stages, without
     // admitting budget-deferred requests. Used when replacing a worker dependency.
     void wait_for_admitted_streaming_jobs();
@@ -1315,8 +1506,24 @@ public:
     void set_rock_field(std::shared_ptr<const World::RockField> field) {
         m_rock_field = std::move(field);
     }
+    // Trunks and boulders beside the kit rocks. Set them before the first chunk gets
+    // collision too; only the grown plants in them may change later.
+    void set_scene_solids(std::shared_ptr<World::SceneSolids> solids) {
+        m_scene_solids = std::move(solids);
+    }
+    [[nodiscard]] World::SceneSolids* scene_solids() const {
+        return m_scene_solids.get();
+    }
+    [[nodiscard]] std::uint64_t collision_grown_revision() const {
+        return m_scene_solids ? m_scene_solids->grown_revision() : 0;
+    }
+    // Everything solid in the scenery of a column: kit rocks, boulders, trunks.
     [[nodiscard]] ::luminumbra::body::ColumnRocksPtr collision_rocks(i32 x, i32 z) const {
-        return m_rock_field ? m_rock_field->column(x, z) : nullptr;
+        auto rocks = m_rock_field ? m_rock_field->column(x, z) : nullptr;
+        return m_scene_solids ? m_scene_solids->column(x, z, rocks) : rocks;
+    }
+    [[nodiscard]] bool has_collision_rocks() const {
+        return m_scene_solids || rock_field_digest() != 0;
     }
     // 0 without kit rocks.
     std::uint64_t rock_field_digest() const {
@@ -1543,6 +1750,13 @@ private:
     mutable std::shared_mutex m_worldgen_epoch_mutex;
     mutable std::atomic<bool> m_worldgen_writer_pending{false};
     std::atomic<std::uint64_t> m_water_seed_terrain_generation{0};
+    mutable WaterSeedColumnCache m_water_seed_columns;
+    struct WaterSeedCounters {
+        std::array<std::atomic<std::uint64_t>, WaterSeedWork::kSites> requested{};
+        std::array<std::atomic<std::uint64_t>, WaterSeedWork::kSites> cache_hits{};
+        std::array<std::atomic<std::uint64_t>, WaterSeedWork::kSites> computed{};
+    };
+    mutable WaterSeedCounters m_water_seed_counters;
     std::shared_ptr<HighWaterSeedInputs> request_water_seed_inputs(Chunk& chunk) const;
     mutable std::atomic<u64> m_far_lod_capture_epoch{0};
     std::atomic<u64> m_far_lod_authority_revision{0};
@@ -1609,6 +1823,7 @@ private:
     std::uint64_t m_last_serviced_generation = 0;
     std::function<void(const IVec3&)> m_voxelEditObserver;
     std::function<void(const IVec3&)> m_waterAuthorityObserver;
+    std::function<void(std::size_t, std::size_t)> m_debug_surface_build_batch_observer;
     struct ParkedChunk {
         std::shared_ptr<::Luminumbra::Chunk> chunk;
         std::size_t bytes = 0;
@@ -1696,6 +1911,8 @@ private:
         bool layers_ready = false;
         ::luminumbra::body::TerrainLayerPtr layers;
         std::vector<float> layer_heights;
+        bool structures_ready = false;
+        std::vector<World::StructureVoxel> structures;
         bool initialized = false;
         bool valid = false;
         bool complete = false;
@@ -1710,6 +1927,7 @@ private:
     u64 m_collision_edit_revision = 0;
     mutable u64 m_collision_sample_clock = 0;
     mutable u64 m_collision_layer_rebuilds = 0;
+    [[nodiscard]] std::vector<World::StructureVoxel> column_structures(i32 x, i32 z) const;
     bool sample_collision_layers(CollisionSamples& cached,
                                  std::span<const float> heights,
                                  ::luminumbra::body::TerrainLayerPtr& layers,
@@ -1727,11 +1945,18 @@ private:
         ::luminumbra::body::TerrainLayerPtr& layers) const;
     bool refresh_chunk_collisions_batch(PhysicsSystem& physics_system,
                                         std::span<Luminumbra::Chunk* const> chunks,
-                                        std::size_t* succeeded_count = nullptr);
+                                        std::size_t* succeeded_count = nullptr,
+                                        const std::stop_token& stop = {});
+    // The awaiting body or the blocking caller owns the chunks and the count until this has ended.
+    Core::Steps refresh_chunk_collisions(PhysicsSystem* physics,
+                                         std::vector<Luminumbra::Chunk*> chunks,
+                                         std::size_t* succeeded_count,
+                                         std::stop_token stop = {});
     bool m_evictions_suspended = false;
-    // Only restoration prepares derived seeds; read-only hash/collision probes do no extra work.
+    // Only restoration prepares derived seeds. Probes and regional reads skip that work.
     std::shared_ptr<Chunk> read_committed_chunk(const IVec3& coords,
                                                 bool prepare_water = false) const;
+    void record_durable_read_failure(const char* message) const;
     void migrate_restored_water_column(const std::shared_ptr<Chunk>& chunk);
     // Capacity is reserved before resolution, so reserved renderer caches are
     // not necessarily admitted. Unsaved reservations survive admission cleanup
@@ -1747,6 +1972,7 @@ private:
     bool m_durable_residency = false;
     std::shared_ptr<World::FarWorldAuthorityChanges> m_far_world_changes;
     std::shared_ptr<const World::RockField> m_rock_field;
+    std::shared_ptr<World::SceneSolids> m_scene_solids;
     std::shared_ptr<ChunkWaterChanges> m_water_changes = std::make_shared<ChunkWaterChanges>();
     std::vector<ChunkID> m_pending_water_changes;
     u64 m_water_authority_input_items = 0;
@@ -1827,6 +2053,12 @@ private:
     ColumnSurfaceSpan column_surface_span_from_heights(int chunk_x,
                                                        int chunk_z,
                                                        const std::array<float, 5>& heights) const;
+    // Crease-relief worlds only: the same span over a 5 x 5 lattice that contains
+    // the five-point samples (row-major, x fastest), so it never reports less.
+    ColumnSurfaceSpan column_surface_span_from_lattice(
+        int chunk_x,
+        int chunk_z,
+        const std::array<float, kCreaseSpanLattice * kCreaseSpanLattice>& heights) const;
     ColumnSurfaceSpan column_surface_span(int chunk_x, int chunk_z);
     void publish_generated_column_span(const ::Luminumbra::Chunk& chunk);
     void propagate_column_water_mesh_invalidations();
@@ -1949,6 +2181,12 @@ private:
     };
     ShapedHeightSample ComputeShapedHeightSample(float world_x, float world_z) const;
     float ComputeShapedHeight(float world_x, float world_z) const;
+    float CoarseHeightFromShaped(float world_x,
+                                 float world_z,
+                                 int sample_step,
+                                 const ShapedHeightSample& shaped) const;
+    WorldGenLayerSample SampleWorldGenLayersFromHeight(const Vec3& world_pos,
+                                                       const ShapedHeightSample& height) const;
     struct SamplingCache;
     struct ChunkSdfScratch {
         std::vector<float> cave_noise;
@@ -1992,7 +2230,8 @@ private:
                                              const float* zs,
                                              std::size_t count,
                                              float* out,
-                                             bool complete_shaping) const;
+                                             bool complete_shaping,
+                                             bool lakes = true) const;
 
     // SIMD-batched shaped heights for a chunk-aligned
     // (size_x * size_z) column grid whose origin is the integer world position
@@ -2011,7 +2250,7 @@ private:
     // The bake intentionally uses the historical incomplete analytic substrate
     // with hydro disabled, preserving terrain in saved worlds (issue #453).
     ShapedHeightSample
-    ComputeShapedHeightSampleImpl(float world_x, float world_z, bool apply_hydro) const;
+    ComputeShapedHeightSampleImpl(float world_x, float world_z, bool apply_hydro, bool lakes) const;
     float
     SampleHydroOffsetMeters(float world_x, float world_z, SamplingCache* cache = nullptr) const;
 
@@ -2031,27 +2270,33 @@ private:
     // influence [0, 1] (pure; 0 outside the band). Factored out so the coarse
     // anti-aliased sampler can re-evaluate the carve over a footprint stencil.
     float RiverCarveAmount(float final_height, float influence) const;
-    // Lakes: lake influence [0,1] from the smooth lake field (seed +11),
-    // and the carve toward a sub-SEA_LEVEL floor. Mirror the river helpers so the
-    // scalar + batched height paths stay byte-identical. 0 when lakes disabled.
-    float LakeInfluenceFromNoise(float world_x, float world_z) const;
-    // Carve toward a basin floor below `lake_surface` (the LOCAL lake level), so a
-    // lake forms at its basin elevation, not at SEA_LEVEL. 0 when not in a lake.
-    float LakeCarveAmount(float final_height, float influence, float lake_surface) const;
-    // Smooth regional base elevation (height_offset + continental spline only, no
-    // ridge/detail) — the level a lake's surface nestles at. Low-frequency so a
-    // lake reads ~flat over its extent. Pure.
-    float ContinentalBaseHeight(float world_x, float world_z) const;
-    float LakeSurfaceLevel(float world_x, float world_z, SamplingCache* cache) const;
-    // FLAT lake surface: ContinentalBaseHeight sampled at a coarse-snapped position
-    // so the surface is constant over a lake (a smoothly-varying surface reads as a
-    // concave/tilted lake). The carve + water mesh both use this so basin + surface
-    // agree. Pure.
-    float LakeSurfaceLevel(float world_x, float world_z) const;
+    // Lowers a carved river bed onto flat treads; identity when river terraces are off or the
+    // influence is under river_terrace_min_influence. Pure. Called by the shared height helper
+    // and by the coarse sampler so near, far and batched ground agree.
+    float RiverTerracedBed(float carved_height, float influence) const;
+    // Crown relief for one column (metres, never negative). Zero without sampling noise when
+    // crowns are off or the column is below crown_start. Pure.
+    float CrownHeight(float world_x, float world_z, float peaks_valleys, float erosion_01) const;
+    // Water depth over a river bed, from the ground before its carve.
+    float RiverDepth(float pre_carve_height, float influence) const;
+    // Lakes that the finished ground holds (LakeField). Null when lakes are disabled.
+    std::unique_ptr<World::LakeField> make_lake_field(const World::LakeField* warm = nullptr) const;
+    std::optional<World::LakeField::Column>
+    LakeColumnAt(float world_x, float world_z, SamplingCache* cache = nullptr) const;
+    // The last step of every height path: hydraulic relief, then the lake basin.
+    float FinishSurfaceHeight(float world_x,
+                              float world_z,
+                              float height,
+                              bool lakes,
+                              SamplingCache* cache = nullptr) const;
     //  terrace the height into cliff benches inside cliff-zones (smooth
     // mask, seed +12). Pure; returns `height` unchanged when cliffs disabled or
     // outside a cliff zone. Shared by the scalar + batched paths (byte-identical).
     float CliffTerracedHeight(float world_x, float world_z, float height) const;
+    // Signed metres added to the shaped height by the crease relief (ridge
+    // belts up, gorges down). Exactly 0 when both amplitudes are 0. Shared by
+    // the scalar, batched and grid paths.
+    float CreaseHeightOffset(float world_x, float world_z, float continentalness) const;
     // 2D rim depression (metres to LOWER the surface) from the nearest
     // surface-break feature, so dolines DIP the heightfield even on the
     // SDF-ignoring coarse/far path. Pure fn of (world_x, world_z, seed); returns 0
@@ -2094,7 +2339,13 @@ private:
 
     JobSystem* m_job_system;
     TerrainGenParams m_params;
+    mutable std::mutex m_chosen_start_mutex;
+    mutable std::mutex m_chosen_start_compute_mutex; // one searcher at a time
+    mutable std::uint64_t m_chosen_start_generation =
+        0; // counts resets, under m_chosen_start_mutex
+    mutable std::shared_ptr<const World::StartChoice> m_chosen_start;
     int m_seed;
+    std::shared_ptr<const World::LandmarkVolumes> m_landmarks;
 
     // Noise states for procedural generation
     FastNoise::SmartNode<FastNoise::Generator> m_terrain_generator;
@@ -2131,24 +2382,15 @@ private:
 
     WaterSystem* m_water_system;
 
-    // per-region baked hydraulic-relief offset cache. Keyed by integer
-    // region (rx,rz) on a kHydroRegionMeters grid; each entry is the cropped
-    // interior offset (row-major, kHydroRegionCells^2). Lazily baked on first
-    // lookup (pure function of region+seed+params -> recompute-on-load, NOT
-    // persisted, like wind/aether). `mutable` + a mutex because the height path
-    // is queried from multithreaded chunk-gen jobs; the bake is deterministic so
-    // a duplicate concurrent bake would be identical, the mutex only guards the
-    // map. Empty/unused when hydro is disabled. BOUNDED: past
-    // kHydroCacheMaxRegions entries the farthest region from the latest request
-    // is evicted (see offset_at), so long exploration cannot grow this without
-    // limit; eviction only ever costs a byte-identical re-bake.
-    mutable std::map<std::pair<std::int64_t, std::int64_t>,
-                     std::shared_ptr<const std::vector<float>>>
-        m_hydro_cache;
-    // shared_mutex: warm-cache lookups take a SHARED lock (concurrent across the
-    // multithreaded chunk-gen jobs); only the one-time per-region bake takes the
-    // exclusive lock, and the bake itself runs OUTSIDE any lock (pure function).
-    mutable std::shared_mutex m_hydro_mutex;
+    // Baked relief offsets of one region: the cropped interior (row-major,
+    // kHydroRegionCells^2). A pure function of region, seed and params, so nothing is
+    // saved and an evicted region is baked again bit for bit. Unused without hydro.
+    // Water seed samplers share the cache of the world they were taken from; a reset
+    // gives the world a new one.
+    using HydroCache = World::RegionCache<std::vector<float>>;
+    std::shared_ptr<HydroCache> m_hydro_cache =
+        std::make_shared<HydroCache>(kServerHydroCacheRegions);
+    std::unique_ptr<const World::LakeField> m_lake_field;
     // Hydro PREFETCH (re-enable erosion without the on-demand bake hitch): regions
     // currently queued for a background bake, so PrefetchHydroRegions doesn't
     // re-dispatch the same region every tick before its job lands.
@@ -2156,16 +2398,48 @@ private:
     // const SHIELD_WorldSystem* and warms far regions ahead of the bake). It only
     // touches the deterministic, recompute-on-load hydro caches (already mutable),
     // so const-correctness is preserved (no world_hash-affecting state changes).
-    mutable std::set<std::pair<std::int64_t, std::int64_t>> m_hydro_prefetch_inflight;
+    // Kind (0 relief region, 1 lake cell) and its coordinates.
+    using HydroPrefetchKey = std::tuple<int, std::int64_t, std::int64_t>;
+    mutable std::set<HydroPrefetchKey> m_hydro_prefetch_inflight;
     mutable std::mutex m_hydro_prefetch_mutex;
     // One prefetch batch owns all queued/running hydro callbacks. Serializing
     // admission and fences keeps handle storage O(1); workers use the other mutex.
     mutable std::mutex m_hydro_prefetch_dispatch_mutex;
     mutable JobHandle m_hydro_prefetch_handle;
     mutable std::condition_variable m_hydro_prefetch_finished;
+    // Ground that far-land planning asked for, under m_hydro_prefetch_mutex. Each runner is
+    // one job that bakes one key and then queues itself again behind other work, so terrain
+    // near the player waits for one bake at most.
+    struct GroundBakeRunner;
+    mutable std::deque<HydroPrefetchKey> m_ground_bakes;
+    mutable std::set<HydroPrefetchKey> m_ground_bakes_open; // queued or running
+    mutable std::size_t m_ground_bake_runners = 0;
+    mutable bool m_ground_bake_failed = false;
+    std::unique_ptr<FarDensityJobs> m_far_density_jobs;
+    mutable std::function<void()> m_ground_bake_hook;
+    template<typename Visit>
+    void visit_missing_ground(const GroundArea& area, Visit&& visit) const;
+    // Workers the far land may use, 0 without a running job system.
+    std::size_t far_land_workers() const;
+    // How many of them may bake for the far land, 0 when none will.
+    std::size_t ground_bake_workers() const;
+    bool queue_ground_bakes(const GroundArea& area, bool urgent) const;
+    void run_ground_bake(std::shared_ptr<GroundBakeRunner> runner) const;
+    void bake_ground(const HydroPrefetchKey& key) const;
+    std::vector<float> bake_hydro_region(std::int64_t rx, std::int64_t rz) const;
     // Owner-thread reset/teardown drains queued bakes before taking the epoch
     // exclusively or releasing this world. Never wait while holding the epoch.
     void wait_for_hydro_prefetch_jobs() const;
+    // Drops the bakes that have not started, like the wait. True while others still run.
+    bool hydro_prefetch_jobs_stopping() const;
+    void drop_waiting_ground_bakes() const; // needs m_hydro_prefetch_mutex
+    // Every lane of streaming jobs in the order in which they feed each other.
+    struct StreamingLane {
+        bool (*busy)(const SHIELD_WorldSystem& world);
+        void (*settle)(SHIELD_WorldSystem& world); // waits, then publishes
+    };
+    static std::span<const StreamingLane> streaming_lanes();
+    void observe_settled_streaming();
 
 public:
     // Bake the hydraulic-erosion regions covering a disc around (cx,cz) AHEAD of
@@ -2176,6 +2450,50 @@ public:
     // so the far-LOD scheduler (which holds a const SHIELD_WorldSystem*) can warm far
     // regions ahead of BuildPristineFarLodTile.
     void PrefetchHydroRegions(float cx, float cz, float radius_m) const;
+
+    // Has the workers sample these tiles ahead of their captures, first one first,
+    // instead of the tiles planned before.
+    void PlanFarDensity(std::span<const std::shared_ptr<FarDensityBlock>> blocks) const;
+    FarDensityJobs& far_density_jobs() const {
+        return *m_far_density_jobs;
+    }
+
+    // Asks the workers for relief and lakes under the area that nobody has worked out yet.
+    // Never waits. False when the queue is full: ask again later.
+    bool QueueGroundBakes(const GroundArea& area) const;
+    enum class GroundState {
+        Ready,   // sampling the area bakes nothing
+        Baking,  // the workers are on it: come back later
+        Unaided, // no worker will bake it: sampling bakes on the calling thread
+    };
+    // Never waits. Puts what is missing at the front of the queue.
+    GroundState GroundStateOf(const GroundArea& area) const;
+
+    // The baked relief kept in memory, 16 KiB per region of 512 m. A server keeps 32 MiB. A
+    // client also plans the far land, which reads about 5,400 regions each time, and keeps
+    // up to 128 MiB so that a refresh does not bake them all again.
+    static constexpr std::size_t kHydroRegionBytes = 64 * 64 * sizeof(float);
+    static constexpr std::size_t kServerHydroCacheRegions = 2048;
+    static constexpr std::size_t kClientHydroCacheRegions = 8192;
+    // Before play: starts empty relief and lake caches sized for the same area.
+    void set_hydro_cache_regions(std::size_t regions);
+    std::size_t hydro_cache_regions() const {
+        return m_hydro_cache->capacity();
+    }
+    World::RegionCache<std::vector<float>>::Stats hydro_cache_stats() const {
+        return m_hydro_cache->stats();
+    }
+    World::LakeField::CacheStats lake_cache_stats() const {
+        return m_lake_field ? m_lake_field->cache_stats() : World::LakeField::CacheStats{};
+    }
+    // Tests only: returns once every queued bake has finished.
+    void wait_for_ground_bakes_for_testing() const {
+        wait_for_hydro_prefetch_jobs();
+    }
+    // Tests only, before any request: runs on the worker before each far-land bake.
+    void set_ground_bake_hook_for_testing(std::function<void()> hook) {
+        m_ground_bake_hook = std::move(hook);
+    }
 };
 
 } // namespace Luminumbra::Systems

@@ -19,6 +19,16 @@ FORBIDDEN = re.compile(
     r"\.(?:aac|flac|m4a|mp3|ogg|opus|wav|wma)$",
     re.IGNORECASE,
 )
+AUDIO_TREES = re.compile(r"(?:^|/)(?:\.banso|assets/audio|res/audio|vendor/steamworks|worlds/saves)(?:/|$)",
+                         re.IGNORECASE)
+AUDIO_FILE = re.compile(r"\.(?:aac|flac|m4a|mp3|ogg|opus|wav|wma)$", re.IGNORECASE)
+# The one place recordings may ship: the installed sounds pack (CC0 and public domain, pinned
+# by hash in config/game-asset-packs.json), directly under the archive root or under one
+# leading package directory. Audio anywhere else stays refused.
+SOUNDS_PACK_AUDIO = re.compile(
+    r"^(?:(?!game-assets/)[^/]+/)?game-assets/sounds/[0-9A-Za-z.-]+/(?:[^/]+/)*[^/]+$",
+    re.IGNORECASE,
+)
 REFERENCES_SEGMENT = re.compile(r"(?:^|/)references(?:/|$)", re.IGNORECASE)
 # The only tree allowed to contain a `references` segment: the shader scene
 # fixtures, directly under the archive root or under one leading package
@@ -32,7 +42,10 @@ SHADER_FIXTURE_REFERENCES = re.compile(
 def is_forbidden(name: str) -> bool:
     name = name.replace("\\", "/")
     if FORBIDDEN.search(name) is not None:
-        return True
+        # Recordings are allowed inside the sounds pack only, never in a banned tree.
+        if (AUDIO_TREES.search(name) is not None or AUDIO_FILE.search(name) is None
+                or SOUNDS_PACK_AUDIO.match(name) is None or ".." in name.split("/")):
+            return True
     fixture = SHADER_FIXTURE_REFERENCES.match(name)
     # Inside the allowed fixture tree, a further `references` segment is still banned.
     scanned = name[fixture.end():] if fixture else name
@@ -121,8 +134,10 @@ def wildlife_model_paths() -> tuple[str, ...]:
             raise ValueError(f"{WILDLIFE_TABLE}: species '{name}' names no coat")
     paths = [WILDLIFE_TABLE, WILDLIFE_POPULATION]
     for name, row in models.items():
-        for key in ("mesh", "idle_clip", "walk_clip", "albedo", "normal", "gait"):
+        for key in ("mesh", "idle_clip", "walk_clip", "albedo", "normal", "orm", "gait"):
             path = row.get(key)
+            if key == "orm" and path is None:
+                continue  # optional: without it the surface is plain
             if (not isinstance(path, str) or not path.startswith("data/") or
                     relative_path(path) is None):
                 raise ValueError(f"{WILDLIFE_TABLE}: model '{name}' has no usable '{key}'")
@@ -137,7 +152,7 @@ def relative_path(name: str) -> PurePosixPath | None:
     return PurePosixPath(portable)
 
 
-def manifest_paths(archive, member) -> list[PurePosixPath]:
+def manifest_paths(archive, member, release: bool = False) -> list[PurePosixPath]:
     # Only the manifest payload is read: at most 1 MiB, matching acquire.py.
     limit = 1024 * 1024
     if isinstance(archive, zipfile.ZipFile):
@@ -168,7 +183,11 @@ def manifest_paths(archive, member) -> list[PurePosixPath]:
     for pack_name, pack in manifest["packs"].items():
         if not isinstance(pack, dict) or not isinstance(pack.get("required"), bool):
             raise ValueError(f"pack {pack_name} must set required to true or false")
-        if not pack["required"]:
+        if not isinstance(pack.get("release", False), bool):
+            raise ValueError(f"pack {pack_name} must set release to true or false")
+        # A release package also carries the packs marked "release": the game runs without
+        # them, a shipped build does not.
+        if not pack["required"] and not (release and pack.get("release", False)):
             continue
         if not isinstance(pack.get("files"), list) or not pack["files"]:
             raise ValueError(f"invalid files in required pack {pack_name}")
@@ -182,7 +201,8 @@ def manifest_paths(archive, member) -> list[PurePosixPath]:
     return paths
 
 
-def runtime_layout_errors(members: list[tuple[str, str]], archive) -> list[str]:
+def runtime_layout_errors(members: list[tuple[str, str]], archive,
+                          release: bool = False) -> list[str]:
     # Work is bounded by archive metadata: one index, then executable depth times
     # sentinel count and path depth. Manifest work is bounded by its 1 MiB size;
     # no other member payloads, extraction, execution or host filesystem lookups.
@@ -242,7 +262,8 @@ def runtime_layout_errors(members: list[tuple[str, str]], archive) -> list[str]:
             lookup = PurePosixPath(manifest.as_posix().lower()) if windows else manifest
             try:
                 names_index = windows_original_names if windows else original_names
-                required.extend(manifest_paths(archive, archive_members[names_index[lookup]]))
+                required.extend(manifest_paths(archive, archive_members[names_index[lookup]],
+                                               release))
             except (OSError, EOFError, ValueError, KeyError, TypeError, RuntimeError, RecursionError,
                     tarfile.TarError, zipfile.BadZipFile) as error:
                 errors.append(f"{manifest}: invalid packaged asset manifest: {error}")
@@ -256,6 +277,9 @@ def runtime_layout_errors(members: list[tuple[str, str]], archive) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("archives", type=Path, nargs="+")
+    parser.add_argument("--release", action="store_true",
+                        help="Also require the packs marked \"release\" (sounds); "
+                             "the release workflows pass this")
     args = parser.parse_args()
     failed = False
     for archive in args.archives:
@@ -265,7 +289,7 @@ def main() -> int:
             layout_errors = [f"NUL in package entry: {name!r}"
                              for name, _ in members if "\x00" in name]
             if not layout_errors:
-                layout_errors = runtime_layout_errors(members, opened)
+                layout_errors = runtime_layout_errors(members, opened, args.release)
         offenders = [name for name, _ in members if is_forbidden(name)]
         if offenders:
             failed = True

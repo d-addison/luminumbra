@@ -29,11 +29,6 @@ _UI_VARIANTS = (
     "client library. A new support archive would also link the client's copies; "
     "retain the existing direct-source override and archive extraction order.",
 )
-_REFLECTION_VARIANTS = (
-    frozenset({"shader_reflection_test", "pilot_shader_reflection_test"}),
-    "The pilot is excluded from default builds without slangc and defines "
-    "PILOT_SHADER_REFLECT_DIR; the GL target defines LUMINUMBRA_TEST_ARTIFACT_DIR.",
-)
 _SERVER_RUNNER_VARIANTS = (
     frozenset({"runtime_world_visual_validation_test", "world_open_refusal_test"}),
     "Visual validation links the QA client and defines the test artifact root; "
@@ -46,10 +41,6 @@ ALLOWLIST = {
         frozenset({"graphics_preset_classifier_test", "hardware_info_test"}),
         "Hardware collection adds the fake SDK include path; the standalone "
         "classifier has no SDK override in its compiler arguments."),
-    "src/luminumbra_client/audio/AudioSpatialCluster.cpp": (
-        frozenset({"audio_occlusion_test", "audio_manager_test_support"}),
-        "The shared audio manager library inherits miniaudio's include path; "
-        "occlusion keeps the common-only header search path."),
     "src/luminumbra_client/ui/core/UIComponent.cpp": _UI_VARIANTS,
     "src/luminumbra_client/ui/core/UIStateManager.cpp": _UI_VARIANTS,
     "src/luminumbra_client/app/RegisterDeveloperWidgets.cpp": _DEVELOPER_VARIANTS,
@@ -57,19 +48,15 @@ ALLOWLIST = {
     "src/luminumbra_client/debug/DeveloperConsole.cpp": _DEVELOPER_VARIANTS,
     "src/luminumbra_client/debug/DeveloperLogSink.cpp": _DEVELOPER_VARIANTS,
     "src/luminumbra_client/debug/DeveloperWidgetRegistry.cpp": _DEVELOPER_VARIANTS,
-    "src/luminumbra_client/rendering/PassShaderLayouts.cpp": _REFLECTION_VARIANTS,
-    "src/luminumbra_client/rendering/ShaderReflection.cpp": _REFLECTION_VARIANTS,
-    "src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp": _REFLECTION_VARIANTS,
     "src/luminumbra_client/rendering/rhi/RhiBackend.cpp": (
         frozenset({"rhi_backend_test", "rhi_device_bringup_test"}),
-        "Device bringup is conditional on LUMINUMBRA_ENABLE_DILIGENT and inherits "
-        "Diligent backend definitions; the parser target has no backend dependency."),
+        "Both compile it without LUMINUMBRA_VULKAN_CLIENT, to test the refusal of a build "
+        "that has no Vulkan renderer. Device bringup also inherits Diligent definitions."),
     "src/luminumbra_common/core/FilesystemPath.cpp": (
         frozenset({"asset_import_test_support", "filesystem_path_test", "game_assets_test",
-                   "shader_reflection_test", "created_world_artifacts_test"}),
+                   "created_world_artifacts_test"}),
         "The shared importer pins FP and first-party policy; path defines LUMINUMBRA_SOURCE_ROOT; "
-        "assets inherits JSON definitions; reflection defines source/artifact roots "
-        "and inherits GL exports; created-world interception uses first-party "
+        "assets inherits JSON definitions; created-world interception uses first-party "
         "policy without those definitions. Keep interception isolated."),
     "src/luminumbra_common/world/FarVolumeMesher.cpp": (
         frozenset({"far_volume_mesher_test", "far_volume_facade_test"}),

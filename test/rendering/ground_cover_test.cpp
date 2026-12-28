@@ -6,8 +6,11 @@
 #include "../support/UniqueTempPath.h"
 #include "atlas_fixture.h"
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
 #include "luminumbra_common/world/Ecotope.h"
+#include "luminumbra_common/world/MarchingCubes.h"
+#include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "rendering/Camera.h"
 #include "rendering/FoliageGroundWork.h"
 #include "rendering/FoliageSurface.h"
@@ -21,6 +24,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -166,6 +170,30 @@ TEST(SpeciesPlacement, TheShorterVariantListRepeatsSoEveryPartAndShapeIsUsed) {
         EXPECT_EQ(cards % std::max(parts, shapes), 0u);
         EXPECT_GE(cards, std::max(parts, shapes));
     }
+}
+
+// A surface page rides above the seasonal ramp, so a kit without one keeps every old value.
+TEST(SpeciesPlacement, ACoverSurfacePageRidesAboveTheRampAndNoPageChangesNothing) {
+    using namespace Luminumbra::Rendering;
+    const auto atlas = Luminumbra::World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
+    ASSERT_TRUE(atlas.ok());
+    const auto doc = nlohmann::json::parse(std::ifstream(palette));
+    Luminumbra::Client::App::WorldContentKit kit;
+    auto& ids = kit.speciesVariants["fern"];
+    ids = {"fern", "fern_1"};
+    const auto plain = GroundCover::Compile(doc, &atlas, 123, std::nullopt, &kit);
+    kit.coverSlots = {{"fern_1", 3}};
+    const auto paged = GroundCover::Compile(doc, &atlas, 123, std::nullopt, &kit);
+    ASSERT_EQ(plain.cards.size(), paged.cards.size());
+    std::size_t withPage = 0;
+    for (std::size_t i = 0; i < plain.cards.size(); ++i) {
+        const auto expected =
+            plain.cards[i].rampIndex + (plain.cards[i].part == "fern_1" ? 3072 : 0);
+        EXPECT_EQ(paged.cards[i].rampIndex, expected) << i;
+        withPage += paged.cards[i].rampIndex != plain.cards[i].rampIndex;
+        EXPECT_LE(plain.cards[i].rampIndex, 256.0f); // Old values keep the old range.
+    }
+    EXPECT_GT(withPage, 0u);
 }
 
 class GroundCoverTest : public FoliageRebuildTest {
@@ -451,6 +479,310 @@ TEST(GroundCoverTable, OneCandidateStreamMixesKitPartsWithoutAChunkDensityStep) 
             EXPECT_LT(scrub[i], counts[i]);
         }
     }
+}
+
+TEST(FoliageColumns, AnalyticQueryRejectsAShallowRiverAboveSeaLevel) {
+    using namespace Luminumbra::Rendering;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = false;
+    params.base_amplitude = params.peaks_amplitude = 0.0f;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.height_offset = 10.0f;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    params.river_max_carve = 1.0f;
+    params.river_depth = 0.1f;
+    for (const bool wet : {false, true}) {
+        params.rivers_enabled = wet;
+        Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+        FoliageScatterContext context{&world};
+        const auto sample = FoliageSurfaceQuery(&context, 0.5f, 0.5f);
+        ASSERT_GT(sample.height, Luminumbra::SEA_LEVEL);
+        const auto column = FoliageScatterColumn(world, {0, 0, 0});
+        ASSERT_TRUE(column);
+        if (wet) {
+            const float depth = world.WaterLevelAt(0.5f, 0.5f) - sample.height;
+            ASSERT_GT(depth, 0.0f);
+            ASSERT_LE(depth, 0.15f);
+            ASSERT_TRUE(column->water);
+            EXPECT_GE(column->water->at(0.5f / kColumnExtent, 0.5f / kColumnExtent),
+                      world.WaterLevelAt(0.5f, 0.5f));
+        } else {
+            EXPECT_FALSE(column->water);
+        }
+        EXPECT_EQ(sample.valid, !wet);
+        if (wet) {
+            // Resident water takes precedence even if the grid is now dry and
+            // the query lands in a different vertical slab from the owner.
+            auto live = std::make_shared<Luminumbra::Chunk>(glm::ivec3(0, 1, 0));
+            live->set_state(Luminumbra::ChunkState::Ready);
+            live->current_water_resolution.store(16);
+            live->water_level_data.assign(256, sample.height);
+            live->water_depth_mm.assign(256, 0);
+            live->has_water_sim.store(true);
+            ASSERT_TRUE(world.adopt_streamed_chunk(live));
+            EXPECT_TRUE(FoliageSurfaceQuery(&context, 0.5f, 0.5f).valid);
+            live->water_depth_mm.front() = 300;
+            live->water_level_data.front() += .3f;
+            live->mark_water_state_dirty();
+            EXPECT_FALSE(FoliageSurfaceQuery(&context, 0.5f, 0.5f).valid);
+        }
+    }
+}
+
+TEST(FoliageColumns, ChangingTheNeighbouringRiverRefreshesOnlyTheBank) {
+    using namespace Luminumbra;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.rivers_enabled = true;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    const auto make = [&](int x) {
+        auto chunk = std::make_shared<Chunk>(IVec3(x, 0, 0));
+        chunk->set_state(ChunkState::Ready);
+        chunk->current_water_resolution.store(16);
+        chunk->water_level_data.assign(256, 8.f);
+        chunk->water_depth_mm.assign(256, 0);
+        chunk->has_water_sim.store(true);
+        EXPECT_TRUE(world.adopt_streamed_chunk(chunk));
+        return chunk;
+    };
+    const auto bank = make(0);
+    const auto river = make(1);
+    const auto revision = bank->water_revision();
+    Rendering::FoliageWaterStamp stamp;
+    Column column;
+    const auto refresh = [&] {
+        stamp.refresh(world, bank.get(), column);
+    };
+    refresh();
+    EXPECT_FALSE(column.water);
+    const auto raise = [&](float level) {
+        river->water_level_data.front() = level;
+        river->water_depth_mm.front() = 500;
+        river->mark_water_state_dirty();
+        world.invalidate_column_water_mesh(*river);
+        refresh();
+    };
+    raise(8.25f);
+    ASSERT_TRUE(column.water);
+    EXPECT_FLOAT_EQ(column.water->at(.99f, .01f), 8.25f);
+    EXPECT_FLOAT_EQ(column.water->at(.90f, .01f), SEA_LEVEL);
+    const auto mask = column.water;
+    raise(8.25f);
+    EXPECT_EQ(column.water, mask);
+    raise(8.26f);
+    EXPECT_FALSE(column.water);
+    EXPECT_EQ(bank->water_revision(), revision);
+}
+
+TEST(FoliageColumns, ResidentLevelsWithoutDepthUseTheMeshTerrainFallback) {
+    using namespace Luminumbra;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.rivers_enabled = params.lakes_enabled = false;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    auto lake = std::make_shared<Chunk>(IVec3(0));
+    lake->set_state(ChunkState::Ready);
+    lake->current_water_resolution.store(8);
+    lake->water_level_data.assign(64, 1000.f);
+    lake->has_water_sim.store(true);
+    ASSERT_TRUE(world.adopt_streamed_chunk(lake));
+    Rendering::FoliageWaterStamp stamp;
+    Column column;
+    stamp.refresh(world, lake.get(), column);
+    ASSERT_TRUE(column.water);
+    EXPECT_FLOAT_EQ(column.water->at(.5f, .5f), 1000);
+    // A completed dry depth grid now overrides the legacy estimate.
+    lake->water_depth_mm.assign(64, 0);
+    stamp.refresh(world, lake.get(), column);
+    EXPECT_FALSE(column.water);
+}
+
+TEST(FoliageColumns, CacheYieldsUnderAdmissionRetainsEntriesAndPublishesOnlyCompleteSets) {
+    using namespace Luminumbra;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = params.rivers_enabled = params.lakes_enabled = false;
+    params.base_amplitude = params.peaks_amplitude = 0;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.height_offset = 8;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    std::vector<std::shared_ptr<Chunk>> owned;
+    std::vector<Chunk*> chunks;
+    for (int x = 0; x < 5; ++x) {
+        auto chunk = std::make_shared<Chunk>(IVec3(x, 0, 0));
+        chunk->set_state(ChunkState::Ready);
+        chunk->current_water_resolution.store(8);
+        chunk->water_level_data.assign(64, 8.f);
+        chunk->water_depth_mm.assign(64, 0);
+        chunk->has_water_sim.store(true);
+        ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+        owned.push_back(chunk);
+        chunks.push_back(chunk.get());
+    }
+
+    Rendering::FoliageColumnCache cache;
+    std::span<Chunk* const> first_four(chunks.data(), 4);
+    int charges = 0;
+    const auto limited = [&](int budget) {
+        return [&, budget, used = 0]() mutable {
+            ++charges;
+            if (used >= budget)
+                return false;
+            ++used;
+            return true;
+        };
+    };
+
+    const auto& partial = cache.update(world, first_four, limited(2));
+    EXPECT_FALSE(cache.complete());
+    EXPECT_TRUE(partial.empty());
+    EXPECT_EQ(charges, 3); // Two accepted misses, then the third denied before sampling.
+
+    const auto& published = cache.update(world, first_four, limited(2));
+    EXPECT_TRUE(cache.complete());
+    EXPECT_EQ(charges, 5); // Previously completed columns were retained without re-charging.
+    ASSERT_EQ(published.size(), 4u);
+    for (int x = 0; x < 4; ++x)
+        EXPECT_EQ(published[static_cast<std::size_t>(x)].chunk_xz, glm::ivec2(x, 0));
+
+    // With all four cached and water stamps current, zero budget still completes immediately.
+    const auto& cached = cache.update(world, first_four, limited(0));
+    EXPECT_TRUE(cache.complete());
+    EXPECT_EQ(charges, 5);
+    EXPECT_EQ(cached.size(), 4u);
+
+    // Yielding on a new fifth column keeps the previous complete four-column snapshot intact.
+    const auto& retained = cache.update(world, chunks, limited(0));
+    EXPECT_FALSE(cache.complete());
+    EXPECT_EQ(charges, 6);
+    EXPECT_EQ(retained.size(), 4u);
+
+    const auto& finished = cache.update(world, chunks, limited(1));
+    EXPECT_TRUE(cache.complete());
+    EXPECT_EQ(charges, 7);
+    EXPECT_EQ(finished.size(), 5u);
+}
+
+TEST(FoliageColumns, BookkeepingAndFluxOnlyWaterMutationsDoNotRebuildWaterSheet) {
+    using namespace Luminumbra;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = params.rivers_enabled = params.lakes_enabled = false;
+    params.base_amplitude = params.peaks_amplitude = 0;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.height_offset = 8;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    const auto make_wet = [&](int x) {
+        auto chunk = std::make_shared<Chunk>(IVec3(x, 0, 0));
+        chunk->set_state(ChunkState::Ready);
+        chunk->current_water_resolution.store(8);
+        chunk->water_bed_mm.assign(64, 8000);
+        chunk->water_depth_mm.assign(64, 500);
+        chunk->water_level_data.assign(64, 8.5f);
+        chunk->water_flow_data.assign(64, Vec2(0.f));
+        chunk->water_sim_terrain_height.assign(64, 8.f);
+        chunk->water_edge_flux.assign(128, 0);
+        chunk->has_water_sim.store(true);
+        chunk->set_water_authority();
+        EXPECT_TRUE(world.adopt_streamed_chunk(chunk));
+        return chunk;
+    };
+    const auto left = make_wet(0);
+    const auto right = make_wet(1);
+    std::array<Chunk*, 2> owners{left.get(), right.get()};
+
+    // Deferring water sheets outside consumer range incurs zero captures until needed.
+    Rendering::FoliageColumnCache cache;
+    const auto& deferred = cache.update(world, owners, {}, [](const auto&) { return false; });
+    ASSERT_EQ(deferred.size(), 2u);
+    EXPECT_EQ(cache.water_rebuilds(), 0u);
+    EXPECT_FALSE(deferred.front().water);
+    EXPECT_FALSE(deferred.back().water);
+
+    // Enabling only column 0 builds solely column 0's water sheet.
+    const auto& near_only =
+        cache.update(world, owners, {}, [](const auto& col) { return col.chunk_xz.x == 0; });
+    EXPECT_EQ(cache.water_rebuilds(), 1u);
+    ASSERT_TRUE(near_only.front().water);
+    EXPECT_FALSE(near_only.back().water);
+    const auto sheet = near_only.front().water;
+
+    // Sleep/calm bookkeeping bumps durable water_revision without bumping geometry revision.
+    const auto rev_before = left->water_revision();
+    const auto geom_before = left->water_geometry_revision();
+    left->mark_water_state_dirty(false);
+    EXPECT_GT(left->water_revision(), rev_before);
+    EXPECT_EQ(left->water_geometry_revision(), geom_before);
+
+    // Flux-only seam decay (equal surface levels, q == 0) likewise preserves geometry revision.
+    left->water_edge_flux[2 * 7] = 12;
+    const auto rev_before_flux = left->water_revision();
+    const auto face = Systems::WaterKernels::StepSharedFace(
+        *left, *right, true, Systems::WaterKernels::OverflowPolicy::Refuse);
+    ASSERT_TRUE(face.applied);
+    EXPECT_EQ(left->water_edge_flux[2 * 7], 0);
+    EXPECT_GT(left->water_revision(), rev_before_flux);
+    EXPECT_EQ(left->water_geometry_revision(), geom_before);
+
+    // Neither durable-only mutation triggers a water sheet rebuild.
+    cache.update(world, owners, {}, [](const auto& col) { return col.chunk_xz.x == 0; });
+    EXPECT_EQ(cache.water_rebuilds(), 1u);
+    EXPECT_EQ(near_only.front().water, sheet);
+
+    // Direct WaterSystem calm sleep tick bumps water_revision on authoritative chunks only.
+    Systems::WaterSystem water(nullptr, &world);
+    water.SetSimResolution(8);
+    water.SetHydrology(true, 0, 0);
+    std::unordered_map<ChunkID, std::shared_ptr<Chunk>> active{{left->get_id(), left},
+                                                               {right->get_id(), right}};
+    entt::registry registry;
+    const auto rev_before_tick = left->water_revision();
+    water.update(registry, active);
+    EXPECT_GT(left->water_revision(), rev_before_tick);
+    EXPECT_EQ(left->water_geometry_revision(), geom_before);
+    cache.update(world, owners, {}, [](const auto& col) { return col.chunk_xz.x == 0; });
+    EXPECT_EQ(cache.water_rebuilds(), 1u);
+
+    // An actual geometry change bumps geometry revision and refreshes the sheet once.
+    left->water_depth_mm.assign(64, 800);
+    left->water_level_data.assign(64, 8.8f);
+    left->mark_water_state_dirty();
+    EXPECT_GT(left->water_geometry_revision(), geom_before);
+    cache.update(world, owners, {}, [](const auto& col) { return col.chunk_xz.x == 0; });
+    EXPECT_EQ(cache.water_rebuilds(), 2u);
+    ASSERT_TRUE(near_only.front().water);
+    EXPECT_FLOAT_EQ(near_only.front().water->at(.5f, .5f), 8.8f);
+}
+
+// A plain at exactly 32 m lost its grass in whole chunks because its columns
+// were given to the empty chunk above the border.
+TEST(FoliageColumns, GroundOnAChunkBorderBelongsToTheChunkThatHoldsItsMesh) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = false;
+    params.base_amplitude = 0;
+    params.peaks_amplitude = 0;
+    params.height_offset = static_cast<float>(Luminumbra::CHUNK_SIZE_Y);
+    Luminumbra::JobSystem jobs;
+    jobs.startup();
+    {
+        Luminumbra::Systems::SHIELD_WorldSystem world(&jobs, nullptr, params, 17);
+        ASSERT_EQ(world.GetTerrainHeightAt(8, 8), static_cast<float>(Luminumbra::CHUNK_SIZE_Y));
+        world.debug_set_streaming_radius_cap(1);
+        entt::registry registry;
+        for (int frame = 0; frame < 48; ++frame) {
+            world.update(registry, Luminumbra::Vec3(8, 34, 8), nullptr);
+            world.wait_for_streaming_jobs();
+        }
+        std::set<int> meshed, planted;
+        for (const auto* chunk : world.get_renderable_chunks()) {
+            const auto coords = chunk->get_coords();
+            if (coords.x == 0 && coords.z == 0 && !chunk->mesh_indices.empty())
+                meshed.insert(coords.y);
+        }
+        for (int y = -1; y <= 2; ++y)
+            if (Luminumbra::Rendering::FoliageScatterColumn(world, {0, y, 0}))
+                planted.insert(y);
+        EXPECT_EQ(planted.size(), 1u) << "one chunk plants a column";
+        EXPECT_EQ(planted, meshed);
+    }
+    jobs.shutdown();
 }
 
 TEST_F(GroundCoverTest, BlendedBuffersRespectSpawnClearanceAndInvalidateOnClimateChanges) {
@@ -803,6 +1135,123 @@ TEST_F(GroundCoverTest, CompletionOrderAndEvictionPreserveOtherSignedColumnsAndR
     }
 }
 
+TEST_F(GroundCoverTest, DenseHighRingFallsOffByRootDistanceWithoutClippingTheLastColumns) {
+    const glm::vec3 eye{8, 12, 8};
+    std::vector<Column> tiles;
+    for (int z = -7; z <= 7; ++z)
+        for (int x = -7; x <= 7; ++x)
+            tiles.push_back(Tile(x, z, 7, 0.84f));
+
+    std::vector<Record> reference;
+    for (const bool gpu : {false, true}) {
+        SCOPED_TRACE(gpu);
+        ScopedPass scope;
+        auto& pass = scope.pass();
+        ASSERT_NO_FATAL_FAILURE(Start(pass, gpu));
+        pass.set_density_scale(1.2f);
+        pass.set_fade_distances(55, 115);
+        for (const auto& tile : tiles)
+            Flat(pass, tile);
+        Rebuild(pass, tiles, 1, eye, FoliagePass::Preparation::Complete);
+        const auto counts = Observe(pass);
+        ASSERT_EQ(counts.gpu, gpu);
+        const auto records = Records(pass, gpu);
+        ASSERT_GT(records.size(), 100000u);
+        ASSERT_LE(records.size(), FoliagePass::kMaxInstances);
+        if (gpu) {
+            // Inspect every uploaded maximum, including partly visible columns.
+            const auto n = counts.candidate_slots / FoliagePass::kMaxCandidatesPerChunk;
+            ASSERT_GT(n, 0u);
+            ASSERT_LE(n, tiles.size());
+            std::vector<std::array<std::uint32_t, 8>> params(static_cast<std::size_t>(n));
+            glGetNamedBufferSubData(Binding(0),
+                                    0,
+                                    static_cast<GLsizeiptr>(params.size() * sizeof(params.front())),
+                                    params.data());
+            std::size_t reserved = 0;
+            for (const auto& words : params) {
+                const auto limit = words[3] & 0xffffu;
+                EXPECT_GE(limit, 320u);
+                EXPECT_LE(limit, FoliagePass::kMaxCandidatesPerChunk);
+                reserved += limit;
+            }
+            EXPECT_LE(reserved, FoliagePass::kMaxInstances);
+            // The prefix writes the uncapped sum before the indirect draw command.
+            std::uint32_t accepted = 0;
+            glGetNamedBufferSubData(Binding(3), 0, sizeof(accepted), &accepted);
+            EXPECT_EQ(accepted, records.size());
+            ExpectSame(reference, records);
+        } else {
+            reference = records;
+        }
+
+        const auto count = [&](int x, int z) {
+            const auto inside = [x, z](const Record& r) {
+                return std::floor(r.pos[0] / kColumnExtent) == static_cast<float>(x) &&
+                       std::floor(r.pos[2] / kColumnExtent) == static_cast<float>(z);
+            };
+            return static_cast<double>(std::count_if(records.begin(), records.end(), inside));
+        };
+        // Equal radii on an axis and a 3-4-5 diagonal used to differ twofold.
+        const double axial = count(5, 0);
+        ASSERT_GT(axial, 400);
+        EXPECT_NEAR(count(3, 4), axial, 0.1 * axial);
+        EXPECT_NEAR(count(-5, 0), axial, 0.1 * axial);
+        EXPECT_LT(count(4, 4), 0.7 * count(4, 0));
+        EXPECT_GT(count(-7, 0), 0);
+        EXPECT_GT(count(7, 0), 0);
+
+        // Pool four short strips either side of the same 16 m column edge.
+        // A uniform quota per column would still leave a visible jump here.
+        int inner = 0, outer = 0;
+        for (const auto& r : records) {
+            const float dx = std::abs(r.pos[0] - eye.x);
+            const float dz = std::abs(r.pos[2] - eye.z);
+            const float d = std::max(dx, dz);
+            if (std::min(dx, dz) < 8 && d >= 52 && d < 60)
+                ++(d < 56 ? inner : outer);
+        }
+        ASSERT_GT(outer, 500);
+        EXPECT_NEAR(static_cast<double>(inner) / outer, 1.09, 0.16);
+    }
+}
+
+TEST_F(GroundCoverTest, ClearingOneBankDoesNotReseedTheDryHalfOfAThinnedColumn) {
+    const glm::vec3 eye{8, 12, 8};
+    for (const bool gpu : {false, true}) {
+        SCOPED_TRACE(gpu);
+        ScopedPass scope;
+        auto& pass = scope.pass();
+        ASSERT_NO_FATAL_FAILURE(Start(pass, gpu));
+        pass.set_fade_distances(55, 115);
+        auto tile = Tile(5, 0, 7, 0.84f);
+        Flat(pass, tile);
+        Rebuild(pass, {tile}, 1, eye);
+        auto expected = Records(pass, gpu);
+        ASSERT_GT(expected.size(), 400u);
+        ASSERT_LT(expected.size(), FoliagePass::kMaxCandidatesPerChunk / 2);
+
+        // Ground is at 8 m. A sheet over the first eight metres extends
+        // through the ninth metre, leaving the other seven untouched.
+        using namespace Luminumbra;
+        Systems::SHIELD_WorldSystem world(
+            nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 777);
+        Chunk source(IVec3(5, 0, 0));
+        source.has_water_sim.store(true);
+        source.current_water_resolution.store(16);
+        source.water_level_data.assign(256, 8.05f);
+        source.water_depth_mm.resize(256);
+        for (std::size_t i = 0; i < source.water_depth_mm.size(); ++i)
+            source.water_depth_mm[i] = i % 16 < 9 ? 100 : 0;
+        tile.set_water(World::MarchingCubes::CaptureWaterSurface(world, source));
+        const auto removed = std::erase_if(expected, [](const Record& r) { return r.pos[0] < 89; });
+        ASSERT_GT(removed, 0u);
+        ASSERT_FALSE(expected.empty());
+        Rebuild(pass, {tile}, 2, eye);
+        ExpectSame(expected, Records(pass, gpu));
+    }
+}
+
 TEST_F(GroundCoverTest, SaturatedRingRespectsHardBudgetsAndDoesNotBackfillEvictions) {
     EXPECT_EQ(FoliagePass::kMaxInstances, 262144u);
     EXPECT_EQ(FoliagePass::kMaxCandidatesPerChunk, 8192u);
@@ -982,5 +1431,80 @@ TEST_F(GroundCoverTest, ReloadAppliesBothVariantWeightsAndSeedToCachedSurfaces) 
     ASSERT_NO_FATAL_FAILURE(rebuild(palette, 424242, 4));
     ExpectSame(original, cpu.pass().instances());
 }
+
+// #2960: a column's plant kinds came from the biome at its centre, so they switched along straight
+// chunk borders. With the shipped table the last two metres of one column and the first two of the
+// next grow nearly the same mix, wherever two biomes meet.
+TEST(GroundCoverTable, ShippedBiomesMixPlantKindsAcrossChunkBorders) {
+    const auto preset = Luminumbra::world::LoadTerrainPreset(
+        root / "worlds/atlas/presets/temperate_forest.json", root / "data");
+    ASSERT_TRUE(preset.ok);
+    const Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, preset.params, 424242);
+    const auto table =
+        GroundCover::Compile(Json::parse(ReadAtlasFile(palette)), &world.biome_table(), 424242, {});
+    constexpr int kExtent = Luminumbra::CHUNK_SIZE_X;
+    constexpr float kStrip = 2.0f;
+    using Mix = std::map<std::string, int>;
+    std::map<std::pair<int, int>, std::array<Mix, 2>> borders;
+    const auto grow = [&](int cx, int cz, float lo, Mix& mix) {
+        const auto at = [&](int c) {
+            return (static_cast<float>(c) + 0.5f) * kExtent;
+        };
+        const float height = world.GetTerrainHeightAt(at(cx), at(cz));
+        const int cy = static_cast<int>(std::ceil(height / Luminumbra::CHUNK_SIZE_Y)) - 1;
+        const auto tile = Luminumbra::Rendering::FoliageScatterColumn(world, {cx, cy, cz});
+        ASSERT_TRUE(tile);
+        if (!tile)
+            return;
+        const FoliagePlacement placement(*tile, &table, 1);
+        for (std::uint32_t i = 0; i < placement.count; ++i) {
+            const auto hit = placement.sample(*tile, i, [](float, float) {
+                return Luminumbra::Rendering::FoliageGroundSample{8, 0, 1, true};
+            });
+            if (hit.w > 0 && hit.x >= lo && hit.x < lo + kStrip)
+                ++mix[table.cards.at(FoliagePlacement::card_index(hit.w)).part];
+        }
+    };
+    for (int cz = -32; cz < 32; ++cz)
+        for (int cx = -32; cx < 32; ++cx) {
+            const auto biome = [&](int c) {
+                return static_cast<int>(world.BiomeIdAt((static_cast<float>(c) + 0.5f) * kExtent,
+                                                        (static_cast<float>(cz) + 0.5f) * kExtent));
+            };
+            const int left = biome(cx), right = biome(cx + 1);
+            if (left == right)
+                continue;
+            const auto border = static_cast<float>((cx + 1) * kExtent);
+            auto& mixes = borders[{left, right}];
+            ASSERT_NO_FATAL_FAILURE(grow(cx, cz, border - kStrip, mixes[0]));
+            ASSERT_NO_FATAL_FAILURE(grow(cx + 1, cz, border, mixes[1]));
+        }
+    int compared = 0;
+    for (const auto& [biomes, mixes] : borders) {
+        std::array<int, 2> totals{};
+        std::set<std::string> kinds;
+        for (std::size_t side = 0; side < 2; ++side)
+            for (const auto& [kind, count] : mixes[side])
+                totals[side] += count, kinds.insert(kind);
+        if (std::min(totals[0], totals[1]) < 400)
+            continue;
+        ++compared;
+        double moved = 0;
+        for (const auto& kind : kinds) {
+            const auto share = [&](std::size_t side) {
+                const auto found = mixes[side].find(kind);
+                return found == mixes[side].end()
+                           ? 0.0
+                           : static_cast<double>(found->second) / totals[side];
+            };
+            moved += 0.5 * std::abs(share(0) - share(1));
+        }
+        std::cout << "biomes " << biomes.first << " | " << biomes.second << ": " << totals[0]
+                  << " and " << totals[1] << " plants, " << moved << " of the mix changes\n";
+        EXPECT_LT(moved, 0.2) << "biomes " << biomes.first << " and " << biomes.second;
+    }
+    EXPECT_GT(compared, 2);
+}
+
 } // namespace
 } // namespace FoliageTest

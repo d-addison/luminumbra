@@ -1,16 +1,10 @@
 #pragma once
 
+#include "app/ProfileFlight.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/world/GameSession.h"
 
 namespace Luminumbra::Client {
-
-inline bool SessionPersistenceAllowed(bool capture_active,
-                                      int exit_code,
-                                      bool scenario_failed,
-                                      bool content_refused) {
-    return !capture_active || (exit_code == 0 && !scenario_failed && !content_refused);
-}
 
 // Keep the frame's fault decision independent of GLFW so headless hosts can
 // exercise the same quit request. The caller owns the window and shutdown loop.
@@ -28,7 +22,7 @@ void PollSessionFault(world::GameSession& session, RequestQuit request_quit) {
 inline bool SaveSessionWhenDue(world::GameSession* session, bool persistence_allowed) {
     return persistence_allowed && session &&
            (session->PersistenceSaveRequested() || session->PersistenceAutosaveDue()) &&
-           session->SaveWorldState();
+           !session->AutosaveDeferred() && session->SaveWorldState();
 }
 
 // The client drains world readers before calling this and clears the world
@@ -44,6 +38,8 @@ void SaveSessionOnExit(world::GameSession* session,
         update_spawn();
         if (session->SaveWorld())
             mark_saved();
+        else if (!session->GetWorldSaveDir().empty())
+            LUMINUMBRA_CORE_ERROR("The world could not be saved on exit; its last save stands");
     }
 }
 

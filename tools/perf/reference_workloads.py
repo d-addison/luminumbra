@@ -35,12 +35,12 @@ SCHEMA = "luminumbra.reference_workloads.v1"
 PLAN_SCHEMA = "luminumbra.reference_workload_plan.v1"
 DEFAULT_MANIFEST = HERE / "qualification" / "reference-workloads.v1.json"
 DEFAULT_SCHEMA = REPO_ROOT / "docs" / "schemas" / "reference-workloads.v1.schema.json"
-PINNED_DIGEST = "b44381a9638609a9dca0057b3c09fd468870800ab2c978c26ba2f12090dd8a83"
+PINNED_DIGEST = "75281d0c96bc041b8f3f583d093c50334b8a3d9625741da32b699309191a79c2"
 
 MAX_MANIFEST_BYTES = 1024 * 1024
 IMPLIED_SEED = 424242
 PRESET_REVISION = 9
-GRAPHICS_PRESET_REVISION = 5
+GRAPHICS_PRESET_REVISION = 6
 SETTINGS_SCHEMA_VERSION = 2
 OVERDRAW_DIAGNOSTIC_VIEW_MODE = 37
 CLIENT_BINARY = "luminumbra_client_app" + (".exe" if os.name == "nt" else "")

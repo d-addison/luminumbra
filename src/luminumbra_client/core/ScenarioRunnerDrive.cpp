@@ -496,7 +496,7 @@ bool ScenarioRunnerImpl::onPreRenderFoliage() {
         foliage->set_wind(glm::vec2(phase == 2 ? FoliageVisualProfile::windy_input : 0.0f, 0.0f));
         foliage->set_evidence_frame(scenario_frame_count + 1, phase);
         // Build the per-chunk scatter inputs from the visible chunks.
-        Luminumbra::Client::ScenarioHarness::FoliageScatterContext ctx{world_system};
+        Luminumbra::Client::ScenarioHarness::FoliageScatterContext ctx{world_system, true};
         std::vector<Luminumbra::Rendering::FoliagePass::ChunkScatter> chunk_scatter;
         const auto& renderable = world_system->get_renderable_chunks();
         chunk_scatter.reserve(renderable.size());
@@ -993,12 +993,12 @@ bool ScenarioRunnerImpl::driveSkinnedMeshVisual(float deltaTime) {
             wildlife_human =
                 wildlife_animal + toLand * 7.0f + side * 6.0f; // further inland + aside
             wildlife_human.y = terr(wildlife_human.x, wildlife_human.z);
-            reg.get<Luminumbra::Components::TransformComponent>(
-                   skinned_mesh_visual_target.all_entities[0])
-                .position = wildlife_animal;
-            reg.get<Luminumbra::Components::TransformComponent>(
-                   skinned_mesh_visual_target.all_entities[1])
-                .position = wildlife_human;
+            reg.patch<Luminumbra::Components::TransformComponent>(
+                skinned_mesh_visual_target.all_entities[0],
+                [&](auto& transform) { transform.position = wildlife_animal; });
+            reg.patch<Luminumbra::Components::TransformComponent>(
+                skinned_mesh_visual_target.all_entities[1],
+                [&](auto& transform) { transform.position = wildlife_human; });
             // Arrow prop (a small glowing bloom mesh), parked out of view until fired.
             wildlife_arrow_entity = reg.create();
             reg.emplace<Luminumbra::Components::TransformComponent>(wildlife_arrow_entity)
@@ -1057,8 +1057,8 @@ bool ScenarioRunnerImpl::driveSkinnedMeshVisual(float deltaTime) {
                  ++i) {
                 const auto ent = skinned_mesh_visual_target.all_entities[i];
                 if (reg.valid(ent) && reg.all_of<Luminumbra::Components::TransformComponent>(ent)) {
-                    reg.get<Luminumbra::Components::TransformComponent>(ent).position =
-                        positions[i];
+                    reg.patch<Luminumbra::Components::TransformComponent>(
+                        ent, [&](auto& transform) { transform.position = positions[i]; });
                     applied_remote_pose = true;
                 }
             }

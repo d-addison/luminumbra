@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 using namespace Luminumbra::world;
@@ -27,11 +28,11 @@ GroundObject MakeObject(std::uint64_t id, std::int64_t x = 0, std::int64_t z = 0
 std::string ObjectJson(std::uint64_t id) {
     return "{\"id\":" + std::to_string(id) +
            ",\"type\":1,\"x_mm\":0,\"y_mm\":0,\"z_mm\":0,\"spawn_tick\":0,\"active_age\":0,"
-           "\"despawn_after\":0,\"payload\":0,\"flags\":0}";
+           "\"despawn_after\":0,\"payload\":0,\"condition\":100,\"made_tick\":0,\"flags\":0}";
 }
 
 std::string FileJson(const std::string& objects) {
-    return std::string("{\"schema\":\"luminumbra.ground_objects.v1\",\"objects\":[") + objects +
+    return std::string("{\"schema\":\"luminumbra.ground_objects.v2\",\"objects\":[") + objects +
            "]}\n";
 }
 
@@ -85,8 +86,10 @@ TEST(GroundObjectStoreTest, ValidRejectsBadFields) {
     EXPECT_FALSE(GroundObjectStore::valid(object));
 
     object = MakeObject(1);
-    object.flags = 2;
+    object.flags = 4;
     EXPECT_FALSE(GroundObjectStore::valid(object));
+    object.flags = GroundObject::kHeld;
+    EXPECT_TRUE(GroundObjectStore::valid(object));
     object.flags = 1;
     EXPECT_TRUE(GroundObjectStore::valid(object));
 
@@ -315,6 +318,128 @@ TEST(GroundObjectStoreTest, SerializeParseRoundTrip) {
     EXPECT_EQ(parsed.serialize(), bytes);
 }
 
+TEST(GroundObjectStoreTest, ItemStateIsSavedHashedAndChecked) {
+    auto tool = MakeObject(1);
+    auto batch = MakeObject(2);
+    batch.spawn_tick = 5'000'000'000;
+    GroundObjectStore original;
+    ASSERT_TRUE(original.insert(tool));
+    ASSERT_TRUE(original.insert(batch));
+    tool.state.condition = 42;
+    batch.state.made_tick = batch.spawn_tick - 10;
+    GroundObjectStore changed;
+    ASSERT_TRUE(changed.insert(tool));
+    ASSERT_TRUE(changed.insert(batch));
+    EXPECT_NE(original.canonical_bytes(), changed.canonical_bytes());
+    EXPECT_NE(original.region_bytes({0, 0}), changed.region_bytes({0, 0}));
+
+    GroundObjectStore restored;
+    std::string error;
+    ASSERT_TRUE(GroundObjectStore::parse(changed.serialize(), 3, restored, error)) << error;
+    EXPECT_EQ(restored.objects(), changed.objects());
+    const auto bytes = FileJson(ObjectJson(1));
+    EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"condition\":100", "\"condition\":101")));
+    EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"made_tick\":0", "\"made_tick\":1")));
+    const auto old = Replace(bytes, "\"condition\":100,\"made_tick\":0,", "");
+    EXPECT_TRUE(RefusedUntouched(Replace(old, "objects.v2", "objects.v1")));
+}
+
+TEST(GroundObjectStoreTest, SerialsAndCellChargeSurviveSaveAndOnlyOrdinaryItemsKeepTheirBytes) {
+    auto tool = MakeObject(1);
+    tool.state.condition = 70;
+    tool.state.tool_serial = 11;
+    tool.state.cell = {
+        .serial = 12, .charge = 43, .progress = 7, .damaged = 0, .last_turn_plus_one = 900};
+    auto loose = MakeObject(2, kRegion);
+    loose.state.cell = {
+        .serial = 13, .charge = 0, .progress = 0, .damaged = 1, .last_turn_plus_one = 0};
+    const auto ordinary = MakeObject(3, 2 * kRegion);
+    GroundObjectStore store;
+    ASSERT_TRUE(store.insert(tool));
+    ASSERT_TRUE(store.insert(loose));
+    ASSERT_TRUE(store.insert(ordinary));
+
+    GroundObjectStore restored;
+    std::string error;
+    ASSERT_TRUE(GroundObjectStore::parse(store.serialize(), 4, restored, error)) << error;
+    EXPECT_EQ(restored.objects(), store.objects());
+    EXPECT_EQ(restored.serialize(), store.serialize());
+    EXPECT_EQ(restored.canonical_bytes(), store.canonical_bytes());
+
+    // The spelling of an ordinary object is the one it had before cells existed.
+    GroundObjectStore plain;
+    ASSERT_TRUE(plain.insert(ordinary));
+    EXPECT_NE(plain.serialize().find("\"flags\":0}"), std::string::npos);
+    EXPECT_EQ(plain.serialize().find("cell_"), std::string::npos);
+
+    // A one-unit charge change is a different world, in the file and in the hash text.
+    auto charged = tool;
+    ++charged.state.cell.charge;
+    GroundObjectStore other;
+    ASSERT_TRUE(other.insert(charged));
+    ASSERT_TRUE(other.insert(loose));
+    ASSERT_TRUE(other.insert(ordinary));
+    EXPECT_NE(other.canonical_bytes(), store.canonical_bytes());
+    EXPECT_NE(other.region_bytes({0, 0}), store.region_bytes({0, 0}));
+    EXPECT_EQ(other.region_bytes({1, 0}), store.region_bytes({1, 0}));
+    auto swapped = tool;
+    swapped.state.tool_serial = 14;
+    GroundObjectStore renumbered;
+    ASSERT_TRUE(renumbered.insert(swapped));
+    ASSERT_TRUE(renumbered.insert(loose));
+    ASSERT_TRUE(renumbered.insert(ordinary));
+    EXPECT_NE(renumbered.canonical_bytes(), store.canonical_bytes());
+}
+
+TEST(GroundObjectStoreTest, CorruptOrNonCanonicalItemStateIsRefusedWholeFile) {
+    auto object = MakeObject(1);
+    object.state.tool_serial = 11;
+    object.state.cell = {
+        .serial = 12, .charge = 43, .progress = 7, .damaged = 0, .last_turn_plus_one = 900};
+    GroundObjectStore store;
+    ASSERT_TRUE(store.insert(object));
+    const auto bytes = store.serialize();
+    GroundObjectStore good;
+    std::string error;
+    ASSERT_TRUE(GroundObjectStore::parse(bytes, 2, good, error)) << error;
+
+    EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"cell_charge\":43", "\"cell_charge\":65536")));
+    EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"cell_progress\":7", "\"cell_progress\":-1")));
+    EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"cell_damaged\":0", "\"cell_damaged\":2")));
+    EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"cell_serial\":12", "\"cell_serial\":11")));
+    EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"tool_serial\":11", "\"tool_serial\":\"11\"")));
+    // Any one of the six keys missing is refused, never read as zero.
+    for (const char* key : {"tool_serial",
+                            "cell_serial",
+                            "cell_charge",
+                            "cell_progress",
+                            "cell_damaged",
+                            "cell_last_turn_plus_one"}) {
+        auto renamed = bytes;
+        renamed.replace(renamed.find(key), std::string_view(key).size(), "x_unknown");
+        EXPECT_TRUE(RefusedUntouched(renamed)) << key;
+    }
+    // A cell with no serial may not carry charge, and an all-zero extension is a second
+    // spelling of an ordinary item.
+    EXPECT_TRUE(RefusedUntouched(Replace(Replace(bytes, "\"cell_serial\":12", "\"cell_serial\":0"),
+                                         "\"cell_last_turn_plus_one\":900",
+                                         "\"cell_last_turn_plus_one\":0")));
+    auto blank = bytes;
+    for (const auto& [from, to] :
+         {std::pair<const char*, const char*>{"\"tool_serial\":11", "\"tool_serial\":0"},
+          {"\"cell_serial\":12", "\"cell_serial\":0"},
+          {"\"cell_charge\":43", "\"cell_charge\":0"},
+          {"\"cell_progress\":7", "\"cell_progress\":0"},
+          {"\"cell_last_turn_plus_one\":900", "\"cell_last_turn_plus_one\":0"}})
+        blank = Replace(blank, from, to);
+    EXPECT_TRUE(RefusedUntouched(blank));
+    // A worn tool keeps made_tick at zero.
+    auto worn = object;
+    worn.state.condition = 50;
+    worn.state.made_tick = 1;
+    EXPECT_FALSE(GroundObjectStore::valid(worn));
+}
+
 TEST(GroundObjectStoreTest, WorstCaseRecordsRoundTripUnderFileCap) {
     GroundObjectStore store;
     std::uint64_t admitted = 0;
@@ -326,6 +451,7 @@ TEST(GroundObjectStoreTest, WorstCaseRecordsRoundTripUnderFileCap) {
         object.y_mm = -GroundObjectStore::kMaxVerticalMm + 1;
         object.z_mm = -kMax + 1;
         object.spawn_tick = kU64Max;
+        object.state.made_tick = WorldClock::kTickLimit - 1;
         object.active_age = std::numeric_limits<std::uint32_t>::max() - 1;
         object.despawn_after = std::numeric_limits<std::uint32_t>::max();
         object.payload = std::numeric_limits<std::uint32_t>::max();
@@ -356,7 +482,7 @@ TEST(GroundObjectStoreTest, ParseAcceptsCanonicalFormat) {
 TEST(GroundObjectStoreTest, ParseRefusesAndLeavesOutUntouched) {
     const std::string good = FileJson(ObjectJson(1));
 
-    EXPECT_TRUE(RefusedUntouched(Replace(good, "v1", "v2")));
+    EXPECT_TRUE(RefusedUntouched(Replace(good, "v2", "v1")));
     EXPECT_TRUE(RefusedUntouched(Replace(good, "{\"schema\"", "{\"extra\":1,\"schema\"")));
     EXPECT_TRUE(RefusedUntouched(Replace(good, ",\"objects\":[", "}")));
     EXPECT_TRUE(RefusedUntouched(Replace(good, ",\"flags\":0}", "}")));
@@ -529,9 +655,9 @@ TEST(GroundObjectStoreTest, AgeRegionDoesNotCallSettleForSettledObjects) {
 TEST(GroundObjectStoreTest, CanonicalBytesEmptyAndStable) {
     GroundObjectStore store;
     ASSERT_TRUE(store.insert(MakeObject(1, 0, 0)));
-    EXPECT_EQ(store.canonical_bytes(), "ground_objects:v1:1,1,0,0,0,0,0,0,0,0;");
+    EXPECT_EQ(store.canonical_bytes(), "ground_objects:v2:1,1,0,0,0,0,0,0,0,100,0,0;");
     EXPECT_EQ(store.canonical_bytes(), store.canonical_bytes());
-    EXPECT_EQ(store.region_bytes(RegionKey{0, 0}), "1,1,0,0,0,0,0,0,0,0;");
+    EXPECT_EQ(store.region_bytes(RegionKey{0, 0}), "1,1,0,0,0,0,0,0,0,100,0,0;");
     EXPECT_EQ(store.region_bytes(RegionKey{5, 5}), "");
     EXPECT_EQ(store.serialize(), FileJson(ObjectJson(1)));
 }
@@ -678,13 +804,16 @@ struct DirectSettlement {
         if (mode == 2) {
             ++object.payload;
         }
+        if (mode == 3) {
+            --object.state.condition;
+        }
         return true;
     }
 };
 } // namespace
 
 TEST(GroundObjectStoreTest, ConcreteSettlementNeedsNoCopyAndVisitsOnlyUnsettledOwnedObjects) {
-    for (const int mode : {0, 1, 2}) {
+    for (const int mode : {0, 1, 2, 3}) {
         SCOPED_TRACE(mode);
         GroundObjectStore store;
         auto settled = MakeObject(2);
@@ -710,6 +839,7 @@ TEST(GroundObjectStoreTest, ConcreteSettlementNeedsNoCopyAndVisitsOnlyUnsettledO
         EXPECT_EQ(live->active_age, 1u);
         EXPECT_EQ(live->y_mm, mode == 1 ? 10 : 0);
         EXPECT_EQ(live->payload, 0u);
+        EXPECT_EQ(live->state.condition, 100);
         EXPECT_EQ(live->settled(), mode == 1);
         const auto* other = store.find(4);
         ASSERT_NE(other, nullptr);

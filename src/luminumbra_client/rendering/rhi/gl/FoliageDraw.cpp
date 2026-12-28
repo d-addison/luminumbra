@@ -5,6 +5,8 @@
 #include "../../RenderContext.h"
 #include "../../SurfaceWeatherFrame.h"
 #include "../AsyncReadbackRing.h"
+#include "../ClientBackend.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "Compute.h"
 #include "FrameBuffers.h"
@@ -23,6 +25,8 @@ namespace Luminumbra::Rendering::Rhi {
 namespace {
 constexpr auto blade_bytes = FoliageBuffers::capacity * sizeof(FoliageInstance);
 constexpr GLsizei vertices = 12;
+// Texture units that hold the cover colour, normal and surface page arrays during the draw.
+constexpr GLuint cover_first_unit = 12;
 constexpr GLbitfield mapping = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
 
 // A linked graphics program may support ordinary rendering without exporting
@@ -75,6 +79,7 @@ struct Bindings {
         int view = -1;
         int projection = -1;
         int camera_pos = -1;
+        int prev_camera_pos = -1;
         int time = -1;
         int prev_time = -1;
         int prev_view_proj = -1;
@@ -96,9 +101,8 @@ struct Bindings {
         int moon_radiance = -1;
         int moon_illumination = -1;
         int cloud_shadow_enabled = -1;
-        int cloud_scroll_offset = -1;
+        int cloud_field_map = -1;
         int cloud_coverage_amount = -1;
-        int cloud_biome_variation = -1;
         int cloud_plane_height = -1;
         int cloud_shadow_strength = -1;
         int cloud_sun_dir = -1;
@@ -113,6 +117,9 @@ struct Bindings {
         int surface_pores = -1;
         int surface_dust = -1;
         int surface_moss = -1;
+        int snow_cover = -1;
+        int cover_pages = -1;
+        std::array<int, 3> cover_images{-1, -1, -1};
     } m_draw_uniforms;
 
     void cache_draw_uniforms(ProgramHandle next, GLuint program) {
@@ -127,6 +134,7 @@ struct Bindings {
             .view = glGetUniformLocation(program, "u_view"),
             .projection = glGetUniformLocation(program, "u_projection"),
             .camera_pos = glGetUniformLocation(program, "u_cameraPos"),
+            .prev_camera_pos = glGetUniformLocation(program, "u_prevCameraPos"),
             .time = glGetUniformLocation(program, "u_time"),
             .prev_time = glGetUniformLocation(program, "u_prevTime"),
             .prev_view_proj = glGetUniformLocation(program, "u_prev_view_proj"),
@@ -148,9 +156,8 @@ struct Bindings {
             .moon_radiance = glGetUniformLocation(program, "u_moonRadiance"),
             .moon_illumination = glGetUniformLocation(program, "u_moonIllum"),
             .cloud_shadow_enabled = glGetUniformLocation(program, "u_cloudShadowEnabled"),
-            .cloud_scroll_offset = glGetUniformLocation(program, "u_cloudScrollOffset"),
+            .cloud_field_map = glGetUniformLocation(program, "u_cloudFieldMap"),
             .cloud_coverage_amount = glGetUniformLocation(program, "u_cloudCoverageAmount"),
-            .cloud_biome_variation = glGetUniformLocation(program, "u_cloudBiomeVariation"),
             .cloud_plane_height = glGetUniformLocation(program, "u_cloudPlaneHeight"),
             .cloud_shadow_strength = glGetUniformLocation(program, "u_cloudShadowStrength"),
             .cloud_sun_dir = glGetUniformLocation(program, "u_cloudSunDir"),
@@ -165,7 +172,29 @@ struct Bindings {
             .surface_pores = glGetUniformLocation(program, "u_surfacePores"),
             .surface_dust = glGetUniformLocation(program, "u_surfaceDust"),
             .surface_moss = glGetUniformLocation(program, "u_surfaceMoss"),
+            .snow_cover = glGetUniformLocation(program, "u_snowCover"),
+            .cover_pages = glGetUniformLocation(program, "u_coverPage[0]"),
+            .cover_images = {glGetUniformLocation(program, "u_coverColor"),
+                             glGetUniformLocation(program, "u_coverNormal"),
+                             glGetUniformLocation(program, "u_coverOrm")},
         };
+    }
+
+    // Every vec4 of the page array is written, zero when no pages are drawn, so a page's enable
+    // flag never carries over from an earlier draw that used the same program.
+    void upload_cover(const FoliageDraw& draw) const {
+        constexpr std::size_t count = CoverMaps::max_pages * CoverMaps::vectors_per_page;
+        std::array<glm::vec4, count> pages{};
+        const auto given = std::min(draw.cover.pages.size(), count);
+        for (std::size_t i = 0; i < given; ++i)
+            pages[i] = draw.cover.pages[i];
+        if (m_draw_uniforms.cover_pages >= 0)
+            glUniform4fv(
+                m_draw_uniforms.cover_pages, static_cast<GLsizei>(count), glm::value_ptr(pages[0]));
+        for (std::size_t i = 0; i < m_draw_uniforms.cover_images.size(); ++i)
+            if (m_draw_uniforms.cover_images[i] >= 0)
+                glUniform1i(m_draw_uniforms.cover_images[i],
+                            static_cast<GLint>(cover_first_unit + i));
     }
 
     void upload(const FoliageDraw& draw) const {
@@ -174,6 +203,7 @@ struct Bindings {
         glUniformMatrix4fv(
             m_draw_uniforms.projection, 1, GL_FALSE, glm::value_ptr(draw.projection));
         glUniform3fv(m_draw_uniforms.camera_pos, 1, glm::value_ptr(draw.camera));
+        glUniform3fv(m_draw_uniforms.prev_camera_pos, 1, glm::value_ptr(draw.prev_camera));
         glUniform1f(m_draw_uniforms.time, draw.time);
         glUniform1f(m_draw_uniforms.prev_time, draw.prev_time);
         glUniformMatrix4fv(
@@ -211,9 +241,8 @@ struct Bindings {
         const auto& cloud = ctx.cloud_state;
         const bool cloud_on = cloud.enabled && cloud.shadow_enabled;
         glUniform1i(m_draw_uniforms.cloud_shadow_enabled, cloud_on ? 1 : 0);
-        glUniform2fv(m_draw_uniforms.cloud_scroll_offset, 1, glm::value_ptr(cloud.scroll_offset));
+        glUniform3fv(m_draw_uniforms.cloud_field_map, 1, glm::value_ptr(ctx.cloud_field.map));
         glUniform1f(m_draw_uniforms.cloud_coverage_amount, cloud.coverage_amount);
-        glUniform1f(m_draw_uniforms.cloud_biome_variation, cloud.biome_variation);
         glUniform1f(m_draw_uniforms.cloud_plane_height, cloud.plane_height);
         glUniform1f(m_draw_uniforms.cloud_shadow_strength, cloud.shadow_strength);
         glUniform3fv(m_draw_uniforms.cloud_sun_dir, 1, glm::value_ptr(cloud.sun_travel_dir));
@@ -223,6 +252,8 @@ struct Bindings {
         const glm::vec3 grid = surface ? surface->grid : glm::vec3(0);
         glUniform4fv(m_draw_uniforms.surface_history, 1, glm::value_ptr(history));
         glUniform3fv(m_draw_uniforms.surface_grid, 1, glm::value_ptr(grid));
+        glUniform1f(m_draw_uniforms.snow_cover, surface ? surface->snow_cover : 0.0f);
+        upload_cover(draw);
         if (surface) {
             const glm::vec4 profile = surface->Profile("fibre");
             glUniform4fv(m_draw_uniforms.surface_response, 1, glm::value_ptr(profile));
@@ -468,10 +499,13 @@ FoliageInputs foliage_inputs(const RenderContext& ctx, RenderResourceRegistry& r
             ctx.moon_radiance,
             ctx.moon_illumination,
             ctx.cloud_state,
-            owned ? ctx.motion_vectors : TextureHandle{}};
+            owned ? ctx.motion_vectors : TextureHandle{},
+            owned ? ctx.cloud_field : CloudShadowField{}};
 }
 
 bool foliage_feedback_supported() {
+    if (without_opengl())
+        return true; // The program says so if the device cannot.
     return glTransformFeedbackVaryings && glGetTransformFeedbackVarying &&
            glGenTransformFeedbacks && glBindTransformFeedback && glBeginTransformFeedback &&
            glEndTransformFeedback && glDeleteTransformFeedbacks &&
@@ -479,6 +513,13 @@ bool foliage_feedback_supported() {
 }
 
 void foliage_identity(FoliageQualificationEvidence& evidence) {
+    if (const auto* client = ClientBackend::current()) {
+        const auto adapter = client->identity();
+        evidence.gl_vendor = adapter.inputs.vendor;
+        evidence.gl_renderer = adapter.inputs.renderer;
+        evidence.gl_version = adapter.inputs.version;
+        return;
+    }
     const auto identity = [](GLenum name) {
         const auto* value = glGetString(name);
         return value ? std::string(reinterpret_cast<const char*>(value)) : std::string();
@@ -493,6 +534,11 @@ FoliageBuffers::~FoliageBuffers() {
 }
 
 void FoliageBuffers::init() {
+    if (auto* device = PassResources::current()) {
+        reset();
+        handle_ = device->create_stream();
+        return;
+    }
     auto storage = std::make_unique<Storage>();
     glGenVertexArrays(1, &storage->vao);
     if (!storage->vao)
@@ -534,6 +580,10 @@ void FoliageBuffers::init() {
 }
 
 void FoliageBuffers::reset() {
+    if (auto* device = PassResources::owner(handle_)) {
+        device->release(std::exchange(handle_, {}));
+        return;
+    }
     if (handle_) {
         foliage().retire(std::exchange(handle_, {}));
         glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -553,6 +603,10 @@ void FoliageBuffers::cache_draw_uniforms(ProgramHandle program) {
 }
 
 std::size_t FoliageBuffers::upload(std::span<const FoliageInstance> instances) {
+    if (auto* device = PassResources::owner(handle_)) {
+        const auto blades = instances.first(std::min(capacity, instances.size()));
+        return !blades.empty() && device->write(handle_, blades) ? blades.size() : 0;
+    }
     const auto* storage = foliage().find(handle_);
     if (!storage)
         return 0;
@@ -612,6 +666,10 @@ FoliageResult Gl::draw_foliage(const FoliageDraw& draw) {
         stream = storage->buffers[storage->cursor];
     }
 
+    const auto field = draw.inputs.cloud_field.texture;
+    const auto shadow = field ? Gl::sampled_image_name(field, ViewDimension::Image2D) : 0;
+    if (field && !shadow)
+        return {};
     storage->bindings.cache_draw_uniforms(draw.program, program);
     if (!storage->bindings.valid)
         return {};
@@ -635,6 +693,14 @@ FoliageResult Gl::draw_foliage(const FoliageDraw& draw) {
         glDisable(GL_CULL_FACE);
     bind_program(draw.program);
     storage->bindings.upload(draw);
+    if (shadow)
+        glBindTextureUnit(15, shadow);
+    std::array<GLuint, 3> cover_names{};
+    for (std::size_t i = 0; i < cover_names.size(); ++i)
+        if (draw.cover.maps[i]) {
+            cover_names[i] = Resources::name(draw.resources, draw.cover.maps[i]);
+            glBindTextureUnit(cover_first_unit + static_cast<GLuint>(i), cover_names[i]);
+        }
     glBindVertexArray(storage->vao);
     PreserveReplayObject(ReplayObjectKind::VertexArray, storage->vao);
     glBindVertexBuffer(0, stream, 0, sizeof(FoliageInstance));
@@ -655,6 +721,11 @@ FoliageResult Gl::draw_foliage(const FoliageDraw& draw) {
                              static_cast<GLsizei>(draw.instance_limit));
     }
     glBindVertexArray(0);
+    for (std::size_t i = 0; i < cover_names.size(); ++i)
+        if (cover_names[i])
+            glBindTextureUnit(cover_first_unit + static_cast<GLuint>(i), 0);
+    if (shadow)
+        glBindTextureUnit(15, 0);
     if (draw.cull_enabled)
         glEnable(GL_CULL_FACE);
     glDisable(GL_BLEND);

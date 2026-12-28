@@ -567,6 +567,10 @@ and remove all animation clips from static parts. Skinned parts can carry clips.
 
 ### Compressed kit geometry {#prop-kit-meshopt}
 
+Keep stages with `grows: true` uncompressed in one embedded GLB buffer.
+The release bundle tool copies these members byte for byte. The following
+compression rules apply to other kit geometry.
+
 The `kit` and `morph` profiles accept `EXT_meshopt_compression` and
 `KHR_mesh_quantization`. Declare both in `extensionsUsed` when using both.
 Quantization must also appear in `extensionsRequired`. Put all stored bytes
@@ -1094,6 +1098,10 @@ to `default` or `hero`. Both keys are optional and default to `placed` and
 refuse both keys. A [rig sidecar](@ref prop-check-rig) describes one part
 and uses the same keys at its root. A shared GLB must fit every use.
 
+For a held part, register the kit key and part ID in the catalogue and supply the
+[item contract](item-contracts.md) for the nearest model. CI checks hand custody
+and the pinned model bytes along with the actor, actions and effects.
+
 All held items in one view share a budget of **150,000 submitted triangles**,
 including every shadow pass. Each scheduled cascade that sees the item uses
 LOD2, falling back to the coarsest resident level if LOD2 is missing.
@@ -1157,9 +1165,9 @@ Producers can embed material maps using
 Basis Universal (`KHR_texture_basisu`) is also admitted and is transcoded at
 load. The asset processor emits either form per
 kit or per texture, and admission checks that the stored format matches the
-declared map kind. Meshes may use `EXT_meshopt_compression` with
-`KHR_mesh_quantization`. Draco is not admitted. PNG and uncompressed GLB
-buffers stay admitted.
+declared map kind. Except for growing stages, meshes may use
+`EXT_meshopt_compression` with `KHR_mesh_quantization`. Draco is not admitted.
+PNG and uncompressed GLB buffers stay admitted.
 
 ### LOD error and switch distances {#prop-kit-lod-error}
 
@@ -1320,13 +1328,15 @@ read only the mask, such as bakes, still see a consistent freedom value. Wood
 that sways with the canopy follows the same rule; only wood with all-zero
 `_WIND` weights keeps the rigid default (0,1,1,0).
 
-The static kit profile accepts only `_WIND` among underscore-prefixed
-attributes. When present, every primitive must supply one normalized
-unsigned-byte tuple per `POSITION`. Kit admission and manifest compilation
-check all authored levels of each part together. A single-file validation
-checks only that GLB. Skinned meshes and morph targets use separate profiles.
+The static kit profile accepts `_WIND` among underscore-prefixed attributes.
+Only [growing stage models](@ref prop-kit-plant-growth) also accept
+`_GROWTH_ORDER` during kit admission and compilation. When wind is present, every primitive
+must supply one normalized unsigned-byte tuple per `POSITION`.
+Kit admission and manifest compilation check all authored levels of each
+part together. A single-file validation checks only that GLB. Skinned
+meshes and morph targets use separate profiles.
 
-`asset_processor --kit` writes wind-bearing static geometry as `LMS5`.
+`asset_processor --kit` writes wind-bearing static geometry without growth order as `LMS5`.
 The 28-byte header, 32-byte vertices and 32-bit indices use the `LMSH`
 offsets. Immediately after the indices come four unsigned bytes per compiled
 vertex in RGBA order. Welding includes those bytes. Without `_WIND`, an
@@ -1340,7 +1350,136 @@ flutter use A as a fraction of a full cycle. Zero RGB anchors the vertex
 even with nonzero A. The motion vector uses the same deformation at the
 previous frame time. Meshes without a stream retain their procedural sway
 and draw strength. Canopy level digests include the wind bytes after each
-role’s indices when present.
+role’s indices when present, followed by its growth bytes when present.
+
+### Plant life stages {#prop-kit-plant-growth}
+
+A v2 `scatter` part can carry one `plant_growth` object. Leave it out to
+keep the ordinary part contract. The following example shows the fields
+on one variant. Supply its usual species group and pin every named GLB
+in the same bundle's `glbs` inventory.
+
+```json
+{
+  "id": "sapling",
+  "kind": "scatter",
+  "sound_id": "sapling_rustle",
+  "lods": [{"level": 0, "glb": "adult.glb"}],
+  "plant_growth": {
+    "schema": "luminumbra.plant_growth.v1",
+    "root": [0, 0, 0],
+    "up": "+Y",
+    "texture_page": "leaves",
+    "grows": true,
+    "stages": [
+      {"stage": "sprout", "lods": [{"level": 0, "glb": "sprout.glb"}]},
+      {"stage": "young", "lods": [{"level": 0, "glb": "young.glb"}]},
+      {"stage": "adult", "lods": [{"level": 0, "glb": "adult.glb"}]},
+      {"stage": "old", "lods": [{"level": 0, "glb": "old.glb"}]},
+      {"stage": "dead", "lods": [{"level": 0, "glb": "dead.glb"}]}
+    ]
+  }
+}
+```
+
+Keep that exact stage order. Give every stage the same contiguous levels
+starting at zero, up to level four, with a distinct GLB key per stage and
+level within the part. The part's own `lods` must equal the adult rows,
+including any `max_deviation_m`. These are the levels the client still draws.
+Kit admission checks every chain. The client picks the stage from the
+plant's saved state (see [life stages](@ref prop-kit-life-stages)). A
+change of stage plays as growth: the incoming model is the only one drawn,
+and its points settle in the order of `_GROWTH_ORDER`. Nothing dissolves or
+cross-fades at a stage change. The kit adds no save data.
+
+Use metres and keep the selected scene roots at the origin with local +Y
+pointing up. The page is a kit identifier shared across all stages and
+levels. If exporting `asset.extras.texture_page`, give it the same value.
+Keep the ordered material names and any material library references,
+texture table, texture bindings and embedded image bytes identical.
+Put the plant in the same region of the page at every level. Check UV
+placement and the actual root contact visually.
+
+Every primitive at every level must carry [wind](@ref prop-kit-wind),
+including on a dead plant. Use zero weights for a rigid plant. Export
+static indexed triangles without joints, skins, animation or morph targets.
+In every GLB named by `plant_growth` or carrying `_GROWTH_ORDER`, write
+property names and semantic strings such as `SCALAR` literally. Reserve
+JSON escapes for descriptive `generator` and `copyright` values.
+
+* With `grows: true`, every primitive also needs one `_GROWTH_ORDER` value
+  per `POSITION`. Export glTF `SCALAR`, `FLOAT` (5126), unnormalized.
+  Every value must be finite and in the inclusive range 0 to 1.
+  Use one embedded GLB buffer without `EXT_meshopt_compression`. The checker,
+  compiler and browser reject this extension even for indices alone, views
+  with embedded fallbacks or a declaration without a compressed view.
+  The geometry encoder refuses growing stages.
+* With `grows: false`, omit `_GROWTH_ORDER` on all five models and all
+  their levels. These plants still have distinct stage models.
+
+For single-file compilation use `--kit --plant-manifest manifest.json`.
+The processor checks the selected member's path, digest and declaration
+and validates every primitive, including those omitted by `--primitive`.
+Sharing a growth-bearing GLB with any part that lacks `grows: true` is
+invalid. Run whole-kit admission to check the other stages and budgets.
+See [authoring plant stages](@ref parts-plant-growth) for the commands.
+
+Growing meshes use `LMS6`. The header, vertices, indices and wind offsets
+match `LMS5`. A contiguous stream of little-endian 32-bit floats follows
+the last wind tuple in compiled vertex order. Welding compares growth
+order as well as wind. Each generated LOD copies both values from the
+vertices it keeps. Even an all-zero growth stream is present in full.
+The client reads the stream only while a plant changes stage and never
+uploads it for a plant at rest.
+
+### Life stages {#prop-kit-life-stages}
+
+`plant_visual.life_stages` in the foliage scatter set maps the saved state
+to sprout, young, adult, old or dead. Each simulation stage maps to one of
+sprout, young or adult. A plant turns old once `old_from_permille` of its
+mortality or ripe lifespan is used, and dead when it is burnt, withered or
+flagged dead. Species listed in `wild_species` age slowly: they stop at
+`wild_cap` unless the plant carries its own mortality counter, so a world
+saved before this table draws the same plants. `change_seconds` sets how long
+a change into each stage plays, and `animate_within_m` the distance beyond
+which a change settles at once. The table is refused whole when any field
+is missing, unknown or out of range.
+
+The generated plants follow the table today. A kit's own stage models are
+chosen the same way once the kit's variants are bound to `PlantVisuals`;
+the game binds none yet, so a kit's plant stages are checked and kept but not
+drawn. A generated plant has no dead model: it keeps its shape and takes the
+withered tint.
+
+| Stage | LOD0 triangles | Maximum LOD0 GLB | LOD1 | LOD2 | LOD3 | LOD4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| sprout | 1,200 | 1 MiB | 720 | 420 | 240 | 600 |
+| young | 4,000 | 2 MiB | 2,400 | 1,400 | 800 | 600 |
+| adult | 12,000 | 4 MiB | 7,200 | 4,200 | 2,400 | 600 |
+| old | 10,000 | 4 MiB | 6,000 | 3,500 | 2,000 | 600 |
+| dead | 6,000 | 3 MiB | 3,600 | 2,100 | 1,200 | 600 |
+
+Count all indexed triangles in the selected scene, including repeated
+instances. Count the complete stored GLB in bytes, with 1 MiB equal to
+1,048,576 bytes. Stricter limits for the part's kind still apply. LOD1,
+LOD2 and LOD3 use 60%, 35% and 20% of the **normal** LOD0 ceiling.
+
+For variants of an anchor explicitly listed in `tree_species`, an adult
+or old stage row can add both `"closeup_triangles": 18000` and
+`"closeup_reason": "Low branches frame the player's view"`. Supply a
+positive integer up to 20,000 and a nonblank explanation. Only that
+stage's LOD0 uses the declared ceiling and 6 MiB allowance. The table's
+other columns still apply.
+
+At growth value zero the layout and outline should resemble the finished
+preceding stage. Admission compares each LOD with the same preceding LOD
+after scene transforms. It measures height as Y span and width as the
+larger of X and Z spans. If no single positive uniform scale puts both
+zero-order spans within 25% of their previous values, it warns. A zero
+extent matches only another zero extent. An empty starting set also warns.
+The sprout has no predecessor. These warnings remain advisory under every
+admission policy. See [authoring plant stages](@ref parts-plant-growth)
+for the visual checks.
 
 ### Variety {#prop-kit-variety}
 
@@ -1408,6 +1547,10 @@ only the selected part's LOD.
   supplies one card per variant in list order. The placement hash selects a
   slot uniformly. Species weights and the shared cover rustle stay unchanged.
   Legacy profiles retain weighted card selection.
+- A kit may add `cover_kit_surface.v1` pages for its cover parts: colour, normal and surface
+  maps, light through leaves from the same rules as `canopy_kit_surface.v1`, a back tint and a
+  coverage check of the mips. See @ref parts-cover-surface. A cover part without a page keeps
+  the drawn blades.
 - `PlantVisuals::bind_variants` takes static mesh payloads by GLB path. Live
   plants use their persistent simulation ID and clamp to the last available LOD.
 - For trees authored in a kit, compile one canopy per part with `Canopy::Compile`

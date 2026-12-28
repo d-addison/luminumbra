@@ -58,6 +58,12 @@ RunSteeringConsumerOnTick(entt::registry& reg, const CreatureTickAdmission* admi
         auto& cr = sv.get<Comp::CreatureComponent>(e);
         if (cr.eaten)
             continue; // a carcass is inert
+        // Neither the pack nor the home range turns an animal that runs from a hit.
+        if (const auto* wound = reg.try_get<Comp::CreatureWoundComponent>(e); wound && wound->flees)
+            continue;
+        if (const auto* threat = reg.try_get<Comp::CreatureThreatComponent>(e);
+            threat && threat->steers)
+            continue;
 
         // Pack flanking OVERRIDES the predator's wish with its flank-steer DIRECTION.
         // PackHunterComponent.coord_x/z is a UNIT vector toward the flank approach point (NOT a

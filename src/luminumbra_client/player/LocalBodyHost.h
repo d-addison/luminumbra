@@ -20,6 +20,9 @@ struct NoclipAccess {
     std::function<bool(const luminumbra::body::SweepPose&)> relocate;
     // Moves feet that would stand inside a rock to clear ground. Optional.
     std::function<glm::vec3(const glm::vec3&)> clear = {};
+    // Whether a scripted profiling flight may detach and move the camera. Empty: `permitted`
+    // decides.
+    std::function<bool()> profile_flight = {};
 };
 
 // One local control grant. No frame step and no ownership of world physics.
@@ -37,15 +40,41 @@ public:
 
     void ApplyKeyBindings(const luminumbra::core::SystemConfig& config);
     [[nodiscard]] int key(InputAction action) const;
+    [[nodiscard]] int MouseButton(InputAction action) const {
+        return m_mouse[static_cast<std::size_t>(action)];
+    }
+    // Physical buttons can be held even when another device owns the gesture.
+    [[nodiscard]] bool DeviceHeld(InputAction action) const;
+    [[nodiscard]] bool PadHeld(InputAction action) const {
+        return m_capture.Open() && m_pad.active.test(static_cast<std::size_t>(action));
+    }
+    [[nodiscard]] bool KeyboardOrMouseHeld(InputAction action) const {
+        const auto index = static_cast<std::size_t>(action);
+        return m_capture.Open() && (m_keysDown.test(index) || m_mouseDown.test(index));
+    }
+    // World verbs follow the device that began the action until release or device loss.
+    [[nodiscard]] bool HeldBy(InputAction action, InputDevice device) const {
+        return m_capture.Open() && m_owners.Of(device).test(static_cast<std::size_t>(action));
+    }
     void ProcessKeyInput(int code, int event);
+    void SeedKeyReleased() {
+        m_seedKeyArmed = GameplayAllowed();
+    }
     void ApplyGamepadFrame(const Input::GamepadFrame& frame, double seconds);
     void ProcessMouseScroll(double offset);
     void OnMouseButton(int button, int event);
+    [[nodiscard]] bool TakeMouseToolPress();
     void OnLook(double dx, double dy);
     void OnFocus(bool focused);
     void OnGate(const Input::GamepadGate& gate);
     void SetTarget(std::optional<luminumbra::body::BodyKey> target,
                    std::optional<std::uint32_t> seat);
+    void SetHands(const BodyHandsView& hands) {
+        m_capture.SetHands(hands);
+    }
+    [[nodiscard]] bool HoldsItem() const {
+        return m_capture.Hands().holding;
+    }
     [[nodiscard]] PlayerCommands& Commands() {
         return m_commands;
     }
@@ -69,6 +98,15 @@ public:
 
     // Look captured but not committed yet, in view units.
     [[nodiscard]] BodyLookAccumulator::Delta PendingLook() const;
+    // Look that Dispatch handed over and the presented state does not contain yet, because
+    // another process runs the tick. Present turns the view by it as well.
+    void SetUnapplied(std::int32_t yaw, std::int32_t pitch) {
+        m_unappliedYaw = yaw;
+        m_unappliedPitch = pitch;
+    }
+    [[nodiscard]] bool Swimming() const {
+        return m_swimming;
+    }
     [[nodiscard]] bool Detached() const {
         return m_detached;
     }
@@ -88,12 +126,15 @@ public:
     void DrawDebugContents() const;
 
 private:
+    void UpdateHolds(InputDevice device);
     void ReleaseControls();
     [[nodiscard]] double LookScale() const;
     void ApplyInputEvent(InputAction action, int event);
     void Observe(const luminumbra::body::BodyState& state);
     [[nodiscard]] bool ReturnToFeet();
     [[nodiscard]] bool CanFly() const;
+    // Leaves or re-enters the body. The caller has already decided that this is allowed.
+    [[nodiscard]] bool SwitchNoclip();
 
     Rendering::Camera& m_camera;
     NoclipAccess m_access;
@@ -106,13 +147,22 @@ private:
     BodyIntentHeader m_next;
     std::optional<Intent> m_sealed;
     Input::GamepadGate m_gate;
+    BodyMouseMap m_mouse = DefaultMouseButtons();
+    BodyActionSet m_mouseDown;
+    bool m_mouseToolPressed = false;
+    float m_lookYSign = 1.0f; // -1 while "invert look" is on
     BodyActionSet m_keysDown;
+    ActionOwners m_owners;
+    bool m_seedKeyArmed = false;
     BodyActionSet m_blockedPad;
     BodyControlSample m_pad;
     BodyLookAccumulator m_look;
     glm::vec3 m_feet{};
+    std::int32_t m_unappliedYaw = 0;
+    std::int32_t m_unappliedPitch = 0;
     bool m_detached = false;
     bool m_grounded = false;
+    bool m_swimming = false;
     bool m_crouching = false;
     float m_multiplier = 3.0f;
 };

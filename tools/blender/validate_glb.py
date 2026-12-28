@@ -69,6 +69,62 @@ class GlbError(ValueError):
     """Raised when a file cannot be decoded as a GLB."""
 
 
+class GlbProfileError(GlbError):
+    """A source representation the native importer cannot read consistently."""
+
+    def __init__(self, rule, message):
+        super().__init__(message)
+        self.rule = rule
+
+
+def check_plant_strings(text):
+    if "\\" not in text:
+        return
+    colon = re.compile(r"\s*:")
+    start = text.find('"')
+    key = None
+    while start >= 0:
+        value, end = json.decoder.scanstring(text, start + 1)
+        escaped = "\\" in text[start:end]
+        if colon.match(text, end):
+            if escaped:
+                raise GlbProfileError("glb.escaped_key", "Write plant property names literally.")
+            key = value
+        elif escaped and key not in ("generator", "copyright"):
+            raise GlbProfileError("glb.escaped_value", "Write semantic plant values literally.")
+        start = text.find('"', end)
+
+
+def check_plant_profile(document, text, grows):
+    def rows(parent, key):
+        children = parent.get(key)
+        if isinstance(children, list):
+            yield from (row for row in children if isinstance(row, dict))
+
+    ordered = any(isinstance(draw.get("attributes"), dict)
+                  and "_GROWTH_ORDER" in draw["attributes"]
+                  for mesh in rows(document, "meshes") for draw in rows(mesh, "primitives"))
+    if grows is not None or ordered:
+        check_plant_strings(text)
+    if not (grows or ordered):
+        return
+    # Check every original view before decoding can replace an embedded fallback.
+    extension = "EXT_meshopt_compression"
+
+    def compressed(row):
+        return isinstance(row.get("extensions"), dict) and extension in row["extensions"]
+
+    buffers = document.get("buffers")
+    if (not isinstance(buffers, list) or len(buffers) != 1 or not isinstance(buffers[0], dict)
+            or "uri" in buffers[0] or compressed(buffers[0])
+            or any(isinstance(document.get(key), list) and extension in document[key]
+                   for key in ("extensionsUsed", "extensionsRequired"))
+            or any(map(compressed, rows(document, "bufferViews")))):
+        raise GlbProfileError("plant.order_compressed",
+                              "Keep growing stages uncompressed in one embedded GLB buffer "
+                              "without EXT_meshopt_compression.")
+
+
 def empty_location() -> dict[str, Any]:
     return {
         "mesh": None,
@@ -89,6 +145,8 @@ class Validator:
         binary: bytes,
         profile: str = "ordinary",
         matlib=None,
+        *,
+        processor: Path | None = None,
     ):
         if profile not in PROFILES:
             raise ValueError(f"unknown validation profile {profile!r}")
@@ -106,7 +164,7 @@ class Validator:
                     sys.path.insert(0, here)
             import kit_finish
             self.finish = kit_finish
-        self.processor = None
+        self.processor = processor
         self.ktx_images = {}
         self.direct_textures = []
         self.source = source
@@ -157,7 +215,7 @@ class Validator:
             }
         )
 
-    def validate(self, *, static_morph: bool = False) -> str:
+    def validate(self, *, static_morph: bool = False, grows: bool | None = None) -> str:
         self._validate_extensions()
         self._validate_accessors()
         self._collect_primitives()
@@ -172,6 +230,12 @@ class Validator:
         self._body_profile(skinned)
 
         if self.profile == "kit":
+            if grows is not None:
+                nodes = self.document.get("nodes", [])
+                if skinned or any("skin" in node for node in nodes):
+                    self.add("plant.skin", "plant stages cannot use skinning")
+                if any("weights" in row for row in self.document["meshes"] + nodes):
+                    self.add("plant.morph", "plant stages cannot use morph weights")
             self.has_wind = any(
                 "_WIND" in row["attributes"] for _, _, row in self.mesh_primitives
                 if isinstance(row.get("attributes"), dict)
@@ -189,7 +253,7 @@ class Validator:
             return "static_morph"
 
         for mesh_index, primitive_index, primitive in self.mesh_primitives:
-            self._validate_primitive(mesh_index, primitive_index, primitive, skinned)
+            self._validate_primitive(mesh_index, primitive_index, primitive, skinned, grows=grows)
 
         if skinned:
             self._validate_skin_profile(skins)
@@ -468,7 +532,7 @@ class Validator:
 
     def _validate_primitive(
         self, mesh_index: int, primitive_index: int, primitive: dict[str, Any], skinned: bool,
-        *, morph: bool = False,
+        *, morph: bool = False, grows: bool | None = None,
     ) -> None:
         context = {"mesh": mesh_index, "primitive": primitive_index}
         if primitive.get("mode", 4) != 4:
@@ -525,13 +589,22 @@ class Validator:
         self._check_accessor_shape(texcoord, "VEC2", {5126}, texcoord_name, **context)
         self._check_accessor_shape(index_accessor, "SCALAR", {5121, 5123, 5125}, "INDICES", **context)
 
+        # The SDK reads ordinary geometry first. Its kit pass validates declared
+        # stages together, including the member name in any growth diagnostic.
+        if grows is None and "_GROWTH_ORDER" in attributes:
+            self._validate_growth(attributes, position, None, **context)
+
         wind = None
         if self.profile == "kit":
+            if grows is not None:
+                self._validate_growth(attributes, position, grows, **context)
             for name in attributes:
+                if name == "_GROWTH_ORDER":
+                    continue
                 if name.startswith("_") and name != "_WIND":
                     self.add("attribute.custom", f"unknown kit attribute {name}",
                              attribute=name, **context)
-            if self.has_wind and "_WIND" not in attributes:
+            if (self.has_wind or grows is not None) and "_WIND" not in attributes:
                 self.add("attribute.wind_missing", "all primitives must supply _WIND",
                          attribute="_WIND", **context)
             elif self.has_wind:
@@ -592,6 +665,37 @@ class Validator:
                 attributes, "WEIGHTS_0", mesh_index, primitive_index, required=False
             )
             self._validate_influences(joints, weights, position_count, **context)
+
+    def _validate_growth(self, attributes, position, grows, *, mesh, primitive):
+        name = "_GROWTH_ORDER"
+        context = dict(mesh=mesh, primitive=primitive, attribute=name)
+        if not grows:
+            if name in attributes:
+                self.add("plant.order_forbidden", "requires a plant stage with grows: true",
+                         **context)
+            return
+        if name not in attributes:
+            self.add("plant.order_missing", "all primitives must supply _GROWTH_ORDER", **context)
+            return
+        ref = self._accessor_for_attribute(attributes, name, mesh, primitive)
+        if ref is None:
+            return
+        index, accessor = ref
+        context["accessor"] = index
+        if (accessor.get("type") != "SCALAR" or type(accessor.get("componentType")) is not int
+                or accessor.get("componentType") != 5126):
+            self.add("plant.order_format", "expected FLOAT SCALAR", **context)
+        elif accessor.get("normalized", False) is not False:
+            self.add("plant.order_normalized", "growth order cannot be normalized", **context)
+        elif type(accessor.get("count")) is not int or self._count(ref) != self._count(position):
+            self.add("plant.order_count", "one growth value per POSITION", **context)
+        else:
+            values = self._decode_accessor(index, mesh, primitive, name)
+            for vertex, (value,) in enumerate(values or ()):
+                if not math.isfinite(value) or not 0 <= value <= 1:
+                    self.add("plant.order_range", "expected finite growth order in [0, 1]",
+                             vertex=vertex, **context)
+                    break
 
     def _validate_materials(self) -> None:
         materials = self.document.get("materials", [])
@@ -1517,7 +1621,7 @@ def parse_glb(path: Path) -> tuple[dict[str, Any], bytes]:
 
 def parse_glb_bytes(
     data: bytes, *, json_loader: Callable[[str], Any] = json.loads,
-    kit: bool = False, processor: Path | None = None,
+    kit: bool = False, processor: Path | None = None, grows: bool | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     """Parse the same immutable bytes used for a file digest."""
     if len(data) < 12:
@@ -1547,7 +1651,8 @@ def parse_glb_bytes(
     if sum(1 for chunk_type, _ in chunks if chunk_type == JSON_CHUNK) != 1:
         raise GlbError("GLB must contain exactly one JSON chunk")
     try:
-        document = json_loader(chunks[0][1].decode("utf-8").rstrip(" \t\r\n\0"))
+        text = chunks[0][1].decode("utf-8").rstrip(" \t\r\n\0")
+        document = json_loader(text)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise GlbError(f"invalid GLB JSON chunk: {error}") from error
     if not isinstance(document, dict):
@@ -1558,6 +1663,7 @@ def parse_glb_bytes(
     binary_chunks = [payload for chunk_type, payload in chunks if chunk_type == BIN_CHUNK]
     if len(binary_chunks) != 1:
         raise GlbError("GLB must contain exactly one binary chunk")
+    check_plant_profile(document, text, grows)
     used = document.get("extensionsUsed", [])
     if kit and isinstance(used, list) and any(
         name in used for name in ("EXT_meshopt_compression", "KHR_mesh_quantization")
@@ -1598,13 +1704,14 @@ def validate_wind_lods(parts, wind_glbs: set[str]) -> None:
 
 
 def report_for_path(path: Path, profile: str = "ordinary", matlib=None, *,
-                    processor: Path | None = None) -> tuple[dict[str, Any], int]:
+                    processor: Path | None = None,
+                    grows: bool | None = None) -> tuple[dict[str, Any], int]:
     try:
         document, binary = parse_glb_bytes(path.read_bytes(), kit=profile in ("kit", "morph"),
-                                           processor=processor)
+                                           processor=processor, grows=grows)
     except (OSError, GlbError) as error:
         finding = {
-            "rule_id": "glb.invalid",
+            "rule_id": error.rule if isinstance(error, GlbProfileError) else "glb.invalid",
             "severity": "error",
             "message": str(error),
             "location": empty_location(),
@@ -1616,13 +1723,14 @@ def report_for_path(path: Path, profile: str = "ordinary", matlib=None, *,
             "validation_profile": profile,
             "findings": [finding],
         }, 1
-    validator = Validator(path, document, binary, profile, matlib)
-    validator.processor = processor
-    return report_for_validator(validator)
+    validator = Validator(path, document, binary, profile, matlib, processor=processor)
+    return report_for_validator(validator, grows=grows)
 
-def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
+
+def report_for_validator(validator: Validator, *,
+                         grows: bool | None = None) -> tuple[dict[str, Any], int]:
     """Run the CLI profile on already decoded bytes, preserving the accessor cache."""
-    detected = validator.validate()
+    detected = validator.validate(grows=grows)
     report = {
         "path": os.fspath(validator.source),
         "valid": not validator.findings,
@@ -1643,7 +1751,7 @@ def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
     return report, 0 if report["valid"] else 1
 
 
-USAGE = "validate_glb.py [--json] [--pretty] [--profile ordinary|kit|morph|skinned_morph] [--matlib DIR SHA256 REGISTRY] FILE.glb"
+USAGE = "validate_glb.py [--json] [--pretty] [--profile ordinary|kit|morph|skinned_morph] [--matlib DIR SHA256 REGISTRY] [--processor PATH] FILE.glb"
 
 
 def _usage_error(message: str) -> int:
@@ -1674,6 +1782,13 @@ def main(argv: Iterable[str] | None = None) -> int:
             return _usage_error(f"--profile must be one of {', '.join(PROFILES)}")
         profile = args[position + 1]
         del args[position : position + 2]
+    processor = None
+    if "--processor" in args:
+        position = args.index("--processor")
+        if position + 1 >= len(args):
+            return _usage_error("--processor requires the asset_processor path")
+        processor = Path(args[position + 1])
+        del args[position : position + 2]
     library = None
     if "--matlib" in args:
         pos = args.index("--matlib")
@@ -1695,7 +1810,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         return _usage_error("input path must end in .glb")
     if not path.is_file():
         return _usage_error(f"input file does not exist: {path}")
-    report, exit_code = report_for_path(path, profile, library)
+    report, exit_code = report_for_path(path, profile, library, processor=processor)
     json.dump(report, sys.stdout, indent=2 if pretty else None, sort_keys=True)
     sys.stdout.write("\n")
     return exit_code

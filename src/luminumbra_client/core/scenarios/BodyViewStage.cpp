@@ -763,8 +763,14 @@ bool Shoot(const Scene& scene,
         return false;
     }
 
-    const anim::BodyRoleMap roles{{policy->rig.roles[0].id, policy->rig.roles[1].id},
-                                  {kBase, kHead}};
+    // The arm roles have no joints in this mesh, as in the live session.
+    anim::BodyRoleMap roles;
+    for (const auto& role : policy->rig.roles) {
+        roles.roleIds.push_back(role.id);
+        roles.roleJoint.push_back(-1);
+    }
+    roles.roleJoint[0] = kBase;
+    roles.roleJoint[1] = kHead;
     Rendering::BodyViewInput input{
         *policy->profile, policy->rig, roles, skeleton, posed.pose, state, memory, 1, kHeadRange};
     input.aiming = scene.hold == Hold::Sights;
@@ -829,8 +835,9 @@ bool BuildBodyViewStage(const std::filesystem::path& dir,
     const auto policy = luminumbra::game::CompileBalancedBiped(error);
     if (!policy)
         return false;
-    // The generated mesh maps two roles. Another rig needs another mesh.
-    if (policy->rig.roles.size() != 2) {
+    // The generated mesh maps the first two roles. Another rig needs another mesh.
+    if (policy->rig.roles.size() < 2 || policy->rig.roles[0].id != "base" ||
+        policy->rig.roles[1].id != "eye") {
         error = "the shipped rig no longer has the two roles this stage binds";
         return false;
     }

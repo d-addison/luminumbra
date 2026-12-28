@@ -16,9 +16,10 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from fixtures.make_fixtures import generate, make_document, write_glb
+from fixtures.make_fixtures import generate, make_document, write_garden, write_glb
 from kit_check import native_load, run
 from kit_contract import Refusal, canonical, digest
+from kit_geometry import preflight, sdk_piece
 from test_part_admission import surface, texture
 
 
@@ -441,6 +442,44 @@ class OfflineKitParity(unittest.TestCase):
                     doc["scenes"][0]["nodes"][0] = len(doc["nodes"]) - 1
                 write_glb(path, doc, binary)
                 self.check(rule, source=path)
+
+    def test_growth_order_draw_digest(self):
+        doc, binary = make_document(skinned=False)
+        hashes = []
+        for order in (0.25, 0.75):
+            write_garden(self.root, doc, binary, order)
+            result = self.check(profile="asset_kit.v2")
+            draw = result["normalized"]["assets"]["adult.glb"]["draws"][0][0]
+            # Three float positions, normals and UV pairs precede widened indices.
+            expected = binary[:96] + struct.pack("<3I3f", 0, 1, 2, 0, order, 1)
+            self.assertEqual(draw["sha256"], digest(expected))
+            hashes.append(draw["sha256"])
+        self.assertNotEqual(*hashes)
+        write_garden(self.root, doc, binary, float("nan"))
+        self.check("accessor.non_finite", profile="asset_kit.v2")
+
+    def test_growth_order_direct_piece_range(self):
+        doc, binary = make_document(skinned=False)
+        for order in (-0.25, 1.25):
+            with self.subTest(order=order):
+                write_garden(self.root, doc, binary, order)
+                data = (self.root / "adult.glb").read_bytes()
+                model, payload = preflight(data)
+                with self.assertRaisesRegex(Refusal, "^plant.order_range$") as error:
+                    sdk_piece(model, payload, False, grows=True)
+                self.assertEqual(error.exception.where["vertex"], 1)
+                if self.native:
+                    with self.assertRaisesRegex(Refusal, "^plant.order_range$") as error:
+                        native_load(self.native, "ordinary", data)
+                    self.assertEqual(error.exception.where["vertex"], 1)
+
+    def test_growth_order_absent_escaped_metadata(self):
+        path = self.root / "plain.glb"
+        doc, binary = make_document(skinned=False)
+        doc["asset"]["extras"] = {"otherauthor": "x"}
+        write_glb(path, doc, binary)
+        path.write_bytes(path.read_bytes().replace(b"otherauthor", br"\u0061uthor"))
+        self.check(source=path)
 
     def test_PieceReadback(self):
         path = self.root / "morph.glb"

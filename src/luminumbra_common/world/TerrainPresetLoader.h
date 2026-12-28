@@ -10,6 +10,7 @@
 // Biome and feature blocks retain their content controls. Unknown keys warn;
 // retired algorithm selectors are errors.
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -27,6 +28,11 @@ namespace Luminumbra::world {
 // Explicit preset revisions must match the current algorithm contract.
 inline constexpr std::int64_t kTerrainPresetSchemaRevision = 9;
 inline constexpr std::int64_t kMinTerrainPresetSchemaRevision = 6;
+// Revision 10 adds crowns (terrain.shaping.crown_*) and river terraces (features.river_terrace_*).
+// A preset that uses neither keeps its revision 9 identity bytes, so every existing world is
+// unchanged; a preset that uses either must declare revision 10, which older readers refuse
+// instead of generating the same world without the new relief.
+inline constexpr std::int64_t kLandformsPresetSchemaRevision = 10;
 // Keep historical canonical identity bytes at revision 7. Revision 8 gates the
 // complete activation/material sampling contract against older readers.
 inline constexpr std::int64_t kHistoricalTerrainPresetIdentityRevision = 7;
@@ -42,10 +48,35 @@ struct TerrainShapingPreset {
     float peaks_amplitude = 90.0f;
     float domain_warp_amplitude = 30.0f;
     float domain_warp_frequency = 0.006f;
+    float ridge_amplitude = 0.0f;
+    float ridge_frequency = 0.0012f;
+    float ridge_width = 0.5f;
+    float ridge_variation = 0.0f;
+    float gorge_depth = 0.0f;
+    float gorge_frequency = 0.0010f;
+    float gorge_width = 0.4f;
+    float gorge_variation = 0.0f;
+    float crease_onset = -0.2f;
     std::vector<std::array<float, 2>> continental_spline;
     std::vector<std::array<float, 2>> erosion_spline;
     std::vector<std::array<float, 2>> peaks_spline;
+    // Crowns above the saturated peaks spline; 0 metres means off.
+    float crown_height_m = 0.0f;
+    float crown_start = 0.62f;
+    float crown_frequency = 0.006f;
+    int crown_sharpness = 2;
 };
+
+// Steepness index of one crease term: size (crest rise or floor depth, metres) times
+// noise frequency over belt width. The steepest face of a belt is about 2 (crest) or
+// 2.1 (gorge wall) times this index times the gradient of the belt noise, which is of
+// order one to three. Past the limit below the faces stand as walls over most of a
+// belt's width, so the loader warns; the cross-setting bound is measured on the
+// finished map by mountain_probe (--require-walkable). The mountain candidates stay below 0.25.
+inline constexpr float kCreaseSlopeIndexWarn = 1.0f;
+inline float CreaseSlopeIndex(float size, float frequency, float width) {
+    return size * frequency / std::max(width, 1e-3f);
+}
 
 // generation_params.biomes. A preset opts INTO biomes by naming a
 // table: "biomes": {"table": "common/biomes.json"}. The table path is relative

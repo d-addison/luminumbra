@@ -56,8 +56,24 @@ TEST_F(RhiCompute, LuminanceGeometricMean) {
     EXPECT_NEAR(mean, 2.0f, 0.00001f);
     Capture("luminance.f32", &mean, sizeof(mean));
     ASSERT_TRUE(meter.history_valid());
-    meter.invalidate_history(HistoryReset::Resize);
-    EXPECT_TRUE(meter.history_valid());
+    const auto exposure = meter.history_state();
+    ASSERT_TRUE(exposure.key.has_value());
+    // Replace the bright texel with white. Keep the published mean of two and
+    // the pending reading of one across all three presentation changes.
+    glTextureSubImage2D(scene, 0, 1, 0, 1, 1, GL_RGBA, GL_FLOAT, pixels);
+    ASSERT_TRUE(meter.execute(ctx, LUMINUMBRA_SOURCE_ROOT));
+    for (const auto reason :
+         {HistoryReset::Resize, HistoryReset::WindowModeChange, HistoryReset::RenderScaleChange}) {
+        SCOPED_TRACE(static_cast<int>(reason));
+        meter.invalidate_history(reason);
+        EXPECT_TRUE(meter.history_valid());
+        EXPECT_EQ(meter.history_state().key, exposure.key);
+        EXPECT_EQ(meter.history_state().last_reset, exposure.last_reset);
+    }
+    ASSERT_NO_FATAL_FAILURE(Consume(meter, &mean, sizeof(mean)));
+    EXPECT_NEAR(mean, 1.0f, 0.00001f);
+    ASSERT_TRUE(meter.history_valid());
+    EXPECT_NE(meter.history_state().key, exposure.key);
     ASSERT_TRUE(meter.execute(ctx, LUMINUMBRA_SOURCE_ROOT));
     meter.invalidate_history(HistoryReset::WorldSwap);
     EXPECT_FALSE(meter.history_valid());
@@ -110,7 +126,7 @@ TEST_F(RhiCompute, FroxelInjectionAndIntegration) {
     const auto unpack = [](const Half4& pixel, std::size_t channel) {
         return glm::unpackHalf1x16(pixel[channel]);
     };
-    constexpr float density = 0.012f;
+    constexpr float density = 0.010f;
     EXPECT_NEAR(unpack(media.front(), 3), density, 0.00001f);
     float transmittance = 1;
     float integral = 0;
@@ -130,6 +146,42 @@ TEST_F(RhiCompute, FroxelInjectionAndIntegration) {
                 FAIL() << "nonuniform medium at " << i;
         }
     }
+    // The first slice of the centre ray samples almost exactly the eye height.
+    // Keep the same kernels while changing the sun, then rise one scale height.
+    const auto eye_density = [&] {
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+        std::array<float, 4> pixel{};
+        glGetTextureSubImage(static_cast<GLuint>(scatter),
+                             0,
+                             Froxel::kGridX / 2,
+                             Froxel::kGridY / 2,
+                             0,
+                             1,
+                             1,
+                             1,
+                             GL_RGBA,
+                             GL_FLOAT,
+                             static_cast<GLsizei>(sizeof(pixel)),
+                             pixel.data());
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return pixel.back();
+    };
+    ctx.sun.direction = {0, -1, 0};
+    ASSERT_TRUE(pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+    const float noon = eye_density();
+    EXPECT_NEAR(noon, .0018f, .000005f);
+    camera.Position.y = 42;
+    ASSERT_TRUE(pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_NEAR(eye_density(), noon * std::exp(-1.f), .000005f);
+    camera.Position.y = -200;
+    ctx.sun.direction = {0, 0, 1};
+    ctx.sun.intensity = .35f;
+    ASSERT_TRUE(pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_NEAR(eye_density(), noon + (density - noon) * .35f, .00001f);
+    ctx.sun.intensity = 0;
+    ASSERT_TRUE(pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_NEAR(eye_density(), noon, .000005f);
+    ctx.sun.intensity = 1;
     // Replay the warmed kernels with a real depth array and a red-only
     // transmission filter. The projection samples the middle of each layer.
     RenderResourceRegistry registry;

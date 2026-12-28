@@ -69,7 +69,9 @@ bool aabb_outside_frustum(const glm::vec3& aabb_min,
     return false;
 }
 
-// build a flat water sheet for a far tile. Emits one
+} // namespace
+
+// Build a flat water sheet for a far tile. Emits one
 // quad per sample-grid cell that touches a water-flagged sample, placed at the
 // global waterline (SEA_LEVEL). Vertices are region-local in X/Z (matching the
 // terrain mesh convention) and absolute in Y; normals point up; the material id
@@ -134,6 +136,7 @@ void BuildFarLodWaterSheet(const Luminumbra::World::FarLodTile& tile,
     }
 }
 
+namespace {
 Luminumbra::World::FarLodTile
 rebase_authoritative_tile(const Luminumbra::Systems::SHIELD_WorldSystem& world,
                           Luminumbra::World::FarLodTile&& stale,
@@ -580,12 +583,20 @@ bool derive_assembly_water(World::FarLodTile& tile,
 
 void AppendFarLodInlandWater(const Systems::SHIELD_WorldSystem& world,
                              const World::FarLodTile& tile,
-                             World::FarLodRegionMesh& out) {
+                             World::FarLodRegionMesh& out,
+                             std::vector<u8>* inland_flags) {
     const u32 n = tile.samples_per_side;
     const std::size_t count = static_cast<std::size_t>(n) * n;
     const auto& params = world.get_params();
-    if (n < 2 || tile.height_q.size() < count || (!params.rivers_enabled && !params.lakes_enabled))
+    if (n < 2 || tile.height_q.size() < count) {
         return;
+    }
+    if (inland_flags) {
+        inland_flags->assign(count, 0);
+    }
+    if (!params.rivers_enabled && !params.lakes_enabled) {
+        return;
+    }
     const int step = World::FarLodSampleStepMeters(tile.tier);
     const float origin_x = static_cast<float>(tile.rx) * kRegionSize;
     const float origin_z = static_cast<float>(tile.rz) * kRegionSize;
@@ -598,28 +609,49 @@ void AppendFarLodInlandWater(const Systems::SHIELD_WorldSystem& world,
                 world.WaterLevelAt(origin_x + static_cast<float>(x * static_cast<u32>(step)),
                                    origin_z + static_cast<float>(z * static_cast<u32>(step))) -
                 kFarInlandWaterDrop;
-            if (level > SEA_LEVEL && level > World::DequantizeFarLodHeight(tile.height_q[i]))
+            if (level > SEA_LEVEL && level > World::DequantizeFarLodHeight(tile.height_q[i])) {
                 surface[i] = level;
+                if (inland_flags) {
+                    (*inland_flags)[i] = World::kFarLodSampleFlagWater;
+                }
+            }
+        }
+    // A dry corner continues the wet level into the bank, so the terrain depth draws the
+    // waterline instead of the sample grid. All cells around it share that one level: a
+    // level per cell tore the sheet into a saw-toothed edge. The level follows the generated
+    // ground between the lowest and highest water beside it: the tile's own ground is already
+    // lowered along the channel and would pull the edge down into it.
+    std::vector<float> sheet = surface;
+    for (u32 z = 0; z < n; ++z)
+        for (u32 x = 0; x < n; ++x) {
+            const std::size_t i = static_cast<std::size_t>(z) * n + x;
+            if (surface[i] != kDry)
+                continue;
+            float low = std::numeric_limits<float>::max(), high = kDry;
+            for (u32 v = z > 0 ? z - 1 : 0; v <= std::min(z + 1, n - 1); ++v)
+                for (u32 u = x > 0 ? x - 1 : 0; u <= std::min(x + 1, n - 1); ++u)
+                    if (const float y = surface[static_cast<std::size_t>(v) * n + u]; y != kDry) {
+                        low = std::min(low, y);
+                        high = std::max(high, y);
+                    }
+            if (high != kDry)
+                sheet[i] =
+                    std::clamp(world.GetTerrainHeightAt(
+                                   origin_x + static_cast<float>(x * static_cast<u32>(step)),
+                                   origin_z + static_cast<float>(z * static_cast<u32>(step))),
+                               low,
+                               high);
         }
     for (u32 z = 0; z + 1 < n; ++z)
         for (u32 x = 0; x + 1 < n; ++x) {
             const std::size_t i = static_cast<std::size_t>(z) * n + x;
-            std::array<float, 4> level{
+            // Every corner of a cell with a wet corner has a level.
+            const std::array<float, 4> wet_level{
                 surface[i], surface[i + 1], surface[i + n + 1], surface[i + n]};
-            float wet_sum = 0.0f;
-            int wet = 0;
-            for (const float y : level)
-                if (y != kDry) {
-                    wet_sum += y;
-                    ++wet;
-                }
-            if (wet == 0)
+            if (std::ranges::all_of(wet_level, [](float y) { return y == kDry; }))
                 continue;
-            // A dry corner continues the wet level into the bank, so the terrain
-            // depth draws the waterline instead of the sample grid.
-            for (float& y : level)
-                if (y == kDry)
-                    y = wet_sum / static_cast<float>(wet);
+            const std::array<float, 4> level{
+                sheet[i], sheet[i + 1], sheet[i + n + 1], sheet[i + n]};
             const float x0 = static_cast<float>(x * static_cast<u32>(step));
             const float z0 = static_cast<float>(z * static_cast<u32>(step));
             const float x1 = x0 + static_cast<float>(step);

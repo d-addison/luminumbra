@@ -116,6 +116,7 @@ void WriteWaterMotionUniforms(Shader& shader,
     shader.setMat4("u_unjittered_view_projection", params.unjittered_view_proj);
     shader.setMat4("u_prev_view_projection", ctx.prev_view_proj);
     shader.setVec3("u_camera_pos", camera.Position);
+    shader.setVec3("u_prev_camera_pos", reject ? params.eye : params.prev_eye);
     shader.setVec2("u_screen_size", glm::vec2(ctx.internal_w(), ctx.internal_h()));
     shader.setFloat("u_time", ctx.time_seconds);
     shader.setFloat("u_prev_time", reject ? ctx.time_seconds : ctx.prev_time);
@@ -188,6 +189,8 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
         .flow_velocity = input.flow_velocity,
         .history_valid = ctx.motion_history_valid,
         .surface_servable = input.surface_servable,
+        .eye = camera.Position,
+        .prev_eye = ctx.prev_eye.value_or(camera.Position),
     };
     const WaterMotionPolicy motion_policy = EvaluateWaterMotionPolicy(motion_params);
     m_last_motion_policy = motion_policy;
@@ -206,6 +209,12 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
             glm::vec2(ctx.internal_w(), ctx.internal_h())); // samples the internal scene
         draw_shader->setFloat("u_time", ctx.time_seconds);
         draw_shader->setVec3("u_sun_direction", ctx.sun.direction);
+        const auto& cloud = ctx.cloud_state;
+        draw_shader->setInt("u_cloudShadowEnabled", cloud.enabled && cloud.shadow_enabled);
+        draw_shader->setVec3("u_cloudFieldMap", ctx.cloud_field.map);
+        draw_shader->setFloat("u_cloudPlaneHeight", cloud.plane_height);
+        draw_shader->setFloat("u_cloudShadowStrength", cloud.shadow_strength);
+        draw_shader->setVec3("u_cloudSunDir", cloud.sun_travel_dir);
         draw_shader->setVec3("u_sun_color", ctx.sun.color);
         const glm::vec3 incident =
             incident_light(ctx.sun.color, ctx.sun.direction, ctx.sky_ambient_color);
@@ -213,10 +222,11 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
         draw_shader->setVec3(
             "u_sky_color",
             approximate_sky_reflection_color(ctx.sun.intensity, incident, ctx.sky_ambient_color));
-        draw_shader->setVec3("u_shallow_color", glm::vec3(0.3, 0.8, 0.7));
-        draw_shader->setVec3("u_deep_color", glm::vec3(0.02, 0.18, 0.34));
-        draw_shader->setFloat("u_water_depth_scaler", 0.2f);
-        draw_shader->setFloat("u_reflection_power", 0.7f);
+        // The far sheet uses the same tints and reflection gain in lighting_pass.frag.
+        draw_shader->setVec3("u_shallow_color", glm::vec3(0.06, 0.16, 0.13));
+        draw_shader->setVec3("u_deep_color", glm::vec3(0.015, 0.065, 0.095));
+        draw_shader->setFloat("u_water_depth_scaler", 0.45f);
+        draw_shader->setFloat("u_reflection_power", 0.92f);
     };
     const auto attribute = [](const WaterDrawItem& item) {
         if (auto* capture = GBufferDiagnosticCapture::Current()) {
@@ -281,7 +291,8 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
         {"u_normal_map", m_textures.normal, Rhi::ViewDimension::Image2D, unbound},
         {"u_flow_map", flow_texture, Rhi::ViewDimension::Image2D, unbound},
         {"u_caustics_texture", m_textures.caustics(), Rhi::ViewDimension::Image2D, unbound},
-        {"u_underwater_texture", m_textures.underwater, Rhi::ViewDimension::Image2D, unbound},
+        {"u_cloudField", ctx.cloud_field.texture, Rhi::ViewDimension::Image2D, true, 15},
+        {"u_underwater_texture", m_textures.underwater, Rhi::ViewDimension::Image2D, unbound, 5},
     };
     const Rhi::SampledTexture motion_textures[] = {
         {"u_opaque_depth", depth, Rhi::ViewDimension::Image2D, unbound},

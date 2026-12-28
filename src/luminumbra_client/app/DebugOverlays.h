@@ -14,6 +14,7 @@ struct GLFWwindow;
 
 namespace Luminumbra::Client {
 class IAudioManager;
+class LocalBodyHost;
 class RmlUiManager;
 } // namespace Luminumbra::Client
 namespace Luminumbra::Rendering {
@@ -36,6 +37,7 @@ namespace Luminumbra::Client::App {
 // Gameplay HUD and free-camera screenshots. Runs after render_frame and before the UI is
 // drawn, and only reads the world. Interactive play only.
 void UpdateGameplayHud(ClientAppContext& app,
+                       const LocalBodyHost& player,
                        GameState currentState,
                        GLFWwindow* window,
                        const std::string& root_path_str,

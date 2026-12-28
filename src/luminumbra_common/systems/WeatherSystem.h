@@ -224,6 +224,20 @@ public:
     // storm contribution). In-region reads the precip field; out-of-region
     // returns the category base only.
     [[nodiscard]] float PrecipitationAt(const Vec3& world_pos) const;
+    // The local grid and storm index are read-only during water. Recheck the source
+    // each pass because its dependencies can be rebound independently.
+    [[nodiscard]] bool CanSamplePrecipitationInParallel() const noexcept {
+        const auto* source = m_sessionBinding.session;
+        return !m_regional_sample && (!source || source->CanSampleRegionalWeatherInParallel());
+    }
+    // Rain alone: zero while it snows. `sustained` is what the region or the schedule holds
+    // for minutes; `total` adds the storm cells, which pass in seconds. Rules that need
+    // lasting rain, such as putting out a fire, judge it by `sustained`.
+    struct Rain {
+        float sustained = 0.0f; // [0, 1]
+        float total = 0.0f;     // [sustained, 1]
+    };
+    [[nodiscard]] Rain RainAt(const Vec3& world_pos) const;
     // Full replicated sample (category + precip + nearest-storm + advected wind).
     [[nodiscard]] WeatherSample SampleAt(const Vec3& world_pos) const;
 

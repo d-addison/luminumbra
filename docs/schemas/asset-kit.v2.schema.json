@@ -173,9 +173,58 @@
         }
       }
     },
+    "plantStage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stage", "lods"],
+      "properties": {
+        "stage": {"enum": ["sprout", "young", "adult", "old", "dead"]},
+        "lods": {"$ref": "#/$defs/lods"},
+        "closeup_triangles": {"type": "integer", "minimum": 1, "maximum": 20000},
+        "closeup_reason": {"type": "string", "pattern": "[^ \\t\\r\\n\\f\\v]"}
+      },
+      "dependentRequired": {
+        "closeup_triangles": ["closeup_reason"],
+        "closeup_reason": ["closeup_triangles"]
+      },
+      "if": {"required": ["closeup_triangles"]},
+      "then": {"properties": {"stage": {"enum": ["adult", "old"]}}}
+    },
+    "plantGrowth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "root", "up", "texture_page", "grows", "stages"],
+      "properties": {
+        "schema": {"const": "luminumbra.plant_growth.v1"},
+        "root": {"const": [0, 0, 0]},
+        "up": {"const": "+Y"},
+        "texture_page": {"$ref": "#/$defs/id"},
+        "grows": {
+          "type": "boolean",
+          "description": "True when every model carries _GROWTH_ORDER. A change of stage always plays as growth, parts appearing or withering in order and never a dissolve; without the stream the client orders points by height above the root."
+        },
+        "stages": {
+          "type": "array",
+          "minItems": 5,
+          "maxItems": 5,
+          "allOf": [{"items": {"$ref": "#/$defs/plantStage"}}],
+          "prefixItems": [
+            {"properties": {"stage": {"const": "sprout"}}},
+            {"properties": {"stage": {"const": "young"}}},
+            {"properties": {"stage": {"const": "adult"}}},
+            {"properties": {"stage": {"const": "old"}}},
+            {"properties": {"stage": {"const": "dead"}}}
+          ],
+          "description": "Each stage has the same levels. Adult lods must match the part."
+        }
+      }
+    },
     "biomePart": {
       "type": "object",
       "additionalProperties": false,
+      "if": {"required": ["plant_growth"]},
+      "then": {"properties": {"kind": {"const": "scatter"}}},
+      "else": {"properties": {"lods": {"$ref": "#/$defs/shortLods"}}},
       "required": [
         "id",
         "kind",
@@ -196,8 +245,9 @@
           "$ref": "#/$defs/id"
         },
         "lods": {
-          "$ref": "#/$defs/shortLods"
-        }
+          "$ref": "#/$defs/lods"
+        },
+        "plant_growth": {"$ref": "#/$defs/plantGrowth"}
       }
     },
     "propPart": {

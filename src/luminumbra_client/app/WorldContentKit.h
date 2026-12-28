@@ -80,6 +80,22 @@ struct KitProp {
     bool morph = false; // GLBs are validated with the morph profile and may carry targets.
 };
 
+struct KitPlantStage {
+    std::string stage;
+    std::vector<std::string> lodGlbs;
+    std::vector<std::optional<double>> maxDeviationM;
+    std::optional<std::size_t> closeupTriangles;
+    std::string closeupReason;
+};
+
+struct KitPlantGrowth {
+    // Every stage is rooted at the origin with +Y up.
+    std::string texturePage;
+    bool grows = false;
+    std::vector<KitPlantStage> stages; // Sprout, young, adult, old, dead.
+    std::vector<std::string> warnings; // Outline advice survives bundle and variation joins.
+};
+
 struct KitPart {
     std::string kind;
     std::string soundId;              // Empty for props, whose audio comes from material_id.
@@ -88,6 +104,7 @@ struct KitPart {
     bool held = false;
     bool hero = false;
     std::vector<std::optional<double>> maxDeviationM; // Parallel to lodGlbs.
+    std::optional<KitPlantGrowth> plantGrowth{};      // lodGlbs above stays the adult chain.
 
     [[nodiscard]] unsigned LodPixelLimit() const {
         return held || hero ? 1U : 2U;
@@ -160,6 +177,8 @@ struct WorldContentKit {
     std::vector<BiomeContent> biomes; // First-match order, not indexed by biome ID.
     std::map<std::string, std::vector<std::string>> speciesVariants;
     std::set<std::string> treeSpecies;
+    // Scatter part to its one-based cover surface page. Empty: procedural blades.
+    std::map<std::string, std::uint32_t> coverSlots;
     KitAdmission admission = KitAdmission::Mod;
     std::vector<std::string> warnings;
     VariationSets variations;
@@ -223,6 +242,12 @@ void ValidateOfficialModSet(std::span<const WorldContentKit> kits);
 // Offline member parsing only. The delivery checker resolves the physical material IDs
 // and joins the inventory to decoded members before admitting the kit.
 void ValidateAssetKitManifest(std::string_view manifest);
+
+// Check one pinned stage model for single-file compilation. Returns its grows declaration.
+// Cross-stage comparisons and bundle budgets remain the responsibility of LoadAssetKit.
+[[nodiscard]] bool ValidatePlantMember(std::string_view manifest,
+                                       const std::string& name,
+                                       std::span<const std::uint8_t> bytes);
 
 // Canonical manifest digest used as the pin for LoadAssetKit.
 [[nodiscard]] std::string AssetKitDigest(std::string_view manifest);

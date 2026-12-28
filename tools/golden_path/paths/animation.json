@@ -1,0 +1,64 @@
+{
+  "version": 2,
+  "id": "animation",
+  "extends": "base",
+  "focus": "Split motion into phases. Compare matched key poses and contacts in frame strips.",
+  "steps": [
+    {
+      "id": "wear",
+      "skip": "The clip has no repair state."
+    },
+    {
+      "id": "hands",
+      "check": "Inspect extremities for sliding, contact and believable recovery."
+    },
+    {
+      "id": "sketches",
+      "skip": "The owner already accepted the reference for this kind of result."
+    },
+    {
+      "id": "blockout",
+      "skip": "A picture or sound has no true size block."
+    },
+    {
+      "id": "standin",
+      "skip": "A picture or sound has no grey stand-in."
+    },
+    {
+      "id": "surfaces",
+      "skip": "A picture or sound has no surface layers."
+    },
+    {
+      "id": "bake",
+      "skip": "A picture or sound has nothing to bake."
+    },
+    {
+      "id": "rig",
+      "skip": "A picture or sound has no joints."
+    },
+    {
+      "id": "simulate",
+      "skip": "Nothing here needs a simulation."
+    },
+    {
+      "id": "light",
+      "skip": "A picture or sound is not lit by the game."
+    },
+    {
+      "id": "lod",
+      "skip": "A picture or sound has no distance levels."
+    },
+    {
+      "id": "export",
+      "skip": "The game reads the result from its shared data."
+    },
+    {
+      "id": "wire",
+      "skip": "A picture or sound has no events to link."
+    },
+    {
+      "id": "playtest",
+      "skip": "The first use check covers the play test for this kind."
+    }
+  ]
+}

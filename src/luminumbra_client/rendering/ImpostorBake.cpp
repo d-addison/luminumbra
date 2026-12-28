@@ -16,6 +16,7 @@
 
 #include <fstream>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -27,6 +28,7 @@ TreeBakeMaterials TreeMaterials(const RenderPipeline& rp) {
     for (std::size_t i = 0; i < result.parts.size(); ++i)
         if (const auto* texture = rp.static_model_tex(Canopy::Key(i)))
             result.parts[i] = *texture;
+    result.images = rp.static_model_images();
     return result;
 }
 
@@ -151,7 +153,7 @@ RenderedAtlas RenderAtlas(const std::string& rootDir,
     for (std::size_t role = 0; role < parts.size(); ++role) {
         if (parts[role].absent)
             continue;
-        parts[role].maps = Rhi::atlas_page(resources, role, materials.parts[role].mapNames);
+        parts[role].maps = Rhi::atlas_page(resources, role, materials.parts[role]);
         leafLight |= parts[role].transmitted_light > 0;
     }
     const Rhi::AtlasBake command{resources,
@@ -198,9 +200,15 @@ TreeAtlasBake BakeRuntimeTreeAtlas(const std::string& root,
     result.radius = atlas.radius;
     const auto width = static_cast<unsigned>(atlas.size);
     result.albedo = Kit::EncodeAtlas(atlas.rgba, width, tier.side);
+    std::vector<std::uint8_t> coverage(tier.side * tier.side);
+    for (unsigned y = 0; y < width; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            coverage[y * tier.side + x] = atlas.rgba[4 * (y * width + x) + 3];
+        }
+    }
     if (!atlas.textures.read_normal_rgb(atlas.rgba, true))
         throw std::runtime_error("failed to read impostor surface");
-    result.normal = Kit::EncodeAtlas(atlas.rgba, width, tier.side);
+    result.normal = Kit::EncodeAtlas(atlas.rgba, width, tier.side, std::move(coverage));
     return result;
 }
 
@@ -298,7 +306,9 @@ ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(const std::string& rootDir
 
 ImpostorAtlasTextures BakeCanopyAtlas(const Canopy& tree, const TreeBakeMaterials& materials) {
     ImpostorAtlasTextures out;
-    if (!materials.albedo || !materials.normal || !materials.surface) {
+    const auto& [albedo, normal, surface] = materials.images;
+    if ((!materials.albedo || !materials.normal || !materials.surface) &&
+        (!albedo || !normal || !surface)) {
         out.error = "missing canopy materials";
         return out;
     }

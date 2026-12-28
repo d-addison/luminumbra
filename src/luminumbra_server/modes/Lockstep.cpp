@@ -86,11 +86,7 @@ bool LockstepApplyStep(std::uint64_t /*tick*/,
 
 void LockstepCaptureHashes(std::uint64_t tick, Luminumbra::Net::HashMsg& out, void* user) {
     auto* ctx = static_cast<LockstepPeerContext*>(user);
-    Luminumbra::Persistence::WorldStreamingStateSubHashes sub;
-    ctx->runner->ComputeWorldHashAndSubHashes(out.world_hash, sub);
-    out.terrain = sub.terrain;
-    out.water = sub.water;
-    out.entities = sub.entities;
+    ctx->runner->CaptureLockstepHashes(tick, out);
     // Fault injection: deliberately corrupt this peer's authoritative hashes from
     // corrupt_from_tick so the oracle MUST detect a divergence (prove it is not vacuous).
     if (ctx->corrupt_from_tick != 0 && tick >= ctx->corrupt_from_tick) {
@@ -279,6 +275,9 @@ int RunLockstepLoopback(const ServerCliOptions& options,
     for (; pumps < max_pumps; ++pumps) {
         // Prepare both peers before either PumpTick schedules or consumes input.
         // A retry leaves both input sets and agreed ticks available for replay.
+        using Luminumbra::world::GameSession;
+        const GameSession::PlantCollisionScope host_entry(*host_runner->Session());
+        const GameSession::PlantCollisionScope peer_entry(*peer_runner->Session());
         bool retry = false;
         bool terminal = false;
         for (auto* runner : {host_runner.get(), peer_runner.get()}) {

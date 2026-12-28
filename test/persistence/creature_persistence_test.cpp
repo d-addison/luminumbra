@@ -197,6 +197,45 @@ void EveryComponent(entt::registry& r, entt::entity e, entt::entity target) {
         Nondefault(c.activity);
     }
     {
+        auto& c = r.get_or_emplace<C::CreatureWoundComponent>(e);
+        Nondefault(c.health);
+        Nondefault(c.from_x);
+        Nondefault(c.from_z);
+        Nondefault(c.hit_tick);
+    }
+    {
+        auto& c = r.get_or_emplace<C::CreatureThreatComponent>(e);
+        c.stage = C::CreatureThreatStage::WindUp;
+        c.since = 90;
+        c.until = 105;
+        c.seen_tick = 100; // the latest of the ticks behind it
+        c.target = 7;
+        c.target_generation = 2;
+        c.aim_x_mm = -900;
+        c.aim_z_mm = 1200;
+        c.chase_tick = 80;
+        c.start_x_mm = -11;
+        c.start_z_mm = 12;
+        c.mark_tick = 85;
+        c.mark_x_mm = -13;
+        c.mark_z_mm = 14;
+        c.strike_tick = 40;
+    }
+    {
+        auto& c = r.get_or_emplace<C::CreatureFlightComponent>(e);
+        Nondefault(c.mode);
+        Nondefault(c.agl);
+        c.heading_x = 0.6f; // a saved heading is a unit vector
+        c.heading_z = 0.8f;
+        Nondefault(c.vertical_speed);
+        Nondefault(c.energy);
+        Nondefault(c.mode_ticks);
+        Nondefault(c.anchor_x);
+        Nondefault(c.anchor_z);
+        Nondefault(c.circle_dir);
+        Nondefault(c.site_valid);
+    }
+    {
         auto& c = r.get_or_emplace<C::AlarmComponent>(e);
         Nondefault(c.level);
         Nondefault(c.alarmed);
@@ -550,6 +589,51 @@ void ExpectEveryField(const entt::registry& original,
         ExpectValue(actual.activity, expected.activity);
     }
     {
+        SCOPED_TRACE("CreatureWoundComponent");
+        const auto& expected = original.get<C::CreatureWoundComponent>(source);
+        const auto& actual = restored.get<C::CreatureWoundComponent>(destination);
+        ExpectValue(actual.health, expected.health);
+        ExpectValue(actual.from_x, expected.from_x);
+        ExpectValue(actual.from_z, expected.from_z);
+        ExpectValue(actual.hit_tick, expected.hit_tick);
+    }
+    {
+        SCOPED_TRACE("CreatureThreatComponent");
+        const auto& expected = original.get<C::CreatureThreatComponent>(source);
+        const auto& actual = restored.get<C::CreatureThreatComponent>(destination);
+        ExpectValue(actual.stage, expected.stage);
+        ExpectValue(actual.since, expected.since);
+        ExpectValue(actual.until, expected.until);
+        ExpectValue(actual.seen_tick, expected.seen_tick);
+        ExpectValue(actual.target, expected.target);
+        ExpectValue(actual.target_generation, expected.target_generation);
+        ExpectValue(actual.aim_x_mm, expected.aim_x_mm);
+        ExpectValue(actual.aim_z_mm, expected.aim_z_mm);
+        ExpectValue(actual.chase_tick, expected.chase_tick);
+        ExpectValue(actual.start_x_mm, expected.start_x_mm);
+        ExpectValue(actual.start_z_mm, expected.start_z_mm);
+        ExpectValue(actual.mark_tick, expected.mark_tick);
+        ExpectValue(actual.mark_x_mm, expected.mark_x_mm);
+        ExpectValue(actual.mark_z_mm, expected.mark_z_mm);
+        ExpectValue(actual.strike_tick, expected.strike_tick);
+    }
+    {
+        SCOPED_TRACE("CreatureFlightComponent");
+        const auto& expected = original.get<C::CreatureFlightComponent>(source);
+        const auto& actual = restored.get<C::CreatureFlightComponent>(destination);
+        ExpectValue(actual.mode, expected.mode);
+        ExpectValue(actual.agl, expected.agl);
+        ExpectValue(actual.heading_x, expected.heading_x);
+        ExpectValue(actual.heading_z, expected.heading_z);
+        ExpectValue(actual.vertical_speed, expected.vertical_speed);
+        ExpectValue(actual.energy, expected.energy);
+        ExpectValue(actual.mode_ticks, expected.mode_ticks);
+        ExpectValue(actual.anchor_x, expected.anchor_x);
+        ExpectValue(actual.anchor_z, expected.anchor_z);
+        ExpectValue(actual.circle_dir, expected.circle_dir);
+        ExpectValue(actual.site_valid, expected.site_valid);
+    }
+    {
         SCOPED_TRACE("AlarmComponent");
         const auto& expected = original.get<C::AlarmComponent>(source);
         const auto& actual = restored.get<C::AlarmComponent>(destination);
@@ -875,6 +959,9 @@ TEST(CreaturePersistence, EveryComponentAndEveryFieldRoundTripsBitExactly) {
     ASSERT_EQ(components.at("Decay").at("data").size(), 4u) << "Decay";
     ASSERT_EQ(components.at("Thirst").at("data").size(), 5u) << "Thirst";
     ASSERT_EQ(components.at("Circadian").at("data").size(), 2u) << "Circadian";
+    ASSERT_EQ(components.at("Flight").at("data").size(), 11u) << "Flight";
+    ASSERT_EQ(components.at("Wound").at("data").size(), 4u) << "Wound";
+    ASSERT_EQ(components.at("Threat").at("data").size(), 15u) << "Threat";
     ASSERT_EQ(components.at("Alarm").at("data").size(), 2u) << "Alarm";
     ASSERT_EQ(components.at("PackHunter").at("data").size(), 3u) << "PackHunter";
     ASSERT_EQ(components.at("Territory").at("data").size(), 4u) << "Territory";
@@ -907,7 +994,7 @@ TEST(CreaturePersistence, EveryComponentAndEveryFieldRoundTripsBitExactly) {
     ASSERT_EQ(components.at("WaterSource").at("data").size(), 1u) << "WaterSource";
     ASSERT_EQ(components.at("WaterFlowSource").at("data").size(), 1u) << "WaterFlowSource";
     ASSERT_EQ(components.at("Controller").at("data").size(), 1u);
-    ASSERT_EQ(components.size(), 41u);
+    ASSERT_EQ(components.size(), 44u); // Threat is the newest
     EXPECT_FALSE(components.contains("CreaturePhysics"));
     EXPECT_EQ(components.at("Creature").at("data").at("wish_z_bits"), 0x80000000u);
     const auto bytes = A::SerializeCreatureSnapshot(snapshot);
@@ -1001,6 +1088,58 @@ TEST(CreaturePersistence, DurablePlantReferencesResolveAndUnsupportedOrWrongKind
     const auto stale = r.get<C::SensesComponent>(e).nearest_food_source;
     r.destroy(stale);
     EXPECT_THROW(A::BuildCreatureSnapshot(r), std::invalid_argument);
+}
+
+TEST(CreaturePersistence, GrowthAndParentSurviveRemappingAndDeath) {
+    A::GrowthProfile profile;
+    profile.young.size = 500;
+    profile.old.size = 950;
+    for (const auto age : {50u, 300u, 900u}) {
+        entt::registry source;
+        const auto parent = Creature(source, 1);
+        const auto child = Creature(source, 2);
+        auto& genome = source.emplace<C::CreatureGenomeComponent>(child);
+        genome.generation = 1;
+        genome.parent = parent;
+        genome.age_ticks = age;
+        auto& life = source.emplace<C::MortalComponent>(child);
+        life.age_ticks = age;
+        life.lifespan_ticks = 1000;
+        life.dead = 1;
+        const auto bytes = A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(source));
+        A::CreatureSnapshot snapshot;
+        std::string error;
+        ASSERT_TRUE(A::LoadCreatureSnapshot(bytes, snapshot, error)) << error;
+        entt::registry restored;
+        (void)restored.create();
+        A::ApplyCreatureSnapshot(restored, snapshot);
+        ASSERT_EQ(restored.view<C::CreatureGenomeComponent>().size(), 1u);
+        const auto copy = *restored.view<C::CreatureGenomeComponent>().begin();
+        const auto link = restored.get<C::CreatureGenomeComponent>(copy).parent;
+        ASSERT_TRUE(restored.valid(link));
+        EXPECT_NE(link, parent);
+        EXPECT_EQ(restored.get<C::CreatureRegionComponent>(link).persistent_id, 1u);
+        A::RunLifespanOnTick(restored);
+        const auto& after = restored.get<C::MortalComponent>(copy);
+        EXPECT_EQ(after.age_ticks, age);
+        EXPECT_EQ(profile.Stage(after.age_ticks, after.lifespan_ticks), profile.Stage(age, 1000));
+        EXPECT_EQ(profile.At(after.age_ticks, after.lifespan_ticks), profile.At(age, 1000));
+        EXPECT_EQ(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(restored)), bytes);
+        auto invalid = snapshot;
+        invalid.entities.back().components.at("Mortal")["data"]["lifespan_ticks"] = 0;
+        EXPECT_FALSE(
+            A::LoadCreatureSnapshot(A::SerializeCreatureSnapshot(invalid), snapshot, error));
+        invalid = snapshot;
+        invalid.entities.back().components.at("Genome")["data"]["parent"]["kind"] = "plant";
+        EXPECT_FALSE(
+            A::LoadCreatureSnapshot(A::SerializeCreatureSnapshot(invalid), snapshot, error));
+        for (const auto id : {0u, 2u, 99u}) {
+            auto broken = snapshot;
+            broken.entities.back().components.at("Genome")["data"]["parent"]["id"] = id;
+            EXPECT_FALSE(
+                A::LoadCreatureSnapshot(A::SerializeCreatureSnapshot(broken), snapshot, error));
+        }
+    }
 }
 
 TEST(CreaturePersistence, ForwardAndCyclicReferencesUseTwoPassRestore) {
@@ -1118,6 +1257,111 @@ TEST(CreaturePersistence, UnknownVersionsKeysTypesBoundsAndNonfiniteBitsRefuseAt
     EXPECT_FALSE(A::LoadCreatureSnapshot(std::string(A::kMaxCreatureBytes + 1, ' '), out, error));
     EXPECT_FALSE(
         A::LoadCreatureSnapshot(std::string(40, '[') + "0" + std::string(40, ']'), out, error));
+}
+
+TEST(CreaturePersistence, SaveWithoutFlightLoadsGroundedAndBadFlightRefuses) {
+    entt::registry r;
+    const auto e = Creature(r, 1);
+    const auto baseline = A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r));
+    // An older save has no Flight entry: the creature loads without the component (grounded).
+    entt::registry restored;
+    A::CreatureSnapshot loaded;
+    std::string error;
+    ASSERT_TRUE(A::LoadCreatureSnapshot(baseline, loaded, error)) << error;
+    A::ApplyCreatureSnapshot(restored, loaded);
+    EXPECT_EQ(restored.view<C::CreatureFlightComponent>().size(), 0u);
+
+    r.emplace<C::CreatureFlightComponent>(e);
+    const auto parsed =
+        nlohmann::json::parse(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)));
+    ASSERT_TRUE(parsed["entities"][0]["components"].contains("Flight"));
+    const auto refuses = [&](const auto& change) {
+        auto j = parsed;
+        change(j);
+        A::CreatureSnapshot out;
+        std::string why;
+        return !A::LoadCreatureSnapshot(j.dump(), out, why);
+    };
+    EXPECT_FALSE(refuses([](auto&) {}));
+    EXPECT_TRUE(
+        refuses([](auto& j) { j["entities"][0]["components"]["Flight"]["data"]["mode"] = 9; }));
+    EXPECT_TRUE(refuses([](auto& j) {
+        j["entities"][0]["components"]["Flight"]["data"]["heading_x_bits"] = 0;
+        j["entities"][0]["components"]["Flight"]["data"]["heading_z_bits"] = 0;
+    }));
+    EXPECT_TRUE(refuses([](auto& j) { j["entities"][0]["components"]["Flight"]["version"] = 2; }));
+}
+
+TEST(CreaturePersistence, SaveWithoutWoundLoadsUnhurtAndImpossibleWoundRefuses) {
+    entt::registry r;
+    const auto e = Creature(r, 1);
+    const auto unhurt =
+        nlohmann::json::parse(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)));
+    EXPECT_FALSE(unhurt["entities"][0]["components"].contains("Wound"));
+    // An older save has no Wound entry: the creature loads without the component, so unhurt.
+    const auto load = [](const nlohmann::json& saved) {
+        entt::registry restored;
+        A::CreatureSnapshot loaded;
+        std::string error;
+        EXPECT_TRUE(A::LoadCreatureSnapshot(saved.dump(), loaded, error)) << error;
+        A::ApplyCreatureSnapshot(restored, loaded);
+        EXPECT_EQ(restored.view<C::CreatureComponent>().size(), 1u);
+        std::vector<std::uint32_t> wounds;
+        for (const auto [entity, wound] : restored.view<C::CreatureWoundComponent>().each())
+            wounds.push_back(wound.health);
+        return wounds;
+    };
+    EXPECT_TRUE(load(unhurt).empty());
+    r.emplace<C::CreatureWoundComponent>(e).health = 1;
+    const auto hurt =
+        nlohmann::json::parse(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)));
+    EXPECT_EQ(load(hurt), std::vector<std::uint32_t>{1});
+    const auto refuses = [&](const char* key, const nlohmann::json& value) {
+        auto j = hurt;
+        j["entities"][0]["components"]["Wound"]["data"][key] = value;
+        A::CreatureSnapshot out;
+        std::string why;
+        return !A::LoadCreatureSnapshot(j.dump(), out, why);
+    };
+    EXPECT_FALSE(refuses("health", 1'000'000));
+    EXPECT_TRUE(refuses("health", 0));
+    EXPECT_TRUE(refuses("health", 1'000'001));
+    EXPECT_TRUE(refuses("from_x_bits", 0x7FC00000u)) << "no place";
+    EXPECT_TRUE(refuses("flees", true)) << "worked out, not saved";
+}
+
+TEST(CreaturePersistence, SaveWithoutThreatLoadsCalmAndImpossibleThreatRefuses) {
+    entt::registry r;
+    const auto e = Creature(r, 1);
+    const auto calm =
+        nlohmann::json::parse(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)));
+    EXPECT_FALSE(calm["entities"][0]["components"].contains("Threat"));
+    auto& threat = r.emplace<C::CreatureThreatComponent>(e);
+    threat.stage = C::CreatureThreatStage::WindUp;
+    threat.target = 1;
+    threat.since = threat.seen_tick = 100;
+    threat.until = 115;
+    threat.chase_tick = threat.mark_tick = 90;
+    threat.aim_x_mm = 1500;
+    const auto attacks =
+        nlohmann::json::parse(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)));
+    const auto refuses = [&](const char* key, const nlohmann::json& value) {
+        auto j = attacks;
+        j["entities"][0]["components"]["Threat"]["data"][key] = value;
+        A::CreatureSnapshot out;
+        std::string why;
+        return !A::LoadCreatureSnapshot(j.dump(), out, why);
+    };
+    EXPECT_FALSE(refuses("target", 2));
+    EXPECT_TRUE(refuses("target", 0)) << "somebody";
+    EXPECT_TRUE(refuses("stage", 5));
+    for (const char* tick : {"since", "chase_tick", "mark_tick", "strike_tick"})
+        EXPECT_TRUE(refuses(tick, 101)) << tick << " is not in the future";
+    EXPECT_TRUE(refuses("chase_tick", 0)) << "a strike follows a chase";
+    EXPECT_TRUE(refuses("aim_x_mm", 0)) << "a strike has a direction";
+    EXPECT_TRUE(refuses("aim_x_mm", 10'001)) << "a strike is short";
+    EXPECT_TRUE(refuses("mark_z_mm", 1'000'000'001));
+    EXPECT_TRUE(refuses("steers", true)) << "worked out, not saved";
 }
 
 TEST(CreaturePersistence, CompleteProjectionDetectsFieldsMissingFromLegacyEcologyHash) {

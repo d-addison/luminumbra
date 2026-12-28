@@ -46,6 +46,26 @@ public:
         return m_draw.scale_plants(m_scale_program.handle(), changes, signature);
     }
 
+    // Growth playback for the plants that are changing stage. Both are
+    // absent for a field at rest. `has_growth_kernel` is false when the
+    // kernel could not be built, and then a stage change shows at once.
+    bool has_growth_kernel() const {
+        return static_cast<bool>(m_grow_program);
+    }
+    [[nodiscard]] bool set_growth_streams(std::span<const float> order,
+                                          std::span<const std::uint32_t> start_words) {
+        return m_draw.set_growth_streams(order, start_words);
+    }
+    std::size_t growth_stream_bytes() const {
+        return m_draw.growth_stream_bytes();
+    }
+    void release_growth_streams() {
+        m_draw.release_growth_streams();
+    }
+    [[nodiscard]] bool grow_plants(std::span<const Rhi::PlantGrow> plants) {
+        return m_draw.grow_plants(m_grow_program.handle(), plants);
+    }
+
     void set_enabled(bool on) {
         m_enabled = on;
     }
@@ -88,6 +108,7 @@ public:
 private:
     std::unique_ptr<Shader> m_shader;
     Rhi::Program m_scale_program;
+    Rhi::Program m_grow_program;
     Rhi::PlantDraw m_draw;
     std::size_t m_changes = 0;
     bool m_enabled = false;

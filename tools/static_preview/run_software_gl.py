@@ -33,6 +33,7 @@ EXPECTED_CASES = frozenset({
         "BrushedConductorHighlightFollowsUvRotation",
         "FinishTagsPreserveModerateGlowAcrossTheBloomThreshold",
         "EmissionProfileDrivesHdrInDarknessWithoutStackingSourceStrength",
+        "LivingTipsBloomAtNightAndGoDarkByDay",
         "MaskedHdrTileBloomsAcrossTheUnlitEdge",
         "SubsurfaceSphereWrapsTheTerminatorAndTransmitsTintedBacklight",
         "OrthographicSpecularUsesParallelRaysAndPerspectiveRestoresPointEye",
@@ -65,10 +66,17 @@ SHADER_CASES = frozenset({("ShaderScene", name) for name in (
     "BirchAndPineTurnByStandAndKeepUnrampedCardsUnchanged",
     "CanopyReducesCoveredSnowTexelsAndHollowsCollectWater",
     "GrassHasSeparatedBladesAndClutterHasCutoutCorners")} | {
+        ("CoverScene", name) for name in ("ALeafIsLitFromBehindAndAPageNeverBoundKeepsTheBlade",
+                                          "TheCostOfADensePatch")} | {
         ("HdrScene", name) for name in ("GlossyMetalVarianceAgainstSixteenSamples",
                                         "IndirectSpecularUsesViewDependentOcclusion",
                                         "EmissionBloomThresholdAndTonemapOnly",
                                         "AuthoredLookShapesThePresentedPicture")})
+
+PARTICLE_CASES = frozenset({("ParticleMotionGl", name) for name in (
+    "FullCatalogueRepeatsPixelForPixel", "DryCatalogueKeepsTheViewClearByDayAndNight",
+    "PassingTheDustAndSprayKeepsTheRouteVisible",
+    "FixedStepFramesRepeatPixelForPixelForAWorldSeed")})
 
 SHADERBALL_CASES = frozenset({("ShaderBallCapture", "EveryFinishClassUnderEveryPinnedRig")})
 SHADERBALL_CHECK = Path(__file__).resolve().parents[1] / 'shaderball' / 'band_check.py'
@@ -100,7 +108,10 @@ def main():
     destination.add_argument('--output')
     # Repeatable registrations get a fresh child directory per invocation.
     destination.add_argument('--output-parent')
-    parser.add_argument('--profile', choices=('static-preview', 'shader-scenes', 'shaderball', 'matlib'), default='static-preview')
+    parser.add_argument('--profile',
+                        choices=('static-preview', 'shader-scenes', 'shaderball', 'matlib',
+                                 'particles'),
+                        default='static-preview')
     args = parser.parse_args()
     if args.output:
         output = Path(args.output)
@@ -143,7 +154,12 @@ def main():
                 env['LUMINUMBRA_SHADER_SCENE_OUTPUT'] = str(output.resolve())
             if args.profile == 'shaderball':
                 env['LUMINUMBRA_SHADERBALL_OUTPUT'] = str(output.resolve())
-            result = subprocess.run([args.binary, '--gtest_output=xml:' + str(output / 'tests.xml')],
+            command = [args.binary, '--gtest_output=xml:' + str(output / 'tests.xml')]
+            if args.profile == 'particles':
+                env['LUM_REQUIRE_LLVMPIPE'] = '1'
+                command.append('--gtest_filter=' + ':'.join(
+                    '.'.join(case) for case in sorted(PARTICLE_CASES)))
+            result = subprocess.run(command,
                                     env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     timeout=CHILD_TIMEOUT_SECONDS, check=False)
             (output / 'tests.log').write_bytes(result.stdout)
@@ -153,6 +169,20 @@ def main():
             root = ET.parse(output / 'tests.xml').getroot()
             expected = {'shader-scenes': SHADER_CASES, 'shaderball': SHADERBALL_CASES}.get(
                 args.profile, EXPECTED_CASES)
+            if args.profile == 'particles':
+                expected = PARTICLE_CASES
+                lines = result.stdout.decode('utf-8', errors='replace').splitlines()
+                frames = [line.split()[2:] for line in lines if line.startswith("Particle frame ")]
+                if (len(frames) != 120 or any(
+                        len(row) != 4 or row[0] != str(i) or
+                        any(len(value) != 16 or any(c not in "0123456789abcdef" for c in value)
+                            for value in row[1:])
+                        for i, row in enumerate(frames))):
+                    raise RuntimeError('Expected 120 consecutive particle frame hash triples')
+                with (output / 'frames.tsv').open('w', encoding='ascii') as table:
+                    table.write('frame\tdescriptors\tinstances\tpixels\n')
+                    for row in frames:
+                        table.write('\t'.join(row) + '\n')
             if args.profile == 'matlib':
                 expected = {('MaterialLibrary', 'CompiledBaseColorSpace'),
                             ('MaterialLibraryGL', 'SharedPartsAndLinearTile'),

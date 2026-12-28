@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "id": "engine-system",
+  "extends": "base",
+  "focus": "Add or change an engine system: gap check, technical design, spike, slices, tests first, measure.",
+  "steps": [
+    {
+      "id": "contracts",
+      "approve": "owner",
+      "stop": "target"
+    }
+  ],
+  "drop": {
+    "creative": "Pure engine work has no pictures, models or sounds of its own."
+  },
+  "tracks": [
+    "engine"
+  ]
+}

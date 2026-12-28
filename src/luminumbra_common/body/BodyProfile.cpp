@@ -1106,6 +1106,7 @@ BodyProfile CompileImpl(const ProfileInputs& in) {
     std::set<std::uint16_t> modules;
     std::uint32_t state_total = 0;
     std::uint32_t query_total = 0;
+    out.verbs.queued_edges = out.limits.queued_edges;
     out.verbs.core_handling_mask = 0;
     out.verbs.modules = false;
     for (const std::string& id : enabled) {

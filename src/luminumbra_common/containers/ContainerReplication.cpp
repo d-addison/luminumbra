@@ -4,11 +4,13 @@
 #include "ContainerOps.h"
 
 #include <algorithm>
+#include <set>
+#include <string_view>
 
 namespace Luminumbra::Containers {
 namespace {
 using Luminumbra::Components::SimulationIdentityComponent;
-constexpr char kMagic[4] = {'C', 'N', 'R', '1'};
+constexpr std::string_view kMagic = "CNR3";
 constexpr char kAckMagic[4] = {'C', 'N', 'A', '1'};
 
 void PutU(std::vector<std::uint8_t>& out, std::uint64_t value, unsigned bytes) {
@@ -17,9 +19,10 @@ void PutU(std::vector<std::uint8_t>& out, std::uint64_t value, unsigned bytes) {
 }
 
 std::size_t EncodedSize(const ContainerReplState& state) {
-    std::size_t size = 8 + 2 + state.definition_id.size() + 1 + 1 + 2 + 4 + 2;
-    for (const auto& stack : state.slots)
-        size += 2 + stack.item_id.size() + 4;
+    std::size_t size = 8 + 2 + state.definition_id.size() + 1 + 1 + 2 + 4 + 8 + 2;
+    for (const auto& stack : state.slots) {
+        size += 2 + stack.item_id.size() + 4 + ItemState::kBytes;
+    }
     return size;
 }
 
@@ -84,6 +87,7 @@ ContainerDeltaMsg BuildContainerDelta(const entt::registry& registry,
         state.locked = c.locked;
         state.settle_remaining = c.settle_remaining;
         state.revision = c.revision;
+        state.charge_since_tick = c.charge_since_tick;
         state.slots = c.store.slots;
         live.push_back(std::move(state));
     }
@@ -125,11 +129,20 @@ std::vector<std::uint8_t> EncodeContainerDelta(const ContainerDeltaMsg& msg) {
         PutU(out, state.locked ? 1 : 0, 1);
         PutU(out, state.settle_remaining, 2);
         PutU(out, state.revision, 4);
+        PutU(out, state.charge_since_tick, 8);
         PutU(out, state.slots.size(), 2);
         for (const auto& stack : state.slots) {
             PutU(out, stack.item_id.size(), 2);
             out.insert(out.end(), stack.item_id.begin(), stack.item_id.end());
             PutU(out, stack.count, 4);
+            PutU(out, stack.state.condition, 1);
+            PutU(out, stack.state.made_tick, 8);
+            PutU(out, stack.state.tool_serial, 8);
+            PutU(out, stack.state.cell.serial, 8);
+            PutU(out, stack.state.cell.charge, 2);
+            PutU(out, stack.state.cell.progress, 2);
+            PutU(out, stack.state.cell.damaged, 1);
+            PutU(out, stack.state.cell.last_turn_plus_one, 8);
         }
     }
     for (const std::uint64_t id : msg.removed)
@@ -137,7 +150,9 @@ std::vector<std::uint8_t> EncodeContainerDelta(const ContainerDeltaMsg& msg) {
     return out;
 }
 
-bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame, ContainerDeltaMsg& out) {
+bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame,
+                          ContainerDeltaMsg& out,
+                          const ItemTraitsTable* items) {
     if (frame.empty()) {
         out = {};
         return true;
@@ -148,16 +163,22 @@ bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame, ContainerDelta
     std::string magic;
     ContainerDeltaMsg msg;
     std::uint64_t changed = 0, removed = 0;
-    if (!in.Str(magic, 4) || magic != std::string(kMagic, 4) || !in.U(msg.server_tick, 8) ||
-        !in.U(changed, 2) || !in.U(removed, 2) || changed + removed == 0 ||
-        changed + removed > kMaxReplRecords)
+    if (!in.Str(magic, 4) || magic != kMagic || !in.U(msg.server_tick, 8) || !in.U(changed, 2) ||
+        !in.U(removed, 2) || changed + removed == 0 || changed + removed > kMaxReplRecords) {
         return false;
+    }
+    // One serial names one physical item, so no message may show one in two places.
+    std::set<std::uint64_t> serials;
+    const auto first_sighting = [&](std::uint64_t serial) {
+        return serial == 0 || serials.insert(serial).second;
+    };
     for (std::uint64_t i = 0; i < changed; ++i) {
         ContainerReplState state;
         std::uint64_t def_len = 0, lid = 0, locked = 0, settle = 0, revision = 0, slots = 0;
         if (!in.U(state.id, 8) || !in.U(def_len, 2) || def_len == 0 || def_len > kMaxIdBytes ||
             !in.Str(state.definition_id, def_len) || !IsValidId(state.definition_id) ||
             !in.U(lid, 1) || !in.U(locked, 1) || !in.U(settle, 2) || !in.U(revision, 4) ||
+            !in.U(state.charge_since_tick, 8) || state.charge_since_tick > msg.server_tick ||
             !in.U(slots, 2) || lid > static_cast<std::uint64_t>(LidState::Closing) || locked > 1 ||
             slots == 0 || slots > kMaxSlots || (i != 0 && state.id <= msg.changed.back().id))
             return false;
@@ -173,6 +194,34 @@ bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame, ContainerDelta
                 (item_len != 0 && !IsValidId(stack.item_id)))
                 return false;
             stack.count = static_cast<std::uint32_t>(count);
+            std::uint64_t condition = 0;
+            std::uint64_t charge = 0, progress = 0, damaged = 0;
+            if (!in.U(condition, 1) || !in.U(stack.state.made_tick, 8) ||
+                !in.U(stack.state.tool_serial, 8) || !in.U(stack.state.cell.serial, 8) ||
+                !in.U(charge, 2) || !in.U(progress, 2) || !in.U(damaged, 1) ||
+                !in.U(stack.state.cell.last_turn_plus_one, 8)) {
+                return false;
+            }
+            stack.state.condition = static_cast<std::uint8_t>(condition);
+            stack.state.cell.charge = static_cast<std::uint16_t>(charge);
+            stack.state.cell.progress = static_cast<std::uint16_t>(progress);
+            stack.state.cell.damaged = static_cast<std::uint8_t>(damaged);
+            // Nothing recorded can lie after the tick the message was cut at.
+            if (!stack.ValidState() || stack.state.made_tick > msg.server_tick ||
+                stack.state.cell.last_turn_plus_one > msg.server_tick + 1) {
+                return false;
+            }
+            if (!first_sighting(stack.state.tool_serial) ||
+                !first_sighting(stack.state.cell.serial)) {
+                return false;
+            }
+            if (items && !stack.empty()) {
+                const auto* traits = items->Find(stack.item_id);
+                if (!traits || stack.count > traits->max_stack ||
+                    !stack.state.Fits(traits->state_kind)) {
+                    return false;
+                }
+            }
         }
         msg.changed.push_back(std::move(state));
     }
@@ -190,8 +239,26 @@ bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame, ContainerDelta
 
 void ApplyContainerDelta(std::map<std::uint64_t, ContainerReplState>& mirror,
                          const ContainerDeltaMsg& msg) {
-    for (const auto& state : msg.changed)
+    for (const auto& state : msg.changed) {
+        // A serial names one physical item. Deltas arrive one container at a time, so the place
+        // an item left may still be shown when its new place arrives: the mirror keeps the
+        // newest sighting only. The older container is sent again with its own change.
+        for (const auto& stack : state.slots) {
+            for (const std::uint64_t serial : {stack.state.tool_serial, stack.state.cell.serial}) {
+                if (serial == 0)
+                    continue;
+                for (auto& [id, other] : mirror) {
+                    if (id == state.id)
+                        continue;
+                    for (auto& held : other.slots) {
+                        if (held.state.tool_serial == serial || held.state.cell.serial == serial)
+                            held = {};
+                    }
+                }
+            }
+        }
         mirror[state.id] = state;
+    }
     for (const std::uint64_t id : msg.removed)
         mirror.erase(id);
 }

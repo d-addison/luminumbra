@@ -622,10 +622,70 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         with self.assertRaisesRegex(tus.SelectionError, "missing compile database"):
             self.select([sibling])
 
+    def test_diligent_exclusions_match_optional_backend_sources(self):
+        manifest = (ROOT / "src/luminumbra_client/sources.cmake").read_text(encoding="utf-8")
+        backend = manifest.split("set(CLIENT_RHI_VULKAN_SOURCES", 1)[1].split(")", 1)[0]
+        prefix = "src/luminumbra_client/rendering/rhi/diligent/"
+        expected = {prefix + name for name in re.findall(r"/diligent/(\w+\.cpp)", backend)}
+        self.assertIn(prefix + "LineDraw.cpp", expected)
+        self.assertEqual({path for path in tus._CONFIGURATION_ONLY_SOURCES
+                          if path.startswith(prefix)}, expected)
+
+    def test_vulkan_test_exclusions_match_the_diligent_block(self):
+        manifest = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        block = manifest.split("if(LUMINUMBRA_ENABLE_DILIGENT)", 1)[1].split("\nendif()", 1)[0]
+        gated = {"test/" + path for path in re.findall(r"rendering/rhi_vulkan_\w+_test\.cpp", block)}
+        self.assertIn("test/rendering/rhi_vulkan_capture_test.cpp", gated)
+        self.assertEqual({path for path in tus._CONFIGURATION_ONLY_SOURCES
+                          if path.startswith("test/rendering/rhi_vulkan_")}, gated)
+        # The rewrite rules run even without a device. Losing their command must fail.
+        rewrite = self.root / "test/rendering/rhi_vulkan_rewrite_test.cpp"
+        rewrite.parent.mkdir(parents=True)
+        rewrite.write_text("// always built\n", encoding="utf-8")
+        with self.assertRaisesRegex(tus.SelectionError, "missing compile database"):
+            self.select([rewrite])
+
+    def test_optional_sources_are_checked_when_configured(self):
+        for relative in ("test/rendering/rhi_vulkan_capture_test.cpp",
+                         "test/rendering/rhi_pilot_flip_test.cpp",
+                         "test/rendering/matlib_render_test.cpp",
+                         "test/rendering/shader_scene_render_test.cpp",
+                         "test/rendering/shaderball_render_test.cpp",
+                         "test/rendering/static_preview_render_test.cpp",
+                         "test/static_preview/viewport_protocol_test.cpp",
+                         "tools/static_preview/ViewportProtocol.cpp",
+                         "tools/static_preview/ViewportServe.cpp",
+                         "tools/static_preview/main.cpp",
+                         "tools/perf/profkit/selftest/marker_writer.cpp",
+                         "tools/perf/profkit/selftest/planted.cpp"):
+            with self.subTest(source=relative):
+                fixture = self.root / relative
+                fixture.parent.mkdir(parents=True, exist_ok=True)
+                fixture.write_text("// optional source\n", encoding="utf-8")
+                self.raw = [self.raw_entry(self.a), self.raw_entry(self.b)]
+                self.save_db()
+                selected, report = self.select([fixture])
+                self.assertTrue(report["full_selection"])
+                self.assertEqual({entry["file"] for entry in selected}, {self.a, self.b})
+
+                self.raw.append(self.raw_entry(fixture))
+                self.save_db()
+                selected, report = self.select([fixture])
+                self.assertFalse(report["full_selection"])
+                self.assertEqual([entry["file"] for entry in selected], [fixture])
+
     def test_diligent_only_units_use_excluded_source_full_selection(self):
-        # The fast databases configure LUMINUMBRA_ENABLE_DILIGENT=OFF, so neither
-        # unit has a command there; a change to either must still select fully.
+        # The fast databases configure LUMINUMBRA_ENABLE_DILIGENT=OFF.
+        # Changes to these units must still select fully.
         for relative in ("src/luminumbra_client/rendering/rhi/Device.cpp",
+                         "src/luminumbra_client/rendering/rhi/diligent/DeviceVk.cpp",
+                         "src/luminumbra_client/rendering/rhi/diligent/FrameProfiler.cpp",
+                         "src/luminumbra_client/rendering/rhi/diligent/FullscreenDevice.cpp",
+                         "src/luminumbra_client/rendering/rhi/diligent/GpuTimestamps.cpp",
+                         "src/luminumbra_client/rendering/rhi/diligent/LineDraw.cpp",
+                         "test/rendering/rhi_vulkan_device_test.cpp",
+                         "test/rendering/rhi_vulkan_pass_test.cpp",
+                         "test/rendering/rhi_vulkan_profiling_test.cpp",
                          "test/rendering/dual_backend_diligent.cpp",
                          "test/rendering/rhi_device_bringup_test.cpp"):
             fixture = self.root / relative

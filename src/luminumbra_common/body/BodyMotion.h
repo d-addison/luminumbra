@@ -14,10 +14,37 @@
 // change that grows the shape set is accepted only if the larger set fits
 // where the body ends; otherwise it is refused as a whole.
 //
+// A controller that reports its wish (MotionRequest::limit_slide) gets a second
+// limit on a wall it cannot walk on. The wish is clipped by the same contacts
+// as the velocity, and the speed along the wall is capped at the wish's share
+// of the travel direction. The controller turns a clipped velocity toward the
+// wish by at most its turn cap and then rescales it to full speed, so without
+// the cap every approach steeper than the cap slid at about cos(cap) of the
+// walking speed. Shallow approaches (velocity equal to the wish), open ground,
+// walkable ground, solids that push, bodies and bodies without a wish are
+// unchanged. Within the limit, a previous contact normal that the clipped
+// motion violates by no more than kSlideToleranceMm is not folded into a
+// crease: two almost parallel facets of a lumpy wall would otherwise zero the
+// slide for good.
+//
+// A turn (MotionRequest::delta_yaw) is not dropped by a contact. The part that
+// came before the first contact is kept; the rest is granted after the
+// translation, by a pure-rotation cast and a clearance check at the end pose:
+// the body may keep or reduce its overlap with the world and with its peers'
+// end paths, never grow it. The granted yaw is the whole remainder or the
+// first of four halvings that passes, else none. Open-field turns are exact.
+//
 // Every failure (a budget, an overflowing sum, a refused candidate set) stops
 // the body at the last certified position and names the reason; nothing is
-// truncated silently. On SDF terrain the default profile matches the
-// character controller's 50 degree slope and 0.7 m step.
+// truncated silently. The last certified position is certified only at the
+// time of the window it was found in: it is NOT proven free at the end of the
+// tick against solids that move, or against neighbours. StepBodies proves the
+// end pose before it lets a faulted body publish (see BodyStep.h, Isolation).
+// The pass, cast, probe and candidate budgets belong to the body's whole tick:
+// the pair phase's re-integrations spend what the first integration left, and
+// the contacts a result lists are those of its last integration. On SDF
+// terrain the default profile matches the character controller's 50 degree
+// slope and 0.7 m step.
 
 #include "BodyState.h"
 #include "BodySweep.h"
@@ -53,6 +80,11 @@ struct MotionProfile {
 struct MotionRequest {
     std::int32_t delta_yaw = 0;               // own turn this tick, yaw units
     const SweepShapeSet* expand_to = nullptr; // a posture change to test at the end pose
+    // The controller's wish (x, z in mm/s). With `limit_slide` set, a contact
+    // with a wall also clips this wish, and the body's horizontal speed after
+    // the clip may not exceed what the clipped wish gives along its travel.
+    bool limit_slide = false;
+    std::array<std::int32_t, 2> wish_mm_s{};
 };
 
 struct MotionResult {

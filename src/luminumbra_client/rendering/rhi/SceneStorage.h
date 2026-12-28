@@ -43,7 +43,7 @@ struct ChunkRenderData {
 
 struct WaterRenderData {
     Rhi::GeometryHandle geometry;
-    Rhi::BufferHandle vertices;
+    Rhi::BufferHandle vertices; // Empty on a device other than OpenGL, as are the indices.
     Rhi::BufferHandle indices;
     u32 element_count = 0;
     u32 mesh_version = 0;
@@ -58,7 +58,7 @@ struct WaterRenderData {
     std::optional<WaterMeshSummary> water_mesh_summary;
 
     bool LadderUploadValid() const noexcept {
-        return geometry && vertices && indices && ladder_upload_version == mesh_version;
+        return geometry && ladder_upload_version == mesh_version;
     }
 
     // Retained water is the presented version until replacement adoption. Both
@@ -135,6 +135,10 @@ public:
     // Returns whether a shadow-casting allocation was retired.
     [[nodiscard]] bool unload_chunk(ChunkID id);
     void unload_water(ChunkID id);
+    // Covers presented geometry, index counts and Ladder certificates on both devices.
+    u64 water_revision() const noexcept {
+        return water_revision_;
+    }
     void clear();
     void destroy();
 
@@ -154,6 +158,7 @@ private:
     void clear_records();
 
     RenderResourceRegistry& registry_;
+    u64 water_revision_ = 0;
     PositionMesh screen_, glass_;
     std::vector<ChunkRenderData> free_chunks_;
     std::vector<WaterRenderData> free_water_;

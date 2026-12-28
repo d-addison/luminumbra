@@ -1,11 +1,14 @@
 #include "core/EngineVersion.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BodyCodec.h"
+#include "luminumbra_common/body/BodyContinuation.h"
+#include "luminumbra_common/body/BodyOwners.h"
 #include "luminumbra_common/game/BodyCustody.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace {
@@ -216,6 +219,8 @@ struct Course {
             cmd.tick = State().tick + 1;
             cmd.command_sequence = static_cast<std::uint32_t>(cmd.tick);
             cmd.key = i ? kNpc : kPlayer;
+            cmd.session_epoch = State(cmd.key).session_epoch;
+            cmd.control_epoch = State(cmd.key).control_epoch;
             cmd.edges = i ? npc : player;
             if (!i && walk) {
                 cmd.axes[1] = kAxisMax;
@@ -527,9 +532,21 @@ void CheckCoverageAndCounts() {
         c.obstacles.push_back(Box(10 + i, {5000, 500, 0}, {10, 10, 10}));
     const auto before = HashRegistry(c.registry);
     c.Queue({});
-    EXPECT_EQ(c.Run().fault, SweepFault::PairBudget);
+    // The held work of one body ran out of its pair budget. That is the body's
+    // own fault (#2977): its posture change is dropped and counted, and the step
+    // still publishes it once instead of refusing the roster.
+    const auto exhausted = c.Run();
+    ASSERT_EQ(exhausted.status, StepStatus::Published);
+    ASSERT_EQ(exhausted.outcomes.size(), 2u);
+    for (const auto& outcome : exhausted.outcomes) {
+        // The holder faults on its own work; the other body is untouched.
+        EXPECT_EQ(outcome.fault,
+                  outcome.key == kPlayer ? SweepFault::PairBudget : SweepFault::None);
+        EXPECT_EQ(outcome.isolation, outcome.key == kPlayer ? Isolation::Rolled : Isolation::None);
+    }
+    EXPECT_EQ(exhausted.isolated, 1u);
     EXPECT_GT(c.report.traces.front().held.pairs.rejected, 128u);
-    EXPECT_EQ(before, HashRegistry(c.registry));
+    EXPECT_NE(before, HashRegistry(c.registry));
     HeldWork limit;
     EXPECT_EQ(limit.Charge(4, 2, 16), SweepFault::None);
     EXPECT_EQ(limit.pairs.peak, 128u);
@@ -756,6 +773,166 @@ void CheckThrowReplay() {
     testing::Test::RecordProperty("Publications", std::to_string(a.publications));
 }
 
+std::vector<HeldContinuation> Custody(const Course& c) {
+    std::vector<HeldContinuation> held;
+    for (const auto& object : c.graph.objects) {
+        const auto kept = c.graph.retained.find(object.key.id);
+        held.push_back(
+            {object, kept == c.graph.retained.end() ? std::nullopt : std::optional(kept->second)});
+    }
+    return held;
+}
+
+// A player who leaves with an item puts it down where it was held, and nobody else loses one.
+TEST(HeldObjectCustody, RemovedHolderDropsItem) {
+    Course c;
+    c.Tick({Action(1, verbs::kGrab, kParcel)});
+    ASSERT_EQ(c.Hands().object, kParcel);
+    ASSERT_EQ(c.Item().parent, kPlayer);
+    c.Tick({}, true);
+    const auto place = c.Item().pose.position_mm;
+
+    auto custody = Custody(c);
+    auto roster = c.registry;
+    std::vector<GroundObject> dropped;
+    ASSERT_TRUE(RemoveBodyOwner(*c.profile, kPlayer, roster, custody, dropped));
+    EXPECT_EQ(roster.Find(kPlayer), nullptr);
+    ASSERT_NE(roster.Find(kNpc), nullptr);
+    EXPECT_EQ(roster.Find(kNpc)->ledger.state(), c.State(kNpc));
+    ASSERT_EQ(dropped.size(), 1u);
+    auto expected = kGround;
+    expected.x_mm = place[0];
+    expected.y_mm = place[1];
+    expected.z_mm = place[2];
+    expected.flags = 0; // It has to fall and settle again.
+    EXPECT_EQ(dropped.front(), expected);
+    ASSERT_EQ(custody.size(), 1u);
+    EXPECT_NE(custody.front().object.key, kParcel);
+
+    // The bystander's departure moves no item.
+    custody = Custody(c);
+    roster = c.registry;
+    dropped.clear();
+    ASSERT_TRUE(RemoveBodyOwner(*c.profile, kNpc, roster, custody, dropped));
+    EXPECT_TRUE(dropped.empty());
+    EXPECT_EQ(custody, Custody(c));
+    EXPECT_EQ(roster.Find(kPlayer)->ledger.state(), c.State());
+
+    // An unknown body changes nothing.
+    ASSERT_FALSE(RemoveBodyOwner(*c.profile, kNpc, roster, custody, dropped));
+    EXPECT_TRUE(dropped.empty());
+}
+
+// A carried body that leaves empties the hands of its holder.
+TEST(HeldObjectCustody, RemovedCargoFreesHands) {
+    Course c;
+    c.Tick({Action(1, verbs::kGrab, kParcel)});
+    auto hands = c.Hands();
+    hands.object = kNpc;
+    auto state = c.State();
+    ASSERT_TRUE(BodyHands::Write(*c.profile, hands, state));
+    auto roster = c.registry;
+    roster.Find(kPlayer)->ledger = IntentLedger(state, c.profile->verbs);
+    auto custody = Custody(c);
+    for (auto& held : custody)
+        if (held.object.key == kParcel) {
+            held.object.key = kNpc;
+            held.retained.reset();
+        }
+
+    std::vector<GroundObject> dropped;
+    ASSERT_TRUE(RemoveBodyOwner(*c.profile, kNpc, roster, custody, dropped));
+    EXPECT_TRUE(dropped.empty());
+    EXPECT_EQ(custody.size(), 1u);
+    HandState after;
+    ASSERT_TRUE(BodyHands::Read(*c.profile, roster.Find(kPlayer)->ledger.state(), after));
+    EXPECT_EQ(after, HandState{});
+}
+
+// A reconnect resets the input of the body. What it carries stays in its hands.
+TEST(HeldObjectCustody, ResetHolderKeepsItem) {
+    Course c;
+    auto start = c.State();
+    start.session_epoch = start.control_epoch = 3; // 0 would mean "the same session"
+    c.registry.Find(kPlayer)->ledger = IntentLedger(start, c.profile->verbs);
+    c.Tick({Action(5, verbs::kGrab, kParcel)});
+    c.Queue({Address(6, HandVerb::Drop, 5)}); // Sealed before the reset, so it must not run.
+    auto& entry = *c.registry.Find(kPlayer);  // a tick replaces the registry
+    const auto before = entry.ledger.state();
+    ASSERT_FALSE(entry.ledger.pending_commands().empty());
+    ASSERT_FALSE(ResetBodyInput(entry, *c.profile, before.session_epoch));
+    ASSERT_TRUE(ResetBodyInput(entry, *c.profile, before.session_epoch + 1));
+
+    auto expected = before;
+    expected.session_epoch = before.session_epoch + 1;
+    expected.control_epoch = 1;
+    expected.ledger = {};
+    // Presses count from 1 again, and so does the one that the hands name.
+    auto hands = c.Hands();
+    hands.grab = kHeldBeforeFirstPress;
+    ASSERT_TRUE(BodyHands::Write(*c.profile, hands, expected));
+    EXPECT_EQ(entry.ledger.state(), expected);
+    EXPECT_TRUE(entry.ledger.pending_commands().empty());
+    EXPECT_EQ(c.Hands().object, kParcel);
+    EXPECT_EQ(c.Item().parent, kPlayer);
+
+    // Without a new command the item stays where it is.
+    ASSERT_EQ(c.Run().status, StepStatus::Published);
+    EXPECT_EQ(c.Hands().object, kParcel);
+    EXPECT_TRUE(c.graph.ground.empty());
+}
+
+// The first press after either kind of reset lets go. A press sealed before it stays refused.
+TEST(HeldObjectCustody, FirstPressAfterAResetLetsGo) {
+    for (const bool new_session : {true, false}) {
+        SCOPED_TRACE(new_session ? "new session" : "same session");
+        Course c;
+        auto start = c.State();
+        start.session_epoch = start.control_epoch = 3;
+        c.registry.Find(kPlayer)->ledger = IntentLedger(start, c.profile->verbs);
+        c.Tick({Action(5, verbs::kGrab, kParcel)});
+        ASSERT_EQ(c.Hands().grab, 5u);
+        auto& entry = *c.registry.Find(kPlayer);
+
+        const auto drop = [&](std::uint32_t sequence, std::uint32_t named) {
+            BodyIntentV1 command;
+            command.key = kPlayer;
+            command.session_epoch = c.State().session_epoch;
+            command.control_epoch = c.State().control_epoch;
+            command.tick = c.State().tick + 1;
+            command.command_sequence = 1;
+            command.edges = {Address(sequence, HandVerb::Drop, named)};
+            return command;
+        };
+        const auto old = drop(6, 5);
+        const auto forged = drop(1, 1); // names what the reset is about to call press 1
+        ASSERT_TRUE(ResetBodyInput(entry, *c.profile, new_session ? 4 : 0));
+        EXPECT_EQ(entry.ledger.Admit(old).status, AdmitStatus::WrongEpoch);
+        EXPECT_EQ(entry.ledger.Admit(forged).status, AdmitStatus::WrongEpoch);
+        ASSERT_EQ(c.Run().status, StepStatus::Published);
+        ASSERT_EQ(c.Hands().object, kParcel);
+
+        c.Tick({Address(1, HandVerb::Drop, c.Hands().grab)});
+        for (int i = 0; i < 3 && c.Hands().object.valid(); ++i)
+            ASSERT_EQ(c.Run().status, StepStatus::Published);
+        EXPECT_EQ(c.Hands(), HandState{});
+    }
+}
+
+// A throw that is being charged ends with the connection, and the item stays in the hands.
+TEST(HeldObjectCustody, AResetEndsAChargedThrow) {
+    Course c;
+    c.Tick({Action(1, verbs::kGrab, kParcel)});
+    c.Tick({Action(2, verbs::kThrow)});
+    ASSERT_NE(c.Hands().charge, 0u);
+    ASSERT_TRUE(ResetBodyInput(*c.registry.Find(kPlayer), *c.profile, 0));
+    EXPECT_EQ(c.Hands().object, kParcel);
+    EXPECT_EQ(c.Hands().charge, 0u);
+    EXPECT_EQ(c.Hands().ticks, 0);
+    ASSERT_EQ(c.Run().status, StepStatus::Published);
+    EXPECT_EQ(c.Hands().object, kParcel);
+}
+
 TEST(HeldObjectCustody, Transfer) {
     CheckRotation();
     CheckWall();
@@ -765,5 +942,112 @@ TEST(HeldObjectCustody, Transfer) {
     CheckMovingOccupant();
     CheckUnsupportedDrop();
     CheckThrowReplay();
+}
+
+// Two terrain faces from `a`, spanned by `p` and `q`, with the normal p x q upwards.
+void AddGround(CandidateSet& scene, std::uint16_t cell, Vec3i a, Vec3i p, Vec3i q) {
+    WorkBudget budget;
+    for (std::uint8_t i = 0; i < 2; ++i) {
+        SweepCandidate face;
+        face.kind = face.target.kind = CandidateKind::Triangle;
+        face.priority = Obstruction::Terrain;
+        face.target.geometry = {.kind = GeometryKind::TerrainFace,
+                                .face = i,
+                                .cell = cell,
+                                .generation = 1,
+                                .subshape = 0,
+                                .primary = 7};
+        const auto from = i ? a + p + q : a;
+        face.origin_mm = {from.x, from.y, from.z};
+        face.p = i ? Vec3i{-p.x, -p.y, -p.z} : p;
+        face.q = i ? Vec3i{-q.x, -q.y, -q.z} : q;
+        ASSERT_EQ(AddCandidate(scene, face, budget), SweepFault::None);
+    }
+}
+
+// A lying capsule of 40 mm radius, or a ball when `half` is 0, let go 500 mm up.
+constexpr std::int64_t kItemRadius = 40;
+HeldPath PutDown(CandidateSet scene, std::int64_t half) {
+    FinalizeCandidates(scene);
+    GripBinding grip;
+    grip.solids.count = 1;
+    grip.solids.shapes[0].a = {-half, 0, 0};
+    grip.solids.shapes[0].b = {half, 0, 0};
+    grip.solids.shapes[0].radius = kItemRadius;
+    HeldPath path;
+    path.pose.position_mm = {0, 500, 0};
+    WorkBudget budget;
+    HeldWork work;
+    EXPECT_EQ(PlaceHeld(grip, scene, budget, work, path), SweepFault::None);
+    return path;
+}
+
+// An item must neither hang nor sink. It may hang by the contact gap that every body keeps, and
+// sink by the one millimetre to which distances are rounded.
+constexpr double kMostGapMm = static_cast<double>(kContactGapMm);
+constexpr double kMostOverlapMm = 1.0;
+void ExpectAtRest(double gap_mm) {
+    EXPECT_LE(gap_mm, kMostGapMm) << "the item hangs";
+    EXPECT_GE(gap_mm, -kMostOverlapMm) << "the item is in the ground";
+}
+
+TEST(HeldObjectCustody, APutDownItemNeitherHangsNorSinks) {
+    constexpr Vec3i kEast{4000, 0, 0};
+    constexpr Vec3i kNorth{0, 0, 4000};
+    for (const std::int64_t step : {0, 3, 6, 9, 12, 30}) {
+        SCOPED_TRACE(step);
+        // Its other end lies over ground that is this much higher.
+        CandidateSet ground;
+        AddGround(ground, 1, {-2000, 0, -2000}, kNorth, kEast);
+        // Ground out of reach has no part in it.
+        AddGround(ground, 3, {3000, 0, -2000}, kNorth, kEast);
+        if (step)
+            AddGround(ground, 2, {50, step, -2000}, kNorth, kEast);
+        const auto on_ground = PutDown(ground, 150);
+        ASSERT_TRUE(on_ground.clear());
+        ExpectAtRest(static_cast<double>(on_ground.pose.position_mm[1] - kItemRadius - step));
+
+        // It lies on a solid thing of this height.
+        CandidateSet solid;
+        WorkBudget budget;
+        ASSERT_EQ(AddCandidate(solid, Box(1, {0, step - 500, 0}, {2000, 500, 2000}), budget),
+                  SweepFault::None);
+        const auto on_solid = PutDown(solid, 150);
+        ASSERT_TRUE(on_solid.clear());
+        ExpectAtRest(static_cast<double>(on_solid.pose.position_mm[1] - kItemRadius - step));
+
+        // A solid thing under one end only would carry it at a tilt. The hand keeps it.
+        if (step) {
+            CandidateSet mixed;
+            AddGround(mixed, 1, {-2000, 0, -2000}, kNorth, kEast);
+            ASSERT_EQ(AddCandidate(mixed, Box(1, {550, step - 500, 0}, {500, 500, 500}), budget),
+                      SweepFault::None);
+            EXPECT_FALSE(PutDown(mixed, 150).clear());
+        }
+    }
+}
+
+TEST(HeldObjectCustody, APutDownItemRestsOnSlopesAndInFolds) {
+    for (const std::int64_t rise : {100, 577, 800, 990}) {
+        SCOPED_TRACE(rise);
+        const double cosine = 1000.0 / std::hypot(1000.0, static_cast<double>(rise));
+        const auto gap = [&](const HeldPath& path) {
+            return static_cast<double>(path.pose.position_mm[1]) * cosine -
+                   static_cast<double>(kItemRadius);
+        };
+        CandidateSet slope;
+        AddGround(slope, 1, {-2000, -2 * rise, -2000}, {0, 4 * rise, 4000}, {4000, 0, 0});
+        const auto on_slope = PutDown(slope, 0);
+        ASSERT_TRUE(on_slope.clear());
+        ExpectAtRest(gap(on_slope));
+
+        // Two slopes that meet below it. Both carry it.
+        CandidateSet fold;
+        AddGround(fold, 1, {-2000, 0, 0}, {0, 2 * rise, 2000}, {4000, 0, 0});
+        AddGround(fold, 2, {-2000, 2 * rise, -2000}, {0, -2 * rise, 2000}, {4000, 0, 0});
+        const auto in_fold = PutDown(fold, 0);
+        ASSERT_TRUE(in_fold.clear());
+        ExpectAtRest(gap(in_fold));
+    }
 }
 } // namespace

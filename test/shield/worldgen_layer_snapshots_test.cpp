@@ -1480,7 +1480,9 @@ TEST(WorldGenLayerSnapshotTest, CurrentShippedArchipelagoPresetHeightHash) {
     // Authority revision 14 makes MSVC terrain arithmetic canonical, so MSVC
     // 14.50 and 14.52 now produce the GCC/Clang value; one golden covers all.
     // Sampling revision 3 widens island shores and routes relief through climate.
-    constexpr std::uint64_t kArchipelagoShapedHash = 0x7bf71f7c0620cfa1ull;
+    // Lakes keep one level below their lowest bank and are cut after erosion (#2959);
+    // before: 0x7bf71f7c0620cfa1.
+    constexpr std::uint64_t kArchipelagoShapedHash = 0x003a1ac6737eb1dfull;
     EXPECT_EQ(hash, kArchipelagoShapedHash)
         << "shipped archipelago preset terrain drifted; if intentional, bump "
         << "kArchipelagoShapedHash deliberately and document before/after in "
@@ -1689,7 +1691,7 @@ TEST(WorldGenLayerSnapshotTest, BatchedVertexMaterialsMatchPerVertexClassificati
                 MaterialType ref = s.material;
                 if (ref == MaterialType::Air || ref == MaterialType::Water) {
                     const float th = world.GetTerrainHeightAt(pos[i].x, pos[i].z);
-                    const u8 bid = world.BiomeIdAt(pos[i].x, pos[i].z);
+                    const u8 bid = world.SurfaceBiomeIdAt(pos[i].x, pos[i].z);
                     const bool rb = world.RiverInfluenceAt(pos[i].x, pos[i].z) > 0.25f;
                     ref = world.SurfaceMaterialForColumn(pos[i].y - 0.1f, th, bid, rb);
                 }

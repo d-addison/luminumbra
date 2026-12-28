@@ -148,6 +148,11 @@ bool FroxelPass::execute_inject(const RenderContext& ctx, const std::filesystem:
         {{ctx.shadow_depth_array}, {ctx.shadow_tint_array}}};
     const Rhi::StorageView output[]{{m_scatter_tex.handle(), 0, Rhi::NextUse::Storage}};
     const Camera& camera = *ctx.camera;
+    // Match the valley mist's low-sun window. The sun intensity is the daylight
+    // envelope, so the extra extinction lifts again as the sun sets.
+    const float low_sun = (1.0f - glm::smoothstep(0.08f, 0.42f, -ctx.sun.direction.y)) *
+                          glm::clamp(ctx.sun.intensity, 0.0f, 1.0f);
+    const float base_density = glm::mix(0.0018f, 0.010f, low_sun);
     // Preserve the toward-sun convention, medium and partial cascade updates.
     std::array<Rhi::ComputeValue, 16> constants{shadows[1].texture ? 1 : 0,
                                                 ctx.cascade_splits,
@@ -159,8 +164,8 @@ bool FroxelPass::execute_inject(const RenderContext& ctx, const std::filesystem:
                                                 -ctx.sun.direction,
                                                 ctx.sun.color,
                                                 ctx.sky_ambient_color,
-                                                0.012f,
-                                                40.0f,
+                                                base_density,
+                                                22.0f,
                                                 0.05f};
     if (ctx.light_space_matrices) {
         for (std::size_t i = 0; i < 4 && i < ctx.light_space_matrices->size(); ++i)

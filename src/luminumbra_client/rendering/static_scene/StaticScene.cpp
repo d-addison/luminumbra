@@ -100,15 +100,23 @@ std::shared_ptr<const StaticMesh> DecodeMesh(const Authoring::PrefabMesh& raw,
     for (std::size_t i = 0; i < mesh->indices.size(); ++i)
         mesh->indices[i] = Word(raw.bytes, 28 + std::size_t(raw.vertex_count) * 32 + i * 4);
     if (raw.has_wear || raw.has_wind) {
-        const std::size_t wear_offset =
+        const std::size_t channelOffset =
             28 + std::size_t(raw.vertex_count) * 32 + std::size_t(raw.index_count) * 4;
-        Require(raw.bytes.size() == wear_offset + std::size_t(raw.vertex_count) * 4,
+        const auto channelBytes = std::size_t(raw.vertex_count) * 4;
+        Require(raw.bytes.size() == channelOffset + channelBytes * (raw.has_growth ? 2 : 1),
                 "Static vertex channel has the wrong extent");
         auto& channel = raw.has_wear ? mesh->wear : mesh->wind;
         channel.resize(raw.vertex_count);
         for (std::size_t i = 0; i < channel.size(); ++i)
             for (std::size_t k = 0; k < 4; ++k)
-                channel[i][k] = raw.bytes[wear_offset + i * 4 + k];
+                channel[i][k] = raw.bytes[channelOffset + i * 4 + k];
+        if (raw.has_growth) {
+            mesh->growth_order.resize(raw.vertex_count);
+            for (std::size_t i = 0; i < mesh->growth_order.size(); ++i) {
+                mesh->growth_order[i] =
+                    std::bit_cast<float>(Word(raw.bytes, channelOffset + channelBytes + i * 4));
+            }
+        }
     }
     return mesh;
 }
@@ -259,7 +267,8 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
                 impl->decoded_bytes +=
                     std::size_t(raw.vertex_count) * sizeof(StaticVertex) +
                     std::size_t(raw.index_count) * sizeof(std::uint32_t) +
-                    (raw.has_wear || raw.has_wind ? std::size_t(raw.vertex_count) * 4 : 0);
+                    (raw.has_wear || raw.has_wind ? std::size_t(raw.vertex_count) * 4 : 0) +
+                    (raw.has_growth ? std::size_t(raw.vertex_count) * sizeof(float) : 0);
                 Require(impl->decoded_bytes <= kByteLimit,
                         "Static prefab decoded byte budget exceeded");
                 impl->meshes.emplace(draw.mesh_file,

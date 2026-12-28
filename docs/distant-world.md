@@ -198,7 +198,7 @@ Qualification must pin the cave-dense revision and identity. The packaged
 `worlds/atlas/presets/cave_dense.json` uses schema 9 and sampling revision 3.
 The revision-6 fixture is frozen in `worlds/atlas/presets-rev6/cave_dense.json`.
 When comparing captures or syncing the game fixture and identity sidecar,
-use shipping checksum `dd8b34e77fc8ee3d` and loader hash `a4041c5bf8d5aa0b`
+use shipping checksum `dd8b34e77fc8ee3d` and loader hash `2f244137c8a35a43`
 including dependencies.
 
 ### Edits and the far authority overlay
@@ -455,6 +455,7 @@ in the engine guide:
 | `creature-entities.json` | `<save>/chunks/region/` | no creatures | refuse | refuse as future format |
 | `ground-objects.json` | `<save>/chunks/region/` | no objects | refuse | refuse as future format |
 | `explored-areas.exa` (visited chunk columns and the generator revision that made each, not hashed) | `<save>/chunks/region/` | history unknown | refuse | refuse, including land from a newer generator |
+| `discovered-places.dpl` (structures players have come near, oldest first, not hashed) | `<save>/chunks/region/` | nothing found yet | refuse | refuse |
 | `components.cmp` (values of registered module components, by entity identity) | `<save>/chunks/region/` | no component has a value | refuse, as for an unknown or incompatible required component | refuse as future format |
 | `far/v<tier>.<tx>.<tz>.lmr` (FSV1 payload, edit-baked bricks with tombstones and generation) | `<save>/far/` | regenerate or rebuild from edited chunk records | refuse | refuse as future format |
 | `snapshot.json` commit index (members, content identities, generation, tick, anchors) | `<save>/chunks/region/` | legacy save without simulation records: load with defaults | refuse as inconsistent snapshot | refuse as future format |

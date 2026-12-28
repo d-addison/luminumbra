@@ -1,0 +1,76 @@
+{
+  "version": 2,
+  "id": "plant",
+  "extends": "base",
+  "focus": "Match leaf and bark variants, scale, seasonal colour, wind and ground contact.",
+  "steps": [
+    {
+      "id": "motion",
+      "check": "Inspect wind response, collision, flex and root stability."
+    },
+    {
+      "id": "first_use",
+      "check": "Verify identification, approach and interaction at player height."
+    },
+    {
+      "id": "controller",
+      "skip": "Rooted growth has no controller."
+    },
+    {
+      "id": "hands",
+      "skip": "This plant stays rooted."
+    },
+    {
+      "id": "wear",
+      "check": "Show damage, seasonal changes, grazing and regrowth."
+    },
+    {
+      "id": "sketches",
+      "skip": "A kind of scenery keeps the look the owner already accepted, so no new directions are drawn."
+    },
+    {
+      "id": "blockout",
+      "skip": "Scenery is judged by its parts and by the finished whole, not by a block at true size."
+    },
+    {
+      "id": "standin",
+      "skip": "Scenery stands still in the world, so no grey version has to be played first."
+    },
+    {
+      "id": "surfaces",
+      "skip": "The part model carries its own surface layers; there are no separate maps to make."
+    },
+    {
+      "id": "bake",
+      "skip": "There is no high and low model pair to bake."
+    },
+    {
+      "id": "rig",
+      "skip": "Scenery has no joints to set up."
+    },
+    {
+      "id": "simulate",
+      "skip": "Nothing in scenery needs cloth, rope, fluid, fire or breaking."
+    },
+    {
+      "id": "light",
+      "skip": "Scenery is judged under the game's default light."
+    },
+    {
+      "id": "lod",
+      "skip": "Distance levels come from the shared scenery rules."
+    },
+    {
+      "id": "export",
+      "skip": "The game reads this scenery from its shared data, not from a package."
+    },
+    {
+      "id": "wire",
+      "skip": "Scenery has no events to link."
+    },
+    {
+      "id": "playtest",
+      "skip": "Scenery cannot be played, only seen."
+    }
+  ]
+}

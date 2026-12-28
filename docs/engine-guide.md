@@ -55,11 +55,11 @@ controls whether saved meshes can be reused.
 In v0.3.3, idle scheduling history depends on simulation ownership independently
 of which chunks the renderer has streamed. Fixed-tick regional water and this
 eviction policy follow `sim.active_regions` in production. Saves in both region modes use
-`SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 26 with
-active regions and `kNonRegionalAuthorityRulesRevision` 21 otherwise.
+`SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 27 with
+active regions and `kNonRegionalAuthorityRulesRevision` 22 otherwise.
 
 Every present metadata file and region manifest must carry
-`authorityRulesRevision` 26. Missing and older markers require a new world.
+`authorityRulesRevision` 27. Missing and older markers require a new world.
 Malformed and future values also fail admission before chunk decoding or
 replacement. No migration is available. The snapshot index, LMR1 payloads,
 water debt and scheduler cursor encodings stay unchanged.
@@ -161,7 +161,7 @@ atomic replacement primitive as region containers. Its ARL1
 byte layout, allocation limits, checksum, absent/corrupt/future refusal rules,
 activation inputs, scheduler ordering, ecology projection and replay companion
 are specified in [Active-region ledger and scheduler](active-regions.md).
-Under [authority rules revision 26](@ref simulation-authority-compatibility),
+Under [authority rules revision 27](@ref simulation-authority-compatibility),
 the default scheduler retains edited regions through streaming eviction and
 runs regional water once per simulation tick. Profiling is deferred to
 v0.8.0 (issue #610).
@@ -611,7 +611,9 @@ must register the same modules with the same tasks and codec versions before `Re
 
 1. The client sends a request. The host refuses another protocol version, another rock
    content pack, other [script packages](scripting.md), another fingerprint,
-   or a full session before it makes a checkpoint.
+   or a full session before it makes a checkpoint. The fingerprint covers the content, the
+   configuration and the engine line. From 1.0.0 on, two patch versions of one minor version
+   share a line, as in server discovery.
 2. `RuntimeCheckpointSource` captures at a tick boundary and encodes on a worker. Joiners
    that wait at the same time share one checkpoint.
 3. The client restores the checkpoint in a separate world and applies the tick records
@@ -620,9 +622,34 @@ must register the same modules with the same tasks and codec versions before `Re
    collision is ready, one tick record activates the avatar. `World::SessionRoster` applies
    that record in every world, so the avatar appears everywhere at the same tick.
 
+Each player has a common body (`body::BodyEntry`). `GameSession::ChangeBodyOwners`
+changes the roster and the bodies of a tick together or not at all, and every peer repeats
+the clearance check. The body key comes from the player number, which a session never gives
+to someone else, so a returning player gets the same body and state back. `ServerWorldRunner`
+uses the balanced biped when the caller gives no plan, and refuses a plan that is not durable.
+
+`SessionInput` carries `BodyIntentV1` commands. One message repeats the last few and stays
+inside the 256-byte limit. Every peer admits them through the ledger of the body. A command
+that arrives late moves to the next tick once. A body without a command keeps its movement
+for two ticks and then stands still. Bad input is dropped and never fails a tick.
+
+An input can carry one `SessionAction` in front of the commands: dig, fill, plant, water,
+fertilize, harvest, pick up, throw, equip or strike. `SessionActions` decides about it at the
+same tick in every world, and the hosting player's own actions take the same way. It checks
+the distance from the eyes of the body, who carries an item, and the time since the last
+action. A refused action also costs its time. The answer and the carried items are part of the
+checkpoint and of the session hash. A strike pushes a player away and does no damage. Plants
+belong to nobody.
+
 An interrupted, refused or timed-out join leaves no avatar. `SessionJoinLimits` bounds the
 players, open connections, simultaneous joins, checkpoint size, pieces in flight, kept
 history and time.
+
+One network address gets at most four waiting connections and four places. An unencrypted
+connection is closed after five seconds. When there is no room for a new connection, the
+oldest one that has waited for a second gives way, unencrypted ones first. When two players of
+one address hold the joining slots, the later one gives way to a player from another address.
+A player that already has an avatar never does.
 
 The host also forgets the credential of such a join. When it refuses that credential,
 `SessionJoinClient::forgotten()` is true and `resume()` is empty, so the next connection
@@ -646,17 +673,44 @@ neutral input. To return, the client starts with `SessionResume` from `resume()`
 
 `Leave` and `Remove` end the membership at once, and so does the end of the reserved time.
 
-The host sends the credential once, when it accepts a new player. To return, the player
-answers the host's random challenge with an HMAC-SHA-256 proof, and the host proves itself
-the same way, so a return never sends the credential. Keep it out of logs. `TcpTransport`
-has no encryption. Someone who can read the link sees the world and the first delivery of the
-credential, and someone who can change the traffic can take over an admitted connection.
-Therefore both ends refuse a TCP peer outside the local network unless
-`allow_public_plaintext` is set.
+`SessionLink` encrypts every session connection, whatever transport carries it. Both ends make
+an X25519 key for this connection alone. BLAKE2b turns the shared secret and both opening frames
+into one key per direction, and XChaCha20-Poly1305 seals each frame with its number. A changed,
+shortened, repeated or missing frame closes the link. A transport that loses or reorders frames
+says so in `KeepsFrameOrder`, and then a repeated or plain frame is only dropped. Nothing about a player
+crosses an unsealed link, and there is no unencrypted way to join.
 
-The host keeps memberships in memory only. After it restarts, an old credential is refused,
-guests' avatars in its saved world are removed, and the players join again as new players. The
-same holds for a player lost before its activation.
+Every accepted join brings a new credential, which ends the one before it as soon as the player
+answers. To return, the player answers the host's random challenge with an HMAC-SHA-256 proof,
+and the host proves itself the same way. A player that lost its credential, for example because
+the game was closed, signs the challenge with the key in `multiplayer/players/player.key` under
+its save root. The key never leaves that file. Each world sees another public half of it, made
+from its seed and preset. Hosts of the same seed and preset therefore see the same player.
+Proofs and signatures also cover this one encrypted connection and the seed and preset of the
+world, so a host cannot pass them on to another host. Keep credentials and keys out of logs.
+
+Encryption does not show who the host is. Whoever answers at the address can be a false host that
+sees what its visitors do there. Discovery is not authenticated either. Therefore both ends still
+refuse a TCP peer outside the local network unless `allow_public_plaintext` is set.
+
+Players also return after the host restarts. Every save of a hosted world holds, as
+`session_players` in `world_info.json`, who owns its avatars and what they carry. It does not
+hold credentials: the host makes each one from a random salt in the record and its own secret,
+`session_host.key` in the save root. Keep that file private: with it and the save, anybody can
+take a player's place. Both key files are made for the current user alone, and a link in their
+place is refused. A returning player's place is kept
+for `restart_reserve_ticks` (30 minutes at 30 Hz) from the start of the host.
+
+- A damaged record or key stops the host with an error that names it, and nothing is changed.
+- A record from another host's key, one with another number of the host's own avatars, or none
+  at all lets nobody return. Those avatars leave, with what they carried, and a warning is logged.
+- A player lost before its activation is not in the record.
+- The client holds a credential in memory during a visit and never writes it down. After the game
+  was closed, or when the host moved to another address, the key brings the player back.
+- Anybody with a copy of `player.key` can take the player's place while the player is away. Of
+  two copies of the game that play at the same time, the second joins as a new player. Without
+  the file the game makes a new key, which hosts see as a new player. A damaged file is kept and
+  not used, so the player is new on every visit until the file is removed.
 
 `Server::ServerWorldRunner` hosts when `ServerWorldRunnerConfig::session_host` is set, and
 `Server::SessionGuest` joins. `FindSessionSpawn` admits an avatar only where the streamed chunk
@@ -664,10 +718,58 @@ has collision. Without those settings, no join class is constructed. In `luminum
 
 - `--net-host --session --clients <n>` hosts a world over TCP.
 - `--net-join --session --host <address>` joins it as a headless client.
-- `--allow-public-plaintext` lifts the restriction to the local network.
+- `--allow-public-plaintext` lifts the restriction to the local network. The session itself stays
+  encrypted.
 - `--artifact` writes the hashes, and on the host also the size and time of each checkpoint.
 
-The graphical client cannot host or join a session yet.
+The graphical client can host and join worlds too, but its menu entry is off by default. Start
+the client with `LUMIN_PLAY_TOGETHER=1` to get **Play together** in the main menu. The page
+hosts a new world, one that was hosted before or a copy of a single-player world, and joins a world from the local network list
+or a typed address and port. A typed address needs no discovery: the
+client asks the host itself for its world (`Ask` and `World` in `SessionJoinProtocol.h`), then
+joins. It takes IPv4 numbers on the local network, with port 24642 unless one is typed. Host names
+are not resolved.
+
+- A host runs its world in the same program and joins it through the same path as everybody
+  else. Hosted worlds are saved in `multiplayer` under the save root, apart from single-player
+  worlds.
+- Hosting a single-player world makes a copy in `multiplayer` first, named `<id>_copy<N>`. The
+  original is only read, because a single-player game cannot continue a world that a host saved.
+  The page says so. A save that was interrupted must be opened once in single player first.
+- Leaving gives up the player's place. Closing the game or losing the connection keeps it, and
+  the client returns with its credential or its key. After a refused credential the page
+  offers to join as a new player.
+- A visited world follows the host's ticks, and other players are plain figures. The player's
+  own body is shown ahead of them: `SessionGuest::forecast` steps a copy of it through the
+  commands that the host has not applied yet, 30 at most. A difference from the host fades within
+  half a second, and one over 1 m moves the view at once. The forecast is never part of the
+  world, so it changes no hash. Sounds wait for the host. Digging,
+  filling, planting and tending work as at home. The Grab, Throw, Reload and Melee bindings
+  pick up, throw, choose a carried item and strike. When the host refuses an action, the player reads why.
+- A visited world looks like one of your own. The animals are the host's: every guest simulates
+  the same ones, and `UpdateVisitedWildlife` draws copies of them in the client's scene. Caves are lit
+  there too. The far terrain reads the checkpoint that the guest started from, plus the chunks
+  that are loaded now. Not shown yet: scent trails, and props that only the client places.
+
+##### Hosting simulates the world twice {#hosting-simulates-twice}
+
+A hosting client is a guest of the host inside its own process, so the world exists twice: about
+twice the memory for the loaded world, and twice the time for each tick. This is deliberate for
+now, because the host then treats every player alike. To simulate it once:
+
+1. The client shows the host's own `GameSession`. The host ticks on its own thread, so each reader
+   on the frame thread (meshes, collisions, far terrain, animals, sounds) needs a committed
+   snapshot, or the tick has to move to the frame thread at a point where nothing reads.
+2. The hosting player gets a place in `SessionPlayers` without a link. Its commands enter the same
+   sealed tick input, so checks for reach, ownership and rate stay the same.
+3. Everything that `SessionGuest` gives the view needs a source on the host: the roster, the
+   forecast, refused actions and the received ticks.
+4. Pausing, leaving and saving act on the one world. Today the visit can be dropped alone.
+5. The per-tick hash comparison with the own guest goes away. It finds differences between host and
+   guest early, so a test or a debug mode has to replace it.
+
+Proof needed: equal hashes of the host with and without the direct view, a remote guest that stays
+equal to it, and measured tick time and memory before and after.
 
 #### Reconnecting lockstep peers {#lockstep-reconnect}
 
@@ -735,6 +837,20 @@ Networking and replication live under `net/` and `network/`. Transport delivery
 is separated from simulation activation: commands and replicated state become
 authoritative only at their assigned tick/order. Hashes localize a desync without
 making logs or timing part of the state itself.
+
+The multiplayer session check (`SessionPlayers::Hash`, exchanged every
+`WorldSessionHost::kHashTicks` ticks) is a separate binary digest, not the canonical
+text hash. `GameSession::CaptureSessionDigest` folds the same authority state as the
+composite capture (chunks or regions, runtime slots, registered contributors) through
+`Core::SessionDigest`, a streaming XXH64 over a defined byte stream: little-endian
+integers, counted arrays, exact float bits with every NaN folded to one value and -0.0
+kept distinct from +0.0. The session hash adds owner continuation, roster and actions.
+It never equals a save, replay, checkpoint or golden hash, and those keep their bytes.
+The digest value is what peers compare, so any change to what it covers or how it folds
+bumps `Net::kSessionJoinVersion`. Add a chunk field to `ChunkHashField` and the digest
+refuses to compile (or throws) until the field has an encoding; add an
+`AuthorityRuntimeHashes` member and `ComputeSessionDigest` stops compiling until it is
+covered. The per-field tests are in `test/common/SessionDigest_test.cpp`.
 
 TCP admission, lockstep and replay compare effective simulation configuration and
 resolved preset-content identities before admitting state or stepping ticks. The
@@ -1186,6 +1302,15 @@ The weather fog layer activates for fog weather; clear-air haze belongs to the
 aerial pass. Both layers account for how much of an elevated sightline passes
 through air near the ground.
 
+Ground cover from a kit may carry a surface page (`cover_kit_surface.v1`,
+@ref parts-cover-surface). The page index rides above the palette index in the instance's
+`rampIndex` (1024 per page), so the 40-byte instance and the scatter compute shader do not
+change, and a card without a page keeps the drawn blade bit for bit. `foliage.frag` then reads
+three layered images, lights the leaf from behind with the canopy rules (`u_leafLight` of
+`g_buffer.frag`: share x thickness x cut-out, snow stops it), flips the normal on the side
+that faces away from the eye, and applies the page's back tint. Both devices draw it: OpenGL
+binds the arrays on texture units 12 to 14, Vulkan through the program's resources.
+
 Live thunder and lightning consume the same visible weather events, including
 the strike tick, storm salt, position and magnitude. The terrain height sampled
 at impact fixes both the listener distance and the base of the bolt. Thunder
@@ -1409,10 +1534,13 @@ variables in CMake are build options, not these runtime environment controls.
 | `LUMIN_MOON_WRAP_FLOOR` | Float, default `0.25`; parse failure retains the default. The C++ environment parser does not clamp it. | Once per process on first lighting use |
 | `LUMIN_CAVE_AO` | `enabled,maxDist,floor,steps,thickness`; defaults `1,24,0.06,8,1.5` (on). Parses a float prefix with an integer fourth field; unparsed fields retain defaults. This is screen-space cave/sky-visibility AO, independent of terrain cave generation. | Once per process on first lighting use |
 | `LUMIN_SCENT_DECAL` | On when absent. Exactly `0` disables the scent ground decal; other values enable it. Requires scent data to display. | Cached on first scent-decal initialization |
+| `LUMIN_PLAY_TOGETHER` | Off when absent. Exactly `1` shows the page to host or join a world in the main menu. Ignored in scenarios and captures. | Client startup |
 | `LUMIN_TRACE_FIELDS` | On by default. Exactly `0` disables ground traces and grass wear. | Client startup |
 | `LUMIN_FRAME_SCAN_SETTLE` | Frame-scan capture default `90` frames. A positive `atoi` result overrides the settle target; other values leave it unchanged. This diagnostic override is not set by the gates. | Client argument/capture setup |
-| `LUMIN_GL_DEBUG` | Off if absent, empty or exactly `0`. Other values install synchronous GL debug output when KHR_debug entry points exist; exactly `verbose` also enables notification messages (low/medium warnings are already enabled). | Callback installation; subsequent calls return immediately once installed |
-| `LUMIN_RHI` | Selector default `gl`; case-insensitive `gl`/`opengl`, `vulkan`/`vk`. Empty or unknown values select GL. Exposed by the RHI selector helper; the shipping client does not call it and it does not switch its renderer. | Each `SelectedBackendFromEnv()` call; no static cache |
+| `LUMIN_GL_DEBUG` | Off if absent, empty or exactly `0`. Other values install synchronous GL debug output when KHR_debug entry points exist; exactly `verbose` also enables notification messages (low/medium warnings are already enabled). With Vulkan they switch the Khronos validation layer on instead, if it is installed. | Callback installation; subsequent calls return immediately once installed |
+| `LUMIN_RHI` | Selector default `gl`; case-insensitive `gl`/`opengl`, `vulkan`/`vk`. Empty leaves the saved `backend` graphics setting in charge; unknown values log a warning and select GL. Vulkan needs a build with `LUMINUMBRA_ENABLE_DILIGENT` and is experimental. Where it cannot start, the client logs the reason and starts GL. If the Vulkan device is lost during play, the client saves, leaves and starts itself again on GL. | Once at client startup, before the window |
+| `LUMIN_VULKAN_MODULES` | Exactly `require` makes Vulkan refuse to start without the compiled shaders in `vulkan.modules` beside the executable, and refuse a shader they lack, as a packaged game always does. Otherwise such a shader is compiled during play and the log says so. No effect with GL. | Vulkan startup |
+| `LUMIN_RHI_LOSE_AFTER` | Off if absent. A positive number makes the client treat its Vulkan device as lost after that many frames, to test the restart. No effect with GL. | Vulkan startup |
 
 Numeric parsers accept numeric prefixes rather than requiring the entire value
 to match. Presence is preserved by `Core::ReadEnvironment`: an empty value and
@@ -1427,8 +1555,8 @@ solver also supports amortized grid resizing. See the [water limits](known-limit
 
 ### Ground traces
 
-The client samples grounded walking, combustion transitions and predator catches
-after simulation ticks. Each entry into a one-metre cell increases soil tint and
+The simulation records grounded walking, combustion transitions and predator
+catches of everybody, and every peer draws the same field. Each entry into a one-metre cell increases soil tint and
 reduces grass density and height. Four crossings leave about a quarter of the
 blades at a quarter of their height. Fire suppresses grass and darkens the soil
 until 900 simulation ticks (30 seconds) after burnout. Regrowth restores any
@@ -1437,13 +1565,15 @@ underlying path or blood stain.
 World authors can supply `worlds/atlas/ecotopes/<worldType>.json` with an
 `old_roads` array of world-space ground positions in metres. For example,
 `{"old_roads":[[12,8,-5],[13,8,-5]]}` seeds two fully worn cells. Missing
-inputs leave the ground untouched.
+inputs leave the ground untouched. Each client draws these roads from its own
+files, under the shared tracks. They never fade and never enter the simulation.
 
 The renderer publishes up to 256 changed cells per frame, including seeds and
 expirations. Bursts drain over subsequent frames. A 512 by 512 cache checks
 world tile and ground height before applying each stamp. Distant cells sharing
-a slot evict one another. Traces reset on world entry and never enter simulation
-authority, saves or replication.
+a slot evict one another. Tracks and stains fade after 18,000 ticks (10 minutes).
+The field is part of authority and saves, and holds at most 65,536 cells. Captures
+and scenarios keep a field of their own client, which resets on world entry.
 
 ## Install and embed the runtime {#installed-runtime-sdk}
 
@@ -1928,7 +2058,8 @@ defaults. Explicit switches take precedence.
 Set `"blend_width_m": 16` alongside `biomes` in a biome table for an eight-metre
 transition on each side of a border. The value must be finite and nonnegative.
 Omitting it or setting it to zero preserves the original table hash, surface
-classification and scatter placement. The shipped tables retain this default.
+classification and scatter placement. The shipped presets use
+`atlas_biomes.json`, which sets 16; `biomes.json` keeps the default for older presets.
 A positive width changes the terrain cache key.
 
 The first matching row still determines the biome ID, wildlife and reverb.
@@ -2024,6 +2155,51 @@ a dry surface and structures, with climate palettes enabled and relief shaping
 by biome disabled. Cave Dense retains its 0.54 threshold, 0.55 break density
 and 52 m maximum radius.
 
+### Landmark start
+
+A preset can ask that the player begins where a great landmark is in sight:
+
+```json
+"generation_params": { "start": { "landmark_in_sight": true } }
+```
+
+Without the block (or with `landmark_in_sight` false) the start is the ring search of
+`TerrainSpawn`, bit for bit. The block is not terrain identity: it does not change any
+height, the content hash of a preset without it, or a saved world's recorded start.
+Optional keys: `min_relief_m` (default 100; the summit stands this far above the start),
+`min_walk_s` and `max_walk_s` (default 300 and 600; the walk to the landmark at the
+body step's walking speed), `search_radius_m` (default 1024) and `max_candidates`
+(default 64, at most 256).
+
+At world creation the search tries candidates on a 64 m lattice outward from the origin.
+A candidate must pass `ViableSpawn`, stand on walkable ground that carries the player a
+kilometre away, and have a summit in line of sight whose walk falls in the time window.
+The first candidate that meets all of it is the start. If the cap ends the search first,
+the best-scoring candidate is the start and `StartChoice::met` is false; world creation
+never fails because of it. The sight and walking rules are `world/LandmarkSight.h`, the
+same code `mountain_probe` measures with. The result is a pure function of seed and
+settings. Every reader of the start (`TerrainSpawn`) reaches the same value through
+`World::ChooseStart`, computed once per world.
+
+Ranking when no candidate meets every rule: a start that is not trapped (room to walk
+at least `kStartReachM` from it) always outranks a trapped one, whatever else it scores;
+between two trapped starts the one with more room wins. When the window holds no dry
+ground at all the start is the legacy ring-search position and `StartChoice::trapped`
+says whether it is closed in. The search also stops after `kStartMaxWalkedCells` cells
+walked in total, so the worst legal setting (long walk, wide radius, 256 candidates)
+costs a bounded amount; that stop sets `capped` like the candidate cap does.
+
+A saved world keeps its start. At creation the search result is recorded as the world's
+spawn point; at open, and when a continuation of an owner's world is admitted, the saved
+spawn point is placed in the world's start memo (`SHIELD_WorldSystem::RecordStart`), so
+the site rules that clear a circle around the start read the saved value and never the
+current search. Retuning the search rules affects new worlds only. Worlds that predate
+the recorded spawn point recompute their start.
+
+The loader refuses a `max_candidates` that is not a whole number, and warns when the
+block cannot apply: no `landmark_in_sight` key, or a `surface_sampling_revision` below 3
+(the rule needs the climate terrain revision).
+
 ### Settings contract
 
 `src/luminumbra_common/world/TerrainSettings.h` supplies inclusive loader bounds
@@ -2094,9 +2270,22 @@ Non-finite samples fail.
 | `terrain.shaping.peaks_amplitude` | Real | 0…150 | Height | Up |
 | `terrain.shaping.domain_warp_amplitude` | Real | 0…60 | Height | Distribution |
 | `terrain.shaping.domain_warp_frequency` | Real | 0.0001…0.02 | Height | Distribution |
+| `terrain.shaping.ridge_amplitude` | Real | 0…400 | Height | Up |
+| `terrain.shaping.ridge_frequency` | Real | 0.0001…0.01 | Height | Distribution |
+| `terrain.shaping.ridge_width` | Real | 0.05…1 | Height | Up |
+| `terrain.shaping.ridge_variation` | Real | 0…1 | Height | Down |
+| `terrain.shaping.gorge_depth` | Real | 0…200 | Height | Down |
+| `terrain.shaping.gorge_frequency` | Real | 0.0001…0.01 | Height | Distribution |
+| `terrain.shaping.gorge_width` | Real | 0.05…1 | Height | Down |
+| `terrain.shaping.gorge_variation` | Real | 0…1 | Height | Up |
+| `terrain.shaping.crease_onset` | Real | -1…1 | Height | Distribution |
 | `terrain.shaping.continental_spline` | Spline | -200…200 | Height | Up |
 | `terrain.shaping.erosion_spline` | Spline | 0…2 | Spread | Up |
 | `terrain.shaping.peaks_spline` | Spline | 0…1 | Height | Up |
+| `terrain.shaping.crown_height_m` | Real | 0…120 | Height | Up |
+| `terrain.shaping.crown_start` | Real | 0…0.95 | Height | Down |
+| `terrain.shaping.crown_frequency` | Real | 0.0005…0.05 | Height | Distribution |
+| `terrain.shaping.crown_sharpness` | Integer | 1…4 | Height | Down |
 | `terrain.hydro.enabled` | Flag | false / true | Erosion | Up |
 | `terrain.hydro.iterations` | Integer | 0…32 | Erosion | Up |
 | `terrain.hydro.cell_size_m` | Real | 2…32 | Height | Distribution |
@@ -2128,6 +2317,9 @@ Non-finite samples fail.
 | `features.river_pv_min` | Real | -1…1 | River | Down |
 | `features.river_pv_max` | Real | -1…1 | River | Up |
 | `features.river_max_carve` | Real | 0…60 | Height | Down |
+| `features.river_terrace_step_m` | Real | 0…40 | Height | Distribution |
+| `features.river_terrace_min_influence` | Real | 0…0.9 | Height | Distribution |
+| `features.river_terrace_riser` | Real | 0.05…0.6 | Height | Distribution |
 | `features.lakes_enabled` | Flag | false / true | Water | Up |
 | `features.lake_frequency` | Real | 0.0001…0.01 | Water | Distribution |
 | `features.lake_threshold` | Real | -1…1 | Water | Down |

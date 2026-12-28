@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -35,7 +36,9 @@ void ExpectExact(const SessionFrame& frame, const Decode& decode) {
     ASSERT_FALSE(frame.empty());
     ASSERT_TRUE(decode(frame));
     for (std::size_t size = 0; size < frame.size(); ++size)
-        EXPECT_FALSE(decode(SessionFrame(frame.begin(), frame.begin() + size))) << size;
+        EXPECT_FALSE(
+            decode(SessionFrame(frame.begin(), frame.begin() + static_cast<std::ptrdiff_t>(size))))
+            << size;
     auto changed = frame;
     changed.push_back(0);
     EXPECT_FALSE(decode(changed));
@@ -58,6 +61,7 @@ TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     const SessionJoinRequest request{.fingerprint = 11,
                                      .rock_kit = 15,
                                      .player = 12,
+                                     .credential_number = 16,
                                      .nonce = Credential(),
                                      .completed_tick = 13,
                                      .completed_hash = 14};
@@ -68,6 +72,7 @@ TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     EXPECT_EQ(request_out.fingerprint, 11u);
     EXPECT_EQ(request_out.rock_kit, 15u);
     EXPECT_EQ(request_out.player, 12u);
+    EXPECT_EQ(request_out.credential_number, 16u);
     EXPECT_EQ(request_out.nonce, Credential());
     EXPECT_EQ(request_out.completed_tick, 13u);
     EXPECT_EQ(request_out.completed_hash, 14u);
@@ -75,6 +80,7 @@ TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     const SessionJoinAccept accept{.attempt = 1,
                                    .player = 2,
                                    .credential = Credential(),
+                                   .credential_number = 17,
                                    .base_tick = 3,
                                    .checkpoint_bytes = 4,
                                    .piece_bytes = 5,
@@ -86,8 +92,9 @@ TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     EXPECT_EQ(accept_out.base_tick, 3u);
     EXPECT_EQ(accept_out.checkpoint_digest, 6u);
     EXPECT_EQ(accept_out.credential, Credential());
+    EXPECT_EQ(accept_out.credential_number, 17u);
 
-    // An accepted return has a proof where a first join has the credential.
+    // An accepted return also has the proof of the host.
     auto returning = accept;
     returning.returning = true;
     returning.proof.fill(0x55);
@@ -97,7 +104,9 @@ TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     ASSERT_TRUE(DecodeSessionJoinAccept(frame, accept_out));
     EXPECT_TRUE(accept_out.returning);
     EXPECT_EQ(accept_out.proof, returning.proof);
-    EXPECT_EQ(accept_out.credential, SessionCredential{});
+    EXPECT_EQ(accept_out.credential, Credential());
+    returning.credential_number = 0;
+    EXPECT_FALSE(DecodeSessionJoinAccept(EncodeSessionJoinAccept(returning), accept_out));
 
     frame = EncodeSessionChallenge(Credential());
     ExpectExact(frame, With(&DecodeSessionChallenge));
@@ -108,6 +117,76 @@ TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     frame = EncodeSessionProof(Credential());
     ExpectExact(frame, With(&DecodeSessionProof));
     EXPECT_FALSE(DecodeSessionChallenge(frame, nonce));
+
+    SessionSignature signature{};
+    signature.fill(0x33);
+    signature[63] = 0x44;
+    frame = EncodeSessionSignature(signature);
+    ExpectExact(frame, With(&DecodeSessionSignature));
+    SessionSignature signature_out{};
+    ASSERT_TRUE(DecodeSessionSignature(frame, signature_out));
+    EXPECT_EQ(signature_out, signature);
+    EXPECT_FALSE(DecodeSessionProof(frame, nonce));
+
+    auto named = request;
+    named.player = 0;
+    named.credential_number = 0;
+    named.identity = Credential();
+    frame = EncodeSessionJoinRequest(named);
+    ExpectExact(frame, With(&DecodeSessionJoinRequest));
+    ASSERT_TRUE(DecodeSessionJoinRequest(frame, request_out));
+    EXPECT_EQ(request_out.identity, Credential());
+    named.player = 12;
+    named.credential_number = 1;
+    EXPECT_FALSE(DecodeSessionJoinRequest(EncodeSessionJoinRequest(named), request_out))
+        << "a player returns with its credential or with its identity";
+
+    for (const auto& [player, number] : {std::pair{12u, 0u}, std::pair{0u, 1u}}) {
+        auto other = request;
+        other.player = player;
+        other.credential_number = number;
+        EXPECT_FALSE(DecodeSessionJoinRequest(EncodeSessionJoinRequest(other), request_out));
+    }
+
+    // A new player says which character it wants to begin as. A returning player does not: its
+    // character is the one the session already holds.
+    auto raced = named;
+    raced.player = 0;
+    raced.credential_number = 0;
+    raced.character = "dipsnout";
+    frame = EncodeSessionJoinRequest(raced);
+    ExpectExact(frame, With(&DecodeSessionJoinRequest));
+    request_out = {};
+    ASSERT_TRUE(DecodeSessionJoinRequest(frame, request_out));
+    EXPECT_EQ(request_out.character, "dipsnout");
+    EXPECT_EQ(request_out.identity, Credential());
+    for (const auto& bad : {std::string(kMaxCharacterBytes + 1, 'a'),
+                            std::string("Lowhead"),
+                            std::string("low head"),
+                            std::string("low-head")}) {
+        auto other = raced;
+        other.character = bad;
+        EXPECT_FALSE(DecodeSessionJoinRequest(EncodeSessionJoinRequest(other), request_out)) << bad;
+    }
+    auto comes_back = request;
+    comes_back.character = "lowhead";
+    EXPECT_FALSE(DecodeSessionJoinRequest(EncodeSessionJoinRequest(comes_back), request_out))
+        << "a comes_back player does not choose again";
+    EXPECT_TRUE(ValidSessionCharacter(""));
+    EXPECT_TRUE(ValidSessionCharacter("lowhead_2"));
+    EXPECT_FALSE(ValidSessionCharacter("Lowhead"));
+
+    frame = EncodeSessionLinkKey(Credential());
+    ExpectExact(frame, With(&DecodeSessionLinkKey));
+    SessionLinkKey key{};
+    ASSERT_TRUE(DecodeSessionLinkKey(frame, key));
+    EXPECT_EQ(key, Credential());
+    frame = EncodeSessionHello({.version = kSessionJoinVersion, .key = Credential()});
+    ExpectExact(frame, With(&DecodeSessionHello));
+    SessionHello hello;
+    ASSERT_TRUE(DecodeSessionHello(frame, hello));
+    EXPECT_EQ(hello.version, kSessionJoinVersion);
+    EXPECT_EQ(hello.key, Credential());
 
     ExpectExact(EncodeSessionJoinRefuse(SessionJoinRefusal::Full), With(&DecodeSessionJoinRefuse));
     ExpectExact(EncodeSessionPieceAck({7, 8}), With(&DecodeSessionPieceAck));
@@ -137,6 +216,48 @@ TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     EXPECT_EQ(input.epoch, 3u);
     EXPECT_EQ(input.sequence, 4u);
     EXPECT_EQ(input.bytes, payload);
+}
+
+TEST(SessionJoinProtocolTest, ASignatureCoversTheWholeRequestAndTheConnection) {
+    SessionCredential key = Credential();
+    SessionJoinRequest request{.fingerprint = 11, .rock_kit = 15};
+    request.nonce = Credential();
+    request.identity = PublicIdentity(key);
+    SessionProofContext context{.world = {.seed = 4, .preset = "islands"}};
+    context.nonce.fill(6);
+    context.link.fill(7);
+    const auto signature = SignSession(key, request, context);
+    EXPECT_TRUE(CheckSessionSignature(signature, request, context));
+    const auto elsewhere = [&](const auto& change) {
+        auto changed = context;
+        change(changed);
+        return !CheckSessionSignature(signature, request, changed);
+    };
+    EXPECT_TRUE(elsewhere([](auto& c) { ++c.nonce[31]; }));
+    EXPECT_TRUE(elsewhere([](auto& c) { ++c.link[0]; }));
+    EXPECT_TRUE(elsewhere([](auto& c) { ++c.world.seed; }));
+    EXPECT_TRUE(elsewhere([](auto& c) { c.world.preset.pop_back(); }));
+    EXPECT_EQ(PublicIdentity(key), request.identity);
+    EXPECT_NE(request.identity, key);
+    const auto refused = [&](const auto& change) {
+        auto changed = request;
+        change(changed);
+        return !CheckSessionSignature(signature, changed, context);
+    };
+    EXPECT_TRUE(refused([](auto& r) { ++r.version; }));
+    EXPECT_TRUE(refused([](auto& r) { ++r.fingerprint; }));
+    EXPECT_TRUE(refused([](auto& r) { ++r.rock_kit; }));
+    EXPECT_TRUE(refused([](auto& r) { ++r.nonce[31]; }));
+    EXPECT_TRUE(refused([](auto& r) { ++r.completed_tick; }));
+    EXPECT_TRUE(refused([](auto& r) { ++r.completed_hash; }));
+    EXPECT_TRUE(refused([&](auto& r) { r.identity = PublicIdentity(context.nonce); }));
+    EXPECT_TRUE(refused([](auto& r) { r.identity = {}; }));
+    EXPECT_FALSE(CheckSessionSignature(signature, request, {}));
+    for (const std::size_t at : {0u, 31u, 32u, 63u}) {
+        auto changed = signature;
+        changed[at] ^= 1;
+        EXPECT_FALSE(CheckSessionSignature(changed, request, context)) << at;
+    }
 }
 
 TEST(SessionJoinProtocolTest, AnotherVersionKeepsOnlyItsNumber) {
@@ -263,18 +384,21 @@ TEST(SessionJoinProtocolTest, ProofUsesHmacSha256) {
 }
 
 TEST(SessionJoinProtocolTest, ProofCoversTheWholeRequestAndItsSide) {
-    const SessionJoinRequest request{
-        .fingerprint = 1, .player = 2, .nonce = Credential(), .completed_tick = 3};
-    SessionNonce nonce{};
+    const SessionJoinRequest request{.fingerprint = 1,
+                                     .player = 2,
+                                     .credential_number = 5,
+                                     .nonce = Credential(),
+                                     .completed_tick = 3};
+    SessionProofContext context{.world = {.seed = 4, .preset = "islands"}};
     const auto prove = [&](const SessionJoinRequest& r) {
-        return ProveSession(Credential(), SessionProofSide::Player, r, nonce);
+        return ProveSession(Credential(), SessionProofSide::Player, r, context);
     };
     const auto proof = prove(request);
     EXPECT_TRUE(SameProof(proof, prove(request)));
     EXPECT_FALSE(
-        SameProof(proof, ProveSession(Credential(), SessionProofSide::Host, request, nonce)));
-    EXPECT_FALSE(SameProof(proof, ProveSession({}, SessionProofSide::Player, request, nonce)));
-    for (int field = 0; field < 5; ++field) {
+        SameProof(proof, ProveSession(Credential(), SessionProofSide::Host, request, context)));
+    EXPECT_FALSE(SameProof(proof, ProveSession({}, SessionProofSide::Player, request, context)));
+    for (int field = 0; field < 6; ++field) {
         auto other = request;
         if (field == 0)
             ++other.fingerprint;
@@ -282,13 +406,22 @@ TEST(SessionJoinProtocolTest, ProofCoversTheWholeRequestAndItsSide) {
             ++other.player;
         else if (field == 2)
             ++other.nonce[31];
+        else if (field == 4)
+            ++other.credential_number;
         else if (field == 3)
             ++other.completed_tick;
         else
             ++other.completed_hash;
         EXPECT_FALSE(SameProof(proof, prove(other))) << field;
     }
-    nonce[0] = 1;
+    const auto original = context;
+    context.nonce[0] = 1;
+    EXPECT_FALSE(SameProof(proof, prove(request)));
+    context = original;
+    context.link[0] = 1;
+    EXPECT_FALSE(SameProof(proof, prove(request)));
+    context = original;
+    ++context.world.seed;
     EXPECT_FALSE(SameProof(proof, prove(request)));
 }
 
@@ -329,5 +462,31 @@ TEST(SessionJoinProtocolTest, TickRecordsAreOrderedAndBounded) {
     auto swapped = EncodeSessionTick(Tick());
     swapped[5 + 1 + 8 + 2 + 1] = 6;
     EXPECT_FALSE(DecodeSessionTick(swapped, out));
+}
+
+TEST(SessionJoinProtocol, AWorldIsAskedForAndDescribed) {
+    ExpectExact(EncodeSessionAsk(),
+                [](const SessionFrame& frame) { return DecodeSessionAsk(frame); });
+    const SessionWorldInfo world{.version = 7, .seed = 0x0102030405060708ull, .preset = "islands"};
+    const auto frame = EncodeSessionWorld(world);
+    SessionWorldInfo out;
+    ExpectExact(frame, [&](const SessionFrame& bytes) { return DecodeSessionWorld(bytes, out); });
+    ASSERT_TRUE(DecodeSessionWorld(frame, out));
+    EXPECT_EQ(out.version, world.version);
+    EXPECT_EQ(out.seed, world.seed);
+    EXPECT_EQ(out.preset, world.preset);
+
+    EXPECT_TRUE(EncodeSessionWorld({.preset = ""}).empty());
+    EXPECT_TRUE(EncodeSessionWorld({.preset = "a\nb"}).empty());
+    EXPECT_TRUE(EncodeSessionWorld({.preset = std::string(kMaxWorldPresetBytes + 1, 'a')}).empty());
+    // The same rules hold for bytes that this encoder never writes.
+    auto control = frame;
+    control.back() = 7;
+    EXPECT_FALSE(DecodeSessionWorld(control, out));
+    auto longer = EncodeSessionWorld({.preset = std::string(kMaxWorldPresetBytes, 'a')});
+    longer.push_back('a');
+    ++longer[1];
+    ++longer[5 + 2 + 8];
+    EXPECT_FALSE(DecodeSessionWorld(longer, out));
 }
 } // namespace

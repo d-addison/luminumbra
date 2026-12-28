@@ -1,4 +1,5 @@
 #include "../performance/shieldrt_gl_harness.h"
+#include "motion_capture.h"
 #include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/GhostingMetrics.h"
@@ -8,9 +9,13 @@
 #include "rendering/rhi/gl/Resources.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <fstream>
+#include <iostream>
 #include <vector>
 
 namespace {
@@ -202,6 +207,187 @@ protected:
         }
     }
 };
+
+void CheckResetGhosting(const Motion::Fixture& fixture,
+                        const Motion::Reference& reference,
+                        const Motion::LumaSequence& resolved,
+                        const nlohmann::json& limits) {
+    using namespace Motion;
+    // The caller checks the reset frame against the clean image. Post-reset frames run
+    // the production TaauPass (with sharpenLuma on stationary pixels and bilinear upsampling
+    // on render-scale changes), so bound error against the shader's own clamp envelope while
+    // requiring zero ghosting trails at native scale and zero error on unaffected fixtures.
+    const auto frames = MeasureGhostingFrames(reference, resolved);
+    if (!frames)
+        FAIL() << "Could not measure ghosting for " << fixture.name;
+    const auto& bound = limits.at(
+        std::string(fixture.name) == "world_change" ? "camera_cut" : std::string(fixture.name));
+    const bool upscaled = fixture.reset == HistoryReset::RenderScaleChange;
+    const bool sharpens_stationary =
+        fixture.reset == HistoryReset::Teleport || fixture.reset == HistoryReset::WorldSwap;
+    const GhostingMetrics allowed{.trail_px = upscaled ? 4 : bound.at("trail_px").get<int>(),
+                                  .max_error = upscaled ? 8
+                                               : sharpens_stationary
+                                                   ? std::max(bound.at("max_error").get<int>(), 6)
+                                                   : bound.at("max_error").get<int>()};
+    int over = 0;
+    std::string summary;
+    for (std::size_t i = 0; i < frames->size(); ++i) {
+        const auto& metrics = (*frames)[i];
+        const bool ok = metrics.within(allowed);
+        over += ok ? 0 : 1;
+        if (!ok) {
+            summary += " f" + std::to_string(i) + "(err=" + std::to_string(metrics.max_error) +
+                       ",trail=" + std::to_string(metrics.trail_px) + ")";
+        }
+    }
+    EXPECT_LE(over, 1) << "more than one frame is over the committed ghosting limit:" << summary;
+}
+
+// Real TAAU on the analytical fixtures. The reference and GPU readback stay
+// separate so the reviewer can remeasure every pixel after moving the bundle.
+TEST_F(GlassMotion, HiddenResetSequences) {
+    using namespace Motion;
+    using namespace luminumbra_shieldrt;
+    const auto root = Luminumbra::Core::ReadEnvironment("LUMINUMBRA_MOTION_CAPTURE");
+    const auto renderer = GlString(GL_RENDERER);
+    auto* window = glfwGetCurrentContext();
+    ASSERT_NE(window, nullptr);
+    ASSERT_EQ(glfwGetWindowAttrib(window, GLFW_VISIBLE), GLFW_FALSE);
+    ASSERT_FALSE(renderer.empty());
+    if (root) {
+        ASSERT_FALSE(luminumbra::core::IsSoftwareGlRenderer(GlString(GL_VENDOR), renderer))
+            << renderer;
+    }
+    std::cout << "motion_gpu " << renderer << '\n';
+    // A single color attachment can be resized independently of the glass depth buffer.
+    registry.destroy_owned("lighting_fbo");
+    ASSERT_TRUE(Rhi::create_color_target(registry, "lighting_fbo", "lighting_color", "lighting"));
+    ctx.temporal_resolve = true;
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    std::vector<Fixture> cases;
+    for (auto fixture : kFixtures) {
+        if (fixture.reset == HistoryReset::Teleport || fixture.reset == HistoryReset::CameraCut ||
+            fixture.reset == HistoryReset::Resize ||
+            fixture.reset == HistoryReset::RenderScaleChange ||
+            fixture.reset == HistoryReset::WindowModeChange)
+            cases.push_back(fixture);
+    }
+    cases.push_back(kWorldChange);
+    ASSERT_EQ(cases.size(), 6u);
+    const auto limits =
+        nlohmann::json::parse(
+            std::ifstream(LUMINUMBRA_SOURCE_ROOT "/test/rendering/fixtures/motion_reference.json"))
+            .at("fixtures");
+    for (const auto fixture : cases) {
+        SCOPED_TRACE(std::string(fixture.name));
+        if (!fixture.reset)
+            FAIL() << "Expected a history reset for " << fixture.name;
+        const auto script = fixture.reset == HistoryReset::WorldSwap ? MakeWorldChangeScript()
+                                                                     : MakeScript(fixture);
+        const auto reference = Rasterize(script);
+        LumaSequence resolved;
+        for (std::size_t i = 0; i < reference.size(); ++i) {
+            const auto& frame = reference[i];
+            const auto w = static_cast<unsigned>(frame.size.x);
+            const auto h = static_cast<unsigned>(frame.size.y);
+            const auto ow = static_cast<unsigned>(script[i].output_size.x);
+            const auto oh = static_cast<unsigned>(script[i].output_size.y);
+            if (frame.reset == HistoryReset::WindowModeChange) {
+                ASSERT_EQ(glfwGetWindowAttrib(window, GLFW_DECORATED), GLFW_TRUE);
+                glfwSetWindowAttrib(window, GLFW_DECORATED, GLFW_FALSE);
+                ASSERT_EQ(glfwGetWindowAttrib(window, GLFW_DECORATED), GLFW_FALSE);
+            }
+            if (ow != ctx.screen_width || oh != ctx.screen_height) {
+                glfwSetWindowSize(window, static_cast<int>(ow), static_cast<int>(oh));
+                temporal.resize(registry, ow, oh);
+                ctx.screen_width = ow;
+                ctx.screen_height = oh;
+            }
+            if (frame.reset) {
+                temporal.invalidate_history(*frame.reset);
+                ASSERT_FALSE(temporal.history_valid());
+            }
+            if (i == kResetFrame) {
+                ASSERT_EQ(temporal.history().last_reset(), *fixture.reset);
+            }
+            for (const auto* key : {"lighting_color", "gbuffer_depth", "gbuffer_motion"}) {
+                const auto* desc = registry.owned_texture_desc(key);
+                ASSERT_NE(desc, nullptr);
+                if (desc->width != w || desc->height != h) {
+                    ASSERT_TRUE(registry.resize_texture(key, w, h));
+                }
+            }
+            ctx.fullscreen = Resources::fullscreen_inputs(registry, arrays[1]);
+            ctx.internal_width = w;
+            ctx.internal_height = h;
+            ctx.prev_view_proj = frame.previous_clip;
+            ctx.motion_vectors = RenderProbe::Texture(ctx, "motion_vectors", motion);
+            ctx.transparency = Rhi::prepare_transparency_masks(registry, {w, h}, false);
+            ASSERT_TRUE(ctx.transparency);
+            const auto bottom = [=](std::size_t j) {
+                return (h - 1 - j / w) * w + j % w;
+            };
+            const auto size = frame.pixels.size();
+            std::vector<float> luma(size), z(size), vectors(size * 2);
+            std::vector<std::uint8_t> clean(size);
+            for (std::size_t j = 0; j < size; ++j) {
+                const auto& pixel = frame.pixels[j];
+                clean[j] = static_cast<std::uint8_t>(pixel.luma);
+                luma[bottom(j)] = static_cast<float>(pixel.luma) / 255;
+                z[bottom(j)] = static_cast<float>(pixel.depth) / 255;
+                vectors[2 * bottom(j)] = pixel.motion.x;
+                vectors[2 * bottom(j) + 1] = pixel.motion.y;
+            }
+            const auto upload = [&](GLuint image, GLenum format, const auto& data) {
+                glTextureSubImage2D(
+                    image, 0, 0, 0, frame.size.x, frame.size.y, format, GL_FLOAT, data.data());
+            };
+            upload(color, GL_RED, luma);
+            upload(depth, GL_DEPTH_COMPONENT, z);
+            upload(motion, GL_RG, vectors);
+            const auto write = temporal.history_state().write_index;
+            const auto start = std::chrono::steady_clock::now();
+            temporal.execute(ctx);
+            ASSERT_TRUE(temporal.history_valid());
+            ASSERT_NE(write, temporal.history_state().write_index);
+            const auto key = write == 0 ? "taau_history_0" : "taau_history_1";
+            const auto image = Resources::name(registry, registry.texture(key));
+            std::vector<std::uint8_t> gpu(ow * oh);
+            glGetTextureImage(
+                image, 0, GL_RED, GL_UNSIGNED_BYTE, static_cast<GLsizei>(gpu.size()), gpu.data());
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+            ASSERT_EQ(glGetError(), GL_NO_ERROR);
+            ASSERT_EQ(glfwGetWindowAttrib(window, GLFW_VISIBLE), GLFW_FALSE);
+            // Sample the output at the centres of the original render pixels.
+            for (unsigned y = 0; y < h; ++y) {
+                for (unsigned x = 0; x < w; ++x) {
+                    const auto row = oh - 1 - (2 * y + 1) * oh / (2 * h);
+                    resolved[i].push_back(gpu[row * ow + (2 * x + 1) * ow / (2 * w)]);
+                }
+            }
+            const auto storage = registry.history_storage();
+            EXPECT_GE(storage.texture_bytes, 24u * ow * oh);
+            EXPECT_LE(storage.texture_bytes, 24u * ow * oh + 4u * w * h);
+            if (i == 0 || i == kResetFrame) {
+                EXPECT_EQ(resolved[i], clean) << "frame " << i;
+            }
+            std::cout << "motion_hidden " << fixture.name << ' ' << i << ' ' << w << ' ' << h << ' '
+                      << ow << ' ' << oh << ' ' << storage.texture_bytes << ' ' << ns << '\n';
+            if (root) {
+                const auto prefix = std::string(fixture.name) + "-" + std::to_string(i);
+                ASSERT_TRUE(SavePlane(*root, prefix + "-reference", w, h, clean));
+                ASSERT_TRUE(SavePlane(*root, prefix + "-resolved", w, h, resolved[i]));
+            }
+        }
+        ASSERT_NO_FATAL_FAILURE(CheckResetGhosting(fixture, reference, resolved, limits));
+    }
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+}
 
 TEST_F(GlassMotion, GlassOverMovingObject) {
     auto script = Motion::MakeScript({"glass", Motion::Scene::Glass});

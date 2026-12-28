@@ -40,6 +40,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/materials/PhysicalMaterial.cpp
 
     # Animation
+    ${CMAKE_CURRENT_LIST_DIR}/animation/ActionSet.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/AnimationRuntime.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/BodyPalette.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/BodyRootPath.cpp
@@ -49,9 +50,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/animation/BodyConstraints.cpp
 
     # Core
-    # Shared exact-byte SHA-256 for content and capture manifests.
     ${CMAKE_CURRENT_LIST_DIR}/authoring/PrefabAsset.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/authoring/PrefabDigest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/authoring/VariationSet.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/NativePluginLoader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/NativePluginLoader.h
@@ -60,7 +59,6 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/EngineContracts.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/EngineVersion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/EventBus.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/core/FilesystemPath.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsCapabilitySettings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsPresetClassifier.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/InstalledPacks.cpp
@@ -77,6 +75,7 @@ set(COMMON_ENGINE_SOURCES
     # Body state and intent ledger
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyCodec.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyContinuation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyOwners.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/IntentLedger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyProfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/ProfileEpoch.cpp
@@ -126,8 +125,10 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoinProtocol.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/SessionLink.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionProof.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoin.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/SessionWorldQuery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyCommands.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyPrediction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/BodyTickRecord.cpp
@@ -155,8 +156,14 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SimulationPendingState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/TraceFieldPersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/ExploredAreaPersistence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/DiscoveredPlacesPersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/ComponentMember.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ExploredAreaRecord.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/DiscoveredPlaces.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PlaceDiscovery.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PlaceData.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PlaceArranger.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PlaceSettings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/FarOverlaySave.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldClockAuthorityAdapter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldSaveService.cpp
@@ -189,6 +196,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/systems/PhysicsSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/PropIsland.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/PropSolverCodec.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/systems/FarDensityJobs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/SHIELD_WorldSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/WaterSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/RegionalWater.cpp
@@ -203,6 +211,7 @@ set(COMMON_ENGINE_SOURCES
 
     # World
     ${CMAKE_CURRENT_LIST_DIR}/world/BiomeTable.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/LakeField.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CultureTable.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/Ecotope.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/EcotopeGraph.cpp
@@ -227,7 +236,6 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/FarFrozenObservation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ActiveRegionLedger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GroundObjectStore.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/world/RegionPopulator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SimulationTerrain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterShare.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterfallSites.cpp
@@ -241,12 +249,19 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/LayerGraph.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/MarchingCubes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TerrainCollision.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/LandmarkSight.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/LandmarkStart.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CaveRoute.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CaveSurvey.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CaveManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PhysicsOwnerState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/RockField.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PlantSites.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PropKinds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PropSites.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/RockSites.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/SceneSolids.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/TreeTrunks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StructurePlacement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TerrainPresetLoader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StationDiscovery.cpp
@@ -256,21 +271,64 @@ set(COMMON_ENGINE_SOURCES
 
 # Game policy compiled into luminumbra_common on top of the engine.
 set(COMMON_GAME_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyCodec.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyMirror.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureFlight.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureWounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureTierTransfer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ComposedPackage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CellCharge.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/ItemDrop.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/HarvestItems.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/PlaceItems.cpp
+    game/ItemContainers.cpp
+    game/CookingTable.cpp
+    game/MakingTable.cpp
+    game/PackMaking.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BipedRoster.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/RaceBodies.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/SettledEye.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyEffects.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/LiveCombat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SessionAuthority.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/SessionReplay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/RuntimeCheckpoint.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/LivingDanger.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/SessionActions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/ThrownHits.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/ThrownItems.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/SessionRecord.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/SessionAction.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/SessionInput.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionWorld.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/GameSessionSweep.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/GameSessionOwners.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPhysics.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionCombat.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPlay.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionReturn.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/Hearths.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/HearthSites.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/GrownTrunks.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/WorldContainers.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/LooseProps.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/LoosePropsStep.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/BodyHealth.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/HunterAttacks.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/BodyNeeds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/BodyPacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptModule.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptPackages.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/DrinkingPlaces.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/RegionPopulator.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/WildlifeGround.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/TraceWalkers.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/systems/WildTrees.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PlayerAvatar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SessionSpecies.cpp
 )

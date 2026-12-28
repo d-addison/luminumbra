@@ -14,6 +14,7 @@
 #include "../world/MarchingCubes.h"
 #include "../world/NearTerrainMeshSnapshot.h"
 #include "../world/WaterfallSites.h"
+#include "FarDensityJobs.h"
 #include "FarDensityRow.h"
 #include "RegionalWater.h"
 #include "WaterSystem.h"
@@ -40,6 +41,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <shared_mutex>
@@ -308,10 +310,9 @@ bool RockStandsNear(const ::luminumbra::body::ColumnRocks& rocks, float x, float
         const float part_x = c * dx - s * dz;
         const float part_z = s * dx + c * dz;
         return std::ranges::any_of((*rocks.shapes)[pose.shape].solids, [&](const auto& solid) {
-            const auto box = ::luminumbra::body::BoxOf(solid);
-            const auto gap = [&](float part, float center, float half_extent) {
-                return std::max(std::abs(part - center * pose.scale) - half_extent * pose.scale,
-                                0.0f);
+            const auto box = ::luminumbra::body::BoxOf(solid, pose);
+            const auto gap = [](float part, float center, float half_extent) {
+                return std::max(std::abs(part - center) - half_extent, 0.0f);
             };
             return std::hypot(gap(part_x, box.center.x, box.half_extents.x),
                               gap(part_z, box.center.z, box.half_extents.z)) <= kRockCellReach;
@@ -593,6 +594,15 @@ bool has_active_job(const JobHandle& handle) {
     return handle.counter && handle.counter->load(std::memory_order_acquire) > 0;
 }
 
+// Jobs that use the locals of steps have to end before those locals do.
+struct JobsGuard {
+    JobSystem& jobs;
+    const JobHandle& handle;
+    ~JobsGuard() {
+        jobs.wait(handle);
+    }
+};
+
 // LOD selection for a surface horizon ring. `lod0_radius` is the ring distance
 // (inclusive) that renders at full-SDF LOD0; rings beyond it fall to LOD1 then
 // LOD2 by the same 2/3-of-surface_radius threshold as before. Historically the
@@ -772,7 +782,10 @@ struct SHIELD_WorldSystem::SamplingCache {
                        std::shared_ptr<const std::vector<float>>,
                        4>
         hydro;
-    SamplingWorkingSet<std::pair<float, float>, std::array<float, 4>, 4> lakes;
+    SamplingWorkingSet<std::pair<std::int64_t, std::int64_t>,
+                       std::shared_ptr<const World::LakeField::Lakes>,
+                       4>
+        lakes;
     SamplingWorkingSet<std::pair<int, int>, SurfaceBreakFeature, 16> features;
     MaterialSamplingWork work{};
 };
@@ -833,6 +846,7 @@ SHIELD_WorldSystem::SHIELD_WorldSystem(JobSystem* job_system,
     , m_params(params)
     , m_seed(seed)
     , m_water_system(water_system) {
+    m_far_density_jobs = std::make_unique<FarDensityJobs>(*this);
     reinitialize_noise();
 }
 
@@ -853,19 +867,70 @@ SHIELD_WorldSystem::SHIELD_WorldSystem(const SHIELD_WorldSystem& source, WaterSe
     , m_humidity_generator(source.m_humidity_generator)
     , m_river_generator(source.m_river_generator)
     , m_water_system(nullptr) {
+    m_far_density_jobs = std::make_unique<FarDensityJobs>(*this);
     m_waterfall_crest_cache = std::make_unique<WaterfallCrestCache>();
     // The epoch is held by capture. Nodes are configured before publication and
     // replaced on reset, never mutated. Surface/rest sampling does not consult
     // material or structure tables: no content reload or world-sized data copy.
-    // Copy at most the existing 2048 hydro handles; region bytes stay shared const.
-    const std::shared_lock<std::shared_mutex> hydro_lock(source.m_hydro_mutex);
+    // Both worlds bake the same bytes, so they share relief and lake caches.
     m_hydro_cache = source.m_hydro_cache;
+    m_lake_field = make_lake_field(source.m_lake_field.get());
+    // Same seed and params, so the same start (and a recorded one stays recorded).
+    m_chosen_start = source.CachedStartIfKnown();
 }
 
 std::shared_ptr<const SHIELD_WorldSystem> SHIELD_WorldSystem::capture_water_seed_sampler() const {
     const auto scope = acquire_worldgen_sample_scope();
     return std::shared_ptr<const SHIELD_WorldSystem>(
         new SHIELD_WorldSystem(*this, WaterSeedSamplerTag{}));
+}
+
+std::uint64_t SHIELD_WorldSystem::WaterSeedWork::total_requested() const {
+    return std::accumulate(requested.begin(), requested.end(), std::uint64_t{0});
+}
+
+std::uint64_t SHIELD_WorldSystem::WaterSeedWork::total_cache_hits() const {
+    return std::accumulate(cache_hits.begin(), cache_hits.end(), std::uint64_t{0});
+}
+
+std::uint64_t SHIELD_WorldSystem::WaterSeedWork::total_computed() const {
+    return std::accumulate(computed.begin(), computed.end(), std::uint64_t{0});
+}
+
+SHIELD_WorldSystem::WaterSeedWork SHIELD_WorldSystem::water_seed_work() const {
+    WaterSeedWork work;
+    for (std::size_t site = 0; site < WaterSeedWork::kSites; ++site) {
+        work.requested[site] =
+            m_water_seed_counters.requested[site].load(std::memory_order_relaxed);
+        work.cache_hits[site] =
+            m_water_seed_counters.cache_hits[site].load(std::memory_order_relaxed);
+        work.computed[site] = m_water_seed_counters.computed[site].load(std::memory_order_relaxed);
+    }
+    work.busy_lookups = m_water_seed_columns.busy_lookups();
+    work.busy_stores = m_water_seed_columns.busy_stores();
+    return work;
+}
+
+void SHIELD_WorldSystem::ComputeHighWaterSeedColumn(HighWaterSeedInputs& inputs,
+                                                    const IVec3& coords,
+                                                    WaterSeedSite site) const {
+    // The 256 cell centres, and so both arrays, depend on the column (coords.x, coords.z) and
+    // the terrain generation only: GetTerrainHeightAt and WaterLevelAt read the seed, the
+    // parameters and the noise nodes (all replaced under the exclusive epoch, which also
+    // advances the generation) and nothing a chunk edit, a structure or the y coordinate
+    // can change. The sampling scope the callers hold keeps the generation fixed here.
+    const auto index = static_cast<std::size_t>(site);
+    m_water_seed_counters.requested[index].fetch_add(1, std::memory_order_relaxed);
+    const std::uint64_t generation = water_seed_terrain_generation();
+    if (m_water_seed_columns.lookup(coords.x, coords.z, generation, inputs)) {
+        inputs.resolution = HighWaterSeedInputs::kResolution;
+        inputs.ready.store(true, std::memory_order_release);
+        m_water_seed_counters.cache_hits[index].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    ComputeHighWaterSeedInputs(inputs, coords, *this);
+    m_water_seed_counters.computed[index].fetch_add(1, std::memory_order_relaxed);
+    m_water_seed_columns.store(coords.x, coords.z, generation, inputs);
 }
 
 std::shared_ptr<const SHIELD_WorldSystem> SHIELD_WorldSystem::capture_save_sampler() const {
@@ -1484,6 +1549,8 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
     if (seed_generation != std::numeric_limits<std::uint64_t>::max()) {
         m_water_seed_terrain_generation.store(seed_generation + 1, std::memory_order_release);
     }
+    // No column of the old generation can hit again; return the memory now.
+    m_water_seed_columns.clear();
     // Publish parameters and seed under the same epoch as their generators.
     // Preview readers must retain the previous complete world until they release it.
     if (params) {
@@ -1492,14 +1559,15 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
     if (seed) {
         m_seed = *seed;
     }
-
-    // Lock order is epoch -> hydro. Every bake holds the shared epoch, so
-    // none can publish offsets from the old generators after this invalidation.
-    // Per-job caches retain immutable shared region ownership until they finish.
     {
-        const std::unique_lock<std::shared_mutex> hydro_lock(m_hydro_mutex);
-        m_hydro_cache.clear();
+        const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
+        m_chosen_start.reset();
+        ++m_chosen_start_generation;
     }
+
+    // Every bake holds the shared epoch, so none can publish offsets from the old
+    // generators into the new cache. Samplers of the old world keep the old one.
+    m_hydro_cache = std::make_shared<HydroCache>(m_hydro_cache->capacity());
     // Terrain height is a pure function of seed/params; drop dependent spans too.
     m_activation_index.invalidate_spans();
     m_activation_plan_valid = false;
@@ -1507,7 +1575,9 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
     {
         const std::lock_guard<std::mutex> prefetch_lock(m_hydro_prefetch_mutex);
         m_hydro_prefetch_inflight.clear();
+        m_ground_bake_failed = false;
     }
+    m_lake_field = make_lake_field();
 
     // FastNoise2 uses a node-based system to build complex generators.
 
@@ -1719,11 +1789,11 @@ float SHIELD_WorldSystem::EvaluateShapingSpline(const std::vector<std::array<flo
 
 SHIELD_WorldSystem::ShapedHeightSample
 SHIELD_WorldSystem::ComputeShapedHeightSample(float world_x, float world_z) const {
-    return ComputeShapedHeightSampleImpl(world_x, world_z, /*apply_hydro=*/true);
+    return ComputeShapedHeightSampleImpl(world_x, world_z, /*apply_hydro=*/true, /*lakes=*/true);
 }
 
 SHIELD_WorldSystem::ShapedHeightSample SHIELD_WorldSystem::ComputeShapedHeightSampleImpl(
-    float world_x, float world_z, bool apply_hydro) const {
+    float world_x, float world_z, bool apply_hydro, bool lakes) const {
     // Sampling scopes hold the shared epoch while reinitialization takes the
     // exclusive epoch. Shaping nodes are always built; local references pin
     // their lifetimes throughout this sample without an algorithm fallback.
@@ -1771,8 +1841,8 @@ SHIELD_WorldSystem::ShapedHeightSample SHIELD_WorldSystem::ComputeShapedHeightSa
                                              .base_noise = base_noise,
                                              .island_noise = island_noise},
                                             /*complete_shaping=*/true);
-    if (apply_hydro && m_params.hydro_enabled) {
-        sample.final_height += SampleHydroOffsetMeters(world_x, world_z);
+    if (apply_hydro) {
+        sample.final_height = FinishSurfaceHeight(world_x, world_z, sample.final_height, lakes);
     }
     return sample;
 }
@@ -1793,6 +1863,8 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
     const float erosion_01 = std::clamp((noise.erosion + 1.0f) * 0.5f, 0.0f, 1.0f);
     float ridge = EvaluateShapingSpline(m_params.peaks_spline, noise.peaks_valleys, 0.0f) *
                   m_params.peaks_amplitude * std::max(0.0f, 1.0f - erosion_01);
+    // Crown relief above the saturated peaks spline; 0 (no noise taken) unless a preset asks.
+    ridge += CrownHeight(world_x, world_z, noise.peaks_valleys, erosion_01);
 
     const bool climate_terrain = m_params.surface_sampling_revision >= kClimateTerrainRevision;
     float basin = 0.0f;
@@ -1837,6 +1909,14 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
     //  cliffs: terrace the shaped height inside cliff zones (byte-identical
     // to ComputeShapedHeightGrid). No-op when cliffs disabled / outside a zone.
     if (complete_shaping) {
+        // Crease relief first, so terracing and carving act on the final crest and floor.
+        // Adding zero would turn a -0.0 height into +0.0, so a world with the control off
+        // (or outside its gate) keeps the exact bits it had before the control existed.
+        if (climate_terrain) {
+            const float crease = CreaseHeightOffset(world_x, world_z, noise.continentalness);
+            if (crease != 0.0f)
+                terrain_height += crease;
+        }
         terrain_height = CliffTerracedHeight(world_x, world_z, terrain_height);
     }
     sample.pre_island_height = terrain_height;
@@ -1863,16 +1943,9 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
     if (m_params.rivers_enabled) {
         const float influence = RiverInfluenceFromNoise(world_x, world_z);
         sample.final_height -= RiverCarveAmount(sample.final_height, influence);
-    }
-
-    //  lake basins. Where the lake field is high, pull the surface toward a
-    // floor below SEA_LEVEL so the global water plane fills it (mirrors the river
-    // carve; lake_max_carve gates it to low terrain only). Skipped (byte-zero) when
-    // lakes are disabled. Kept byte-identical to ComputeShapedHeightGrid.
-    if (complete_shaping && m_params.lakes_enabled) {
-        const float lake_influence = LakeInfluenceFromNoise(world_x, world_z);
-        const float lake_surface = LakeSurfaceLevel(world_x, world_z, cache);
-        sample.final_height -= LakeCarveAmount(sample.final_height, lake_influence, lake_surface);
+        // River terraces come after the channel so they shape the bed itself; the water
+        // level is read from this height, so each tread holds one level pool.
+        sample.final_height = RiverTerracedBed(sample.final_height, influence);
     }
 
     // sinkhole/cave-mouth RIM depression. Dips the heightfield inside a
@@ -1883,8 +1956,8 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
         sample.final_height -= SurfaceBreakRimDepression(world_x, world_z, cache);
     }
 
-    // Callers add hydraulic relief LAST. The bake uses the frozen historical
-    // substrate without hydro, preserving the terrain in existing saved worlds.
+    // Callers finish the surface with FinishSurfaceHeight. The hydro bake uses the
+    // frozen historical substrate without it, so neither step can recurse.
     return sample;
 }
 
@@ -1896,13 +1969,10 @@ namespace {
 // margin keeps the interior strictly independent of terrain beyond the halo.
 constexpr int kHydroRegionCells = 64;
 constexpr int kHydroHaloMargin = 8;
-// Cap on resident baked regions. Each entry is kHydroRegionCells^2 floats
-// (16 KB), so 2048 regions bound the cache at 32 MB while covering a
-// 32x32-region (~16x16 km) working set — far beyond the far-LOD prefetch
-// reach, so a live session never evicts what it is still reading. Bakes are
-// pure recompute-on-load, so eviction can only cost a re-bake, never change
-// a sampled offset.
-constexpr std::size_t kHydroCacheMaxRegions = 2048;
+static_assert(SHIELD_WorldSystem::kHydroRegionBytes ==
+              std::size_t{kHydroRegionCells} * kHydroRegionCells * sizeof(float));
+// Far-land bakes that may wait for a worker.
+constexpr std::size_t kGroundBakeQueue = 512;
 
 std::int64_t HydroFloorDiv(std::int64_t a, std::int64_t b) {
     const std::int64_t q = a / b;
@@ -1910,6 +1980,52 @@ std::int64_t HydroFloorDiv(std::int64_t a, std::int64_t b) {
     return (r != 0 && ((r < 0) != (b < 0))) ? q - 1 : q;
 }
 } // namespace
+
+// Bake one region's interior offset grid. PURE function of (region, seed,
+// params); runs outside every cache lock, so chunk-gen threads only wait for
+// the region they need.
+std::vector<float> SHIELD_WorldSystem::bake_hydro_region(std::int64_t rx, std::int64_t rz) const {
+    const float cs = m_params.hydro_cell_size_m;
+    const int halo = m_params.hydro_iterations + kHydroHaloMargin;
+    const int m = kHydroRegionCells + 2 * halo;
+    const std::size_t cells = static_cast<std::size_t>(m) * static_cast<std::size_t>(m);
+    // Build the padded grid's world coords, then sample the NO-hydro base
+    // heights in ONE SIMD batch (ApplyHydro=false: no recursion, and the
+    // GenPositionArray2D path is ~10x faster than per-cell GenSingle2D --
+    // keeps the bake off the far-LOD settle critical path). Freeze the
+    // historical substrate: adding the four missing shaping stages here
+    // would change generated terrain in existing worlds (issue #453).
+    std::vector<float> xs(cells, 0.0f);
+    std::vector<float> zs(cells, 0.0f);
+    for (int pz = 0; pz < m; ++pz) {
+        for (int px = 0; px < m; ++px) {
+            const std::size_t idx = static_cast<std::size_t>(pz) * static_cast<std::size_t>(m) +
+                                    static_cast<std::size_t>(px);
+            xs[idx] = static_cast<float>(rx * kHydroRegionCells + (px - halo)) * cs;
+            zs[idx] = static_cast<float>(rz * kHydroRegionCells + (pz - halo)) * cs;
+        }
+    }
+    std::vector<float> heights(cells, 0.0f);
+    ComputeShapedHeightsAtPositionsImpl<false>(xs.data(),
+                                               zs.data(),
+                                               cells,
+                                               heights.data(),
+                                               m_params.surface_sampling_revision >=
+                                                   kClimateTerrainRevision);
+    World::HydroErosionParams p;
+    p.iterations = m_params.hydro_iterations;
+    p.talus_height = m_params.hydro_talus_height;
+    p.thermal_rate = m_params.hydro_thermal_rate;
+    p.rain_per_sweep = m_params.hydro_rain_per_sweep;
+    p.solubility = m_params.hydro_solubility;
+    p.deposition = m_params.hydro_deposition;
+    p.evaporation = m_params.hydro_evaporation;
+    p.sediment_capacity = m_params.hydro_sediment_capacity;
+    p.max_offset = m_params.hydro_max_offset;
+    std::vector<float> offset;
+    World::BakeHydraulicErosion(heights, kHydroRegionCells, halo, p, offset);
+    return offset;
+}
 
 float SHIELD_WorldSystem::SampleHydroOffsetMeters(float world_x,
                                                   float world_z,
@@ -1926,113 +2042,31 @@ float SHIELD_WorldSystem::SampleHydroOffsetMeters(float world_x,
     const float fx = gxf - static_cast<float>(gx0);
     const float fz = gzf - static_cast<float>(gz0);
 
-    // Bake one region's interior offset grid. PURE function of (region, seed,
-    // params); runs OUTSIDE any lock so concurrent chunk-gen threads never
-    // serialize on the (expensive) bake -- a duplicate concurrent bake is
-    // byte-identical, so try_emplace keeps whichever lands first.
-    auto bake_region = [this, cs](std::int64_t rx, std::int64_t rz) -> std::vector<float> {
-        const int halo = m_params.hydro_iterations + kHydroHaloMargin;
-        const int m = kHydroRegionCells + 2 * halo;
-        const std::size_t cells = static_cast<std::size_t>(m) * static_cast<std::size_t>(m);
-        // Build the padded grid's world coords, then sample the NO-hydro base
-        // heights in ONE SIMD batch (ApplyHydro=false: no recursion, and the
-        // GenPositionArray2D path is ~10x faster than per-cell GenSingle2D --
-        // keeps the bake off the far-LOD settle critical path). Freeze the
-        // historical substrate: adding the four missing shaping stages here
-        // would change generated terrain in existing worlds (issue #453).
-        std::vector<float> xs(cells, 0.0f);
-        std::vector<float> zs(cells, 0.0f);
-        for (int pz = 0; pz < m; ++pz) {
-            for (int px = 0; px < m; ++px) {
-                const std::size_t idx = static_cast<std::size_t>(pz) * static_cast<std::size_t>(m) +
-                                        static_cast<std::size_t>(px);
-                xs[idx] = static_cast<float>(rx * kHydroRegionCells + (px - halo)) * cs;
-                zs[idx] = static_cast<float>(rz * kHydroRegionCells + (pz - halo)) * cs;
-            }
-        }
-        std::vector<float> heights(cells, 0.0f);
-        ComputeShapedHeightsAtPositionsImpl<false>(xs.data(),
-                                                   zs.data(),
-                                                   cells,
-                                                   heights.data(),
-                                                   m_params.surface_sampling_revision >=
-                                                       kClimateTerrainRevision);
-        World::HydroErosionParams p;
-        p.iterations = m_params.hydro_iterations;
-        p.talus_height = m_params.hydro_talus_height;
-        p.thermal_rate = m_params.hydro_thermal_rate;
-        p.rain_per_sweep = m_params.hydro_rain_per_sweep;
-        p.solubility = m_params.hydro_solubility;
-        p.deposition = m_params.hydro_deposition;
-        p.evaporation = m_params.hydro_evaporation;
-        p.sediment_capacity = m_params.hydro_sediment_capacity;
-        p.max_offset = m_params.hydro_max_offset;
-        std::vector<float> offset;
-        World::BakeHydraulicErosion(heights, kHydroRegionCells, halo, p, offset);
-        return offset;
-    };
-
-    // Fetch one global cell's baked offset. Warm-cache reads take a SHARED lock
-    // (concurrent across chunk-gen jobs); a cold region is baked OUTSIDE the lock
-    // then inserted under the exclusive lock. std::map node storage keeps cached
-    // values immutable; recompute-on-load (not persisted), deterministic.
-    auto offset_at = [this, &bake_region, cache](std::int64_t gx, std::int64_t gz) -> float {
+    // Fetch one global cell's baked offset; a cold region is baked here.
+    auto offset_at = [this, cache](std::int64_t gx, std::int64_t gz) -> float {
         const std::int64_t rx = HydroFloorDiv(gx, kHydroRegionCells);
         const std::int64_t rz = HydroFloorDiv(gz, kHydroRegionCells);
         const int lx = static_cast<int>(gx - rx * kHydroRegionCells);
         const int lz = static_cast<int>(gz - rz * kHydroRegionCells);
-        const std::pair<std::int64_t, std::int64_t> key(rx, rz);
+        const HydroCache::Key key(rx, rz);
         const std::size_t local =
             static_cast<std::size_t>(lz) * static_cast<std::size_t>(kHydroRegionCells) +
             static_cast<std::size_t>(lx);
+        const auto bake = [this, rx, rz] {
+            return bake_hydro_region(rx, rz);
+        };
         if (cache) {
             if (const auto* retained = cache->hydro.find(key))
                 return (**retained)[local];
             ++cache->work.hydro_regions;
-        }
-        std::shared_ptr<const std::vector<float>> region;
-        {
-            const std::shared_lock<std::shared_mutex> rlock(m_hydro_mutex);
-            const auto found = m_hydro_cache.find(key);
-            if (found != m_hydro_cache.end()) {
-                if (!cache)
-                    return (*found->second)[local];
-                region = found->second;
-            }
-        }
-        if (region) {
-            if (cache)
-                cache->hydro.insert(key, region);
+            const auto region = m_hydro_cache->get(key, bake);
+            cache->hydro.insert(key, region);
             return (*region)[local];
         }
-        auto baked = std::make_shared<const std::vector<float>>(bake_region(rx, rz));
-        const std::unique_lock<std::shared_mutex> wlock(m_hydro_mutex);
-        auto it = m_hydro_cache.try_emplace(key, std::move(baked)).first;
-        // Bound the cache: past the cap, evict the region FARTHEST (Chebyshev)
-        // from the one just requested — the just-requested key approximates the
-        // current activity centre, so hot neighbourhoods survive and only stale
-        // far-behind regions fall out. Safe under the exclusive lock: readers
-        // retain immutable region ownership or copy a float under the lock. Purely
-        // a cost bound; a re-read of an evicted region re-bakes byte-identically.
-        if (m_hydro_cache.size() > kHydroCacheMaxRegions) {
-            auto victim = m_hydro_cache.end();
-            std::int64_t worst = -1;
-            for (auto cit = m_hydro_cache.begin(); cit != m_hydro_cache.end(); ++cit) {
-                const std::int64_t d = std::max(std::llabs(cit->first.first - key.first),
-                                                std::llabs(cit->first.second - key.second));
-                if (d > worst) {
-                    worst = d;
-                    victim = cit;
-                }
-            }
-            if (victim != m_hydro_cache.end() && victim != it) {
-                m_hydro_cache.erase(victim);
-            }
-        }
-        region = it->second;
-        if (cache)
-            cache->hydro.insert(key, region);
-        return (*region)[local];
+        float offset = 0.0f;
+        if (m_hydro_cache->read(key, [&](const auto& region) { offset = (*region)[local]; }))
+            return offset;
+        return (*m_hydro_cache->get(key, bake))[local];
     };
 
     const float o00 = offset_at(gx0, gz0);
@@ -2064,18 +2098,13 @@ void SHIELD_WorldSystem::PrefetchHydroRegions(float cx, float cz, float radius_m
         }
     }
     const float cs = m_params.hydro_cell_size_m;
-    if (!m_params.hydro_enabled || m_job_system == nullptr || cs <= 0.0f) {
+    const bool hydro = m_params.hydro_enabled && cs > 0.0f;
+    if ((!hydro && !m_lake_field) || m_job_system == nullptr) {
         return;
     }
-    const float region_m = static_cast<float>(kHydroRegionCells) * cs; // 512 m
-    const std::int64_t reach = static_cast<std::int64_t>(std::ceil(radius_m / region_m)) + 1;
-    const std::int64_t crx =
-        HydroFloorDiv(static_cast<std::int64_t>(std::floor(cx / cs)), kHydroRegionCells);
-    const std::int64_t crz =
-        HydroFloorDiv(static_cast<std::int64_t>(std::floor(cz / cs)), kHydroRegionCells);
     struct Completion {
         const SHIELD_WorldSystem& world;
-        std::pair<std::int64_t, std::int64_t> key;
+        HydroPrefetchKey key;
         bool registered = false;
         ~Completion() {
             if (!registered)
@@ -2086,39 +2115,52 @@ void SHIELD_WorldSystem::PrefetchHydroRegions(float cx, float cz, float radius_m
         }
     };
     std::vector<Job> jobs;
-    for (std::int64_t dz = -reach; dz <= reach; ++dz) {
-        for (std::int64_t dx = -reach; dx <= reach; ++dx) {
-            const std::pair<std::int64_t, std::int64_t> rkey(crx + dx, crz + dz);
-            {
-                std::shared_lock<std::shared_mutex> rl(m_hydro_mutex);
-                if (m_hydro_cache.find(rkey) != m_hydro_cache.end()) {
+    const auto enqueue = [&](const HydroPrefetchKey& key, auto work) {
+        std::shared_ptr<Completion> completion;
+        {
+            std::lock_guard<std::mutex> g(m_hydro_prefetch_mutex);
+            // Allocate before registration so an allocation failure cannot
+            // leave a key behind that reset/teardown would wait on forever.
+            completion = std::make_shared<Completion>(*this, key);
+            m_hydro_prefetch_inflight.insert(key);
+            completion->registered = true;
+        }
+        // The last callable copy releases the inflight key, including when
+        // dispatch is rejected or a bake throws. Teardown waits for these
+        // owners before releasing the world they reference.
+        jobs.emplace_back([this, completion, work]() {
+            static_cast<void>(completion);
+            const auto worldgen_scope = acquire_worldgen_sample_scope();
+            work();
+        });
+    };
+    if (hydro) {
+        const float region_m = static_cast<float>(kHydroRegionCells) * cs; // 512 m
+        const std::int64_t reach = static_cast<std::int64_t>(std::ceil(radius_m / region_m)) + 1;
+        const std::int64_t crx =
+            HydroFloorDiv(static_cast<std::int64_t>(std::floor(cx / cs)), kHydroRegionCells);
+        const std::int64_t crz =
+            HydroFloorDiv(static_cast<std::int64_t>(std::floor(cz / cs)), kHydroRegionCells);
+        for (std::int64_t dz = -reach; dz <= reach; ++dz) {
+            for (std::int64_t dx = -reach; dx <= reach; ++dx) {
+                const std::pair<std::int64_t, std::int64_t> rkey(crx + dx, crz + dz);
+                if (m_hydro_cache->contains(rkey))
                     continue; // already baked
-                }
+                const HydroPrefetchKey key{0, rkey.first, rkey.second};
+                enqueue(key, [this, key] { bake_ground(key); });
             }
-            std::shared_ptr<Completion> completion;
-            {
-                std::lock_guard<std::mutex> g(m_hydro_prefetch_mutex);
-                if (m_hydro_prefetch_inflight.contains(rkey)) {
-                    continue; // already queued
-                }
-                // Allocate before registration so an allocation failure cannot
-                // leave a key behind that reset/teardown would wait on forever.
-                completion = std::make_shared<Completion>(*this, rkey);
-                m_hydro_prefetch_inflight.insert(rkey);
-                completion->registered = true;
+        }
+    }
+    // Lakes stand on the relief above, so they follow in the next batch.
+    if (m_lake_field && jobs.empty()) {
+        const auto first_x = World::LakeField::CellOf(cx - radius_m);
+        const auto last_x = World::LakeField::CellOf(cx + radius_m);
+        const auto last_z = World::LakeField::CellOf(cz + radius_m);
+        for (auto z = World::LakeField::CellOf(cz - radius_m); z <= last_z; ++z) {
+            for (auto x = first_x; x <= last_x; ++x) {
+                if (!m_lake_field->known(x, z))
+                    enqueue({1, x, z}, [this, x, z] { bake_ground({1, x, z}); });
             }
-            const float sample_x =
-                static_cast<float>(rkey.first * kHydroRegionCells) * cs + region_m * 0.5f;
-            const float sample_z =
-                static_cast<float>(rkey.second * kHydroRegionCells) * cs + region_m * 0.5f;
-            // The last callable copy releases the inflight key, including when
-            // dispatch is rejected or a bake throws. Teardown waits for these
-            // owners before releasing the world they reference.
-            jobs.emplace_back([this, completion, sample_x, sample_z]() {
-                static_cast<void>(completion);
-                const auto worldgen_scope = acquire_worldgen_sample_scope();
-                SampleHydroOffsetMeters(sample_x, sample_z); // triggers + caches the region bake
-            });
         }
     }
     if (!jobs.empty()) {
@@ -2126,15 +2168,217 @@ void SHIELD_WorldSystem::PrefetchHydroRegions(float cx, float cz, float radius_m
     }
 }
 
+// Planning asks again for far-land bakes that are dropped here, if it goes on.
+void SHIELD_WorldSystem::drop_waiting_ground_bakes() const {
+    for (const auto& key : m_ground_bakes) {
+        m_ground_bakes_open.erase(key);
+    }
+    m_ground_bakes.clear();
+}
+
+bool SHIELD_WorldSystem::hydro_prefetch_jobs_stopping() const {
+    const bool sampling = !m_far_density_jobs->Stop();
+    const std::lock_guard<std::mutex> dispatch_lock(m_hydro_prefetch_dispatch_mutex);
+    const std::lock_guard<std::mutex> prefetch_lock(m_hydro_prefetch_mutex);
+    drop_waiting_ground_bakes();
+    return sampling || has_active_job(m_hydro_prefetch_handle) ||
+           !m_hydro_prefetch_inflight.empty() || m_ground_bake_runners != 0;
+}
+
 void SHIELD_WorldSystem::wait_for_hydro_prefetch_jobs() const {
+    m_far_density_jobs->Drain();
     const std::lock_guard<std::mutex> dispatch_lock(m_hydro_prefetch_dispatch_mutex);
     if (m_job_system && m_hydro_prefetch_handle.counter) {
         m_job_system->wait(m_hydro_prefetch_handle);
     }
     m_hydro_prefetch_handle = {};
     std::unique_lock<std::mutex> prefetch_lock(m_hydro_prefetch_mutex);
-    m_hydro_prefetch_finished.wait(prefetch_lock,
-                                   [this]() { return m_hydro_prefetch_inflight.empty(); });
+    drop_waiting_ground_bakes();
+    m_hydro_prefetch_finished.wait(prefetch_lock, [this]() {
+        return m_hydro_prefetch_inflight.empty() && m_ground_bake_runners == 0;
+    });
+}
+
+void SHIELD_WorldSystem::set_hydro_cache_regions(std::size_t regions) {
+    wait_for_hydro_prefetch_jobs();
+    m_hydro_cache = std::make_shared<HydroCache>(regions);
+    m_lake_field = make_lake_field();
+}
+
+void SHIELD_WorldSystem::bake_ground(const HydroPrefetchKey& key) const {
+    // Plain values: clang-tidy misreads tuple bindings that a lambda captures.
+    const auto x = std::get<1>(key);
+    const auto z = std::get<2>(key);
+    if (std::get<0>(key) == 0) {
+        m_hydro_cache->get({x, z}, [&] { return bake_hydro_region(x, z); });
+    } else {
+        m_lake_field->LakesNear(x, z);
+    }
+}
+
+// Released with the last copy of its job, whether the job ran, threw or was refused.
+struct SHIELD_WorldSystem::GroundBakeRunner {
+    explicit GroundBakeRunner(const SHIELD_WorldSystem& baked_world)
+        : world(baked_world) {}
+    GroundBakeRunner(const GroundBakeRunner&) = delete;
+    GroundBakeRunner& operator=(const GroundBakeRunner&) = delete;
+    ~GroundBakeRunner() {
+        if (!counted)
+            return;
+        const std::lock_guard<std::mutex> lock(world.m_hydro_prefetch_mutex);
+        --world.m_ground_bake_runners;
+        world.m_hydro_prefetch_finished.notify_all();
+    }
+    const SHIELD_WorldSystem& world;
+    bool counted = false;
+};
+
+template<typename Visit>
+void SHIELD_WorldSystem::visit_missing_ground(const GroundArea& area, Visit&& visit) const {
+    const float cs = m_params.hydro_cell_size_m;
+    if (m_params.hydro_enabled && cs > 0.0f) {
+        const auto region = [cs](float world, int cells) {
+            return HydroFloorDiv(static_cast<std::int64_t>(std::floor(world / cs)) + cells,
+                                 kHydroRegionCells);
+        };
+        // A sample also reads the next cell over.
+        const auto last_x = region(area.max_x, 1), last_z = region(area.max_z, 1);
+        for (auto z = region(area.min_z, 0); z <= last_z; ++z) {
+            for (auto x = region(area.min_x, 0); x <= last_x; ++x) {
+                if (!m_hydro_cache->contains({x, z}) && !visit(HydroPrefetchKey{0, x, z}))
+                    return;
+            }
+        }
+    }
+    if (m_lake_field) {
+        const auto last_x = World::LakeField::CellOf(area.max_x);
+        const auto last_z = World::LakeField::CellOf(area.max_z);
+        for (auto z = World::LakeField::CellOf(area.min_z); z <= last_z; ++z) {
+            for (auto x = World::LakeField::CellOf(area.min_x); x <= last_x; ++x) {
+                if (!m_lake_field->known(x, z) && !visit(HydroPrefetchKey{1, x, z}))
+                    return;
+            }
+        }
+    }
+}
+
+std::size_t SHIELD_WorldSystem::ground_bake_workers() const {
+    {
+        const std::lock_guard<std::mutex> lock(m_hydro_prefetch_mutex);
+        if (m_ground_bake_failed)
+            return 0;
+    }
+    return far_land_workers();
+}
+
+void SHIELD_WorldSystem::PlanFarDensity(
+    std::span<const std::shared_ptr<FarDensityBlock>> blocks) const {
+    m_far_density_jobs->Plan(blocks, m_job_system, far_land_workers());
+}
+
+std::size_t SHIELD_WorldSystem::far_land_workers() const {
+    if (!m_job_system)
+        return 0;
+    const auto stats = m_job_system->get_runtime_stats();
+    if (!stats.accepting_jobs || stats.stop_requested || stats.worker_count == 0)
+        return 0;
+    // One worker stays free for everything else.
+    return std::max<std::size_t>(1, stats.worker_count - 1);
+}
+
+bool SHIELD_WorldSystem::queue_ground_bakes(const GroundArea& area, bool urgent) const {
+    const auto workers = ground_bake_workers();
+    if (workers == 0)
+        return true;
+    bool room = true;
+    std::size_t starts = 0;
+    {
+        const std::lock_guard<std::mutex> lock(m_hydro_prefetch_mutex);
+        visit_missing_ground(area, [&](const HydroPrefetchKey& key) {
+            if (m_ground_bakes_open.contains(key)) {
+                const auto queued =
+                    urgent ? std::ranges::find(m_ground_bakes, key) : m_ground_bakes.end();
+                if (queued != m_ground_bakes.end()) {
+                    m_ground_bakes.erase(queued);
+                    m_ground_bakes.push_front(key);
+                }
+                return true;
+            }
+            if (!urgent && m_ground_bakes.size() >= kGroundBakeQueue) {
+                room = false;
+                return false;
+            }
+            m_ground_bakes_open.insert(key);
+            if (urgent)
+                m_ground_bakes.push_front(key);
+            else
+                m_ground_bakes.push_back(key);
+            return true;
+        });
+        const auto wanted = std::min(workers, m_ground_bakes.size());
+        starts = wanted - std::min(wanted, m_ground_bake_runners);
+    }
+    for (; starts > 0; --starts) {
+        auto runner = std::make_shared<GroundBakeRunner>(*this);
+        {
+            const std::lock_guard<std::mutex> lock(m_hydro_prefetch_mutex);
+            ++m_ground_bake_runners;
+            runner->counted = true;
+        }
+        run_ground_bake(std::move(runner));
+    }
+    return room;
+}
+
+void SHIELD_WorldSystem::run_ground_bake(std::shared_ptr<GroundBakeRunner> runner) const {
+    m_job_system->dispatch([this, runner = std::move(runner)]() {
+        HydroPrefetchKey key;
+        {
+            const std::lock_guard<std::mutex> lock(m_hydro_prefetch_mutex);
+            if (m_ground_bakes.empty())
+                return;
+            key = m_ground_bakes.front();
+            m_ground_bakes.pop_front();
+        }
+        bool baked = false;
+        try {
+            const auto worldgen_scope = acquire_worldgen_sample_scope();
+            if (m_ground_bake_hook)
+                m_ground_bake_hook();
+            bake_ground(key);
+            baked = true;
+        } catch (...) {
+            // Planning bakes for itself from here on and reports what it runs into.
+            LUMINUMBRA_CORE_WARN("A far-land terrain bake failed on a worker.");
+        }
+        bool more = false;
+        {
+            const std::lock_guard<std::mutex> lock(m_hydro_prefetch_mutex);
+            m_ground_bakes_open.erase(key);
+            m_ground_bake_failed = m_ground_bake_failed || !baked;
+            more = !m_ground_bakes.empty() && !m_ground_bake_failed;
+        }
+        if (more)
+            run_ground_bake(runner);
+    });
+}
+
+bool SHIELD_WorldSystem::QueueGroundBakes(const GroundArea& area) const {
+    return queue_ground_bakes(area, /*urgent=*/false);
+}
+
+SHIELD_WorldSystem::GroundState SHIELD_WorldSystem::GroundStateOf(const GroundArea& area) const {
+    bool missing = false;
+    visit_missing_ground(area, [&](const HydroPrefetchKey&) {
+        missing = true;
+        return false;
+    });
+    if (!missing)
+        return GroundState::Ready;
+    if (ground_bake_workers() == 0)
+        return GroundState::Unaided;
+    queue_ground_bakes(area, /*urgent=*/true);
+    return GroundState::Baking;
 }
 
 float SHIELD_WorldSystem::RiverCarveAmount(float final_height, float influence) const {
@@ -2152,90 +2396,141 @@ float SHIELD_WorldSystem::RiverCarveAmount(float final_height, float influence) 
     return std::min(final_height - channel_floor, m_params.river_max_carve * influence);
 }
 
-float SHIELD_WorldSystem::LakeInfluenceFromNoise(float world_x, float world_z) const {
-    // Lake field: a smooth FBM (reusing the continentalness generator at seed +11)
-    // so lakes are blobby basins. Influence ramps 0->1 above lake_threshold. Pure;
-    // 0 when lakes are disabled.
-    if (!m_params.lakes_enabled) {
+float SHIELD_WorldSystem::RiverTerracedBed(float carved_height, float influence) const {
+    const float step = m_params.river_terrace_step_m;
+    const float start = m_params.river_terrace_min_influence;
+    if (step <= 0.0f || influence <= start) {
+        return carved_height;
+    }
+    // Flat treads joined by risers, on the same bench grid as the cliff terraces, but the
+    // riser share of a step is the preset's own so rivers can fall in short cascades.
+    const float t = carved_height / step;
+    const float base = std::floor(t);
+    const float riser_end = 0.95f;
+    const float riser_start = riser_end - std::clamp(m_params.river_terrace_riser, 0.02f, 0.9f);
+    const float tread = (base + glm::smoothstep(riser_start, riser_end, t - base)) * step;
+    // The bed only drops, and never below the plain channel floor, so lowland channels at the
+    // sea plane keep their level and only the descending reaches turn into steps.
+    const float floor_level = std::min(carved_height, SEA_LEVEL - m_params.river_depth * influence);
+    const float bed = std::clamp(tread, floor_level, carved_height);
+    // Ramp over a narrow bank band (like CliffTerracedHeight) so the interior of the channel
+    // reaches weight 1 and sits on flat treads rather than staying sloped toward the thalweg.
+    const float band = std::min(0.15f, std::max(1e-3f, 1.0f - start));
+    const float weight = smoothstep01((influence - start) / band);
+    return carved_height + (bed - carved_height) * weight;
+}
+
+float SHIELD_WorldSystem::CrownHeight(float world_x,
+                                      float world_z,
+                                      float peaks_valleys,
+                                      float erosion_01) const {
+    if (m_params.crown_height_m <= 0.0f) {
         return 0.0f;
     }
-    const float v = m_continentalness_generator->GenSingle2D(
-        world_x * m_params.lake_frequency, world_z * m_params.lake_frequency, m_seed + 11);
-    if (v < m_params.lake_threshold) {
+    const float span = std::max(1e-3f, 1.0f - m_params.crown_start);
+    const float rise = smoothstep01((peaks_valleys - m_params.crown_start) / span);
+    const float room = std::max(0.0f, 1.0f - erosion_01);
+    if (rise <= 0.0f || room <= 0.0f) {
         return 0.0f;
     }
-    const float span = std::max(1e-4f, 1.0f - m_params.lake_threshold);
-    return std::clamp((v - m_params.lake_threshold) / span, 0.0f, 1.0f);
+    // Seed +22 is free in the registry. Ridged noise: sharp spires and notched crowns, not a
+    // second plateau. Whole-number exponent by multiplication, so every platform agrees.
+    const float n = m_peaks_generator->GenSingle2D(
+        world_x * m_params.crown_frequency, world_z * m_params.crown_frequency, m_seed + 22);
+    const float ridge01 = std::clamp(0.5f + 0.5f * n, 0.0f, 1.0f);
+    float shaped = ridge01;
+    for (int power = 1; power < std::min(m_params.crown_sharpness, 4); ++power)
+        shaped *= ridge01;
+    return m_params.crown_height_m * rise * room * shaped;
 }
 
-float SHIELD_WorldSystem::ContinentalBaseHeight(float world_x, float world_z) const {
-    // Smooth regional base: height_offset + the continental spline of the
-    // continentalness control noise (seed +3) ONLY — no ridge, no base detail
-    // noise. Low-frequency, so a lake's surface (derived from this) reads ~flat
-    // over its extent.
-
-    const float continentalness =
-        m_continentalness_generator->GenSingle2D(world_x * m_params.continentalness_frequency,
-                                                 world_z * m_params.continentalness_frequency,
-                                                 m_seed + 3);
-    return m_params.height_offset +
-           EvaluateShapingSpline(m_params.continental_spline, continentalness, 0.0f);
-}
-
-float SHIELD_WorldSystem::LakeSurfaceLevel(float world_x, float world_z) const {
-    return LakeSurfaceLevel(world_x, world_z, nullptr);
-}
-
-float SHIELD_WorldSystem::LakeSurfaceLevel(float world_x,
-                                           float world_z,
-                                           SamplingCache* cache) const {
-    // the lake surface must be near-constant (flat) over a lake's extent AND
-    // continuous across the coarse-cell boundaries. The old code snapped to the
-    // NEAREST 768 m node (std::round), so a lake straddling a cell boundary saw two
-    // different surface levels and STEPPED at the seam. Instead, sample
-    // ContinentalBaseHeight at the FOUR surrounding 768 m grid nodes and BILINEARLY
-    // interpolate: the result is continuous everywhere (no step), still very flat
-    // within a basin (the continental base is low-frequency, so the four nodes of a
-    // single lake's enclosing cell are nearly equal). The carve (LakeCarveAmount via
-    // WaterLevelAt) and the water mesh both call this, so basin floor and surface
-    // stay consistent — the basin floor remains BELOW the surface because the carve
-    // references the SAME interpolated value. Pure fn of (x,z,params,seed),
-    // evaluated identically in every path.
-    constexpr float kLakeCellMeters = 768.0f;
-    const float gx = world_x / kLakeCellMeters;
-    const float gz = world_z / kLakeCellMeters;
-    const float fx0 = std::floor(gx);
-    const float fz0 = std::floor(gz);
-    const float tx = gx - fx0; // [0,1) within the cell
-    const float tz = gz - fz0;
-    const float x0 = fx0 * kLakeCellMeters;
-    const float z0 = fz0 * kLakeCellMeters;
-    const float x1 = x0 + kLakeCellMeters;
-    const float z1 = z0 + kLakeCellMeters;
-    const std::pair<float, float> key{fx0, fz0};
-    const auto* retained = cache ? cache->lakes.find(key) : nullptr;
-    std::array<float, 4> corners{};
-    if (retained) {
-        corners = *retained;
-    } else {
-        corners = {ContinentalBaseHeight(x0, z0),
-                   ContinentalBaseHeight(x1, z0),
-                   ContinentalBaseHeight(x0, z1),
-                   ContinentalBaseHeight(x1, z1)};
-        if (cache) {
-            cache->lakes.insert(key, corners);
-            ++cache->work.lake_cells;
+std::unique_ptr<World::LakeField>
+SHIELD_WorldSystem::make_lake_field(const World::LakeField* warm) const {
+    if (!m_params.lakes_enabled)
+        return nullptr;
+    // A 768 m lake cell covers just over two 512 m relief regions.
+    const World::LakeField::Params params{.depth_m = m_params.lake_depth,
+                                          .max_carve_m = m_params.lake_max_carve,
+                                          .threshold = m_params.lake_threshold,
+                                          .floor_level_m = SEA_LEVEL,
+                                          .bank_m = m_params.lake_bank_offset,
+                                          .cache_cells = m_hydro_cache->capacity() / 2};
+    // The lake noise is the continentalness generator at its own seed.
+    auto noise =
+        [this](std::span<const float> xs, std::span<const float> zs, std::span<float> out) {
+            const std::size_t pad = PadToNoiseSimd(xs.size());
+            std::vector<float> px(pad), pz(pad), values(pad);
+            for (std::size_t i = 0; i < xs.size(); ++i) {
+                px[i] = xs[i] * m_params.lake_frequency;
+                pz[i] = zs[i] * m_params.lake_frequency;
+            }
+            m_continentalness_generator->GenPositionArray2D(values.data(),
+                                                            static_cast<int>(xs.size()),
+                                                            px.data(),
+                                                            pz.data(),
+                                                            0.0f,
+                                                            0.0f,
+                                                            m_seed + 11);
+            std::copy_n(values.begin(), xs.size(), out.begin());
+        };
+    auto ground = [this](std::span<const float> xs,
+                         std::span<const float> zs,
+                         std::span<float> bed,
+                         std::span<float> hold) {
+        ComputeShapedHeightsAtPositionsImpl<true>(xs.data(),
+                                                  zs.data(),
+                                                  xs.size(),
+                                                  bed.data(),
+                                                  /*complete_shaping=*/true,
+                                                  /*lakes=*/false);
+        for (std::size_t i = 0; i < xs.size(); ++i) {
+            hold[i] = bed[i];
+            const float influence = RiverInfluenceFromNoise(xs[i], zs[i]);
+            if (influence > 0.0f) {
+                const auto shaped = ComputeShapedHeightSampleImpl(
+                    xs[i], zs[i], /*apply_hydro=*/true, /*lakes=*/false);
+                hold[i] = shaped.final_height + RiverDepth(shaped.pre_carve_height, influence);
+            }
         }
+    };
+    return std::make_unique<World::LakeField>(params, std::move(noise), std::move(ground), warm);
+}
+
+std::optional<World::LakeField::Column>
+SHIELD_WorldSystem::LakeColumnAt(float world_x, float world_z, SamplingCache* cache) const {
+    if (!m_lake_field)
+        return std::nullopt;
+    const std::pair key{World::LakeField::CellOf(world_x), World::LakeField::CellOf(world_z)};
+    if (cache) {
+        if (const auto* retained = cache->lakes.find(key))
+            return World::LakeField::At(**retained, world_x, world_z);
     }
-    const auto [h00, h10, h01, h11] = corners;
-    const float a = h00 + (h10 - h00) * tx;
-    const float b = h01 + (h11 - h01) * tx;
-    const float surface = a + (b - a) * tz;
-    const float bank = surface - m_params.lake_bank_offset;
-    // WaterLevelAt also floors the lake at sea level. Deeper banks must
-    // not deepen a submerged basin after the water plane stops moving.
-    return m_params.surface_sampling_revision >= kClimateTerrainRevision ? std::max(SEA_LEVEL, bank)
-                                                                         : bank;
+    const auto lakes = m_lake_field->LakesNear(key.first, key.second);
+    if (cache) {
+        cache->lakes.insert(key, lakes);
+        ++cache->work.lake_cells;
+    }
+    return World::LakeField::At(*lakes, world_x, world_z);
+}
+
+float SHIELD_WorldSystem::FinishSurfaceHeight(
+    float world_x, float world_z, float height, bool lakes, SamplingCache* cache) const {
+    if (m_params.hydro_enabled)
+        height += SampleHydroOffsetMeters(world_x, world_z, cache);
+    // Lakes come last: their level is measured against this ground, so nothing may move it later.
+    if (lakes) {
+        if (const auto lake = LakeColumnAt(world_x, world_z, cache))
+            height -= m_lake_field->Carve(*lake, height);
+    }
+    return height;
+}
+
+float SHIELD_WorldSystem::RiverDepth(float pre_carve_height, float influence) const {
+    // The generated depth is metres, scaled by the same course influence as
+    // the carve. Limit it to the actual carve so a shallow bank cannot spill.
+    // Later relief shifts bed and bank together; no terrain or RNG is changed.
+    const float bank_depth = std::max(0.0f, RiverCarveAmount(pre_carve_height, influence));
+    return std::clamp(m_params.river_depth * influence, 0.0f, bank_depth);
 }
 
 SHIELD_WorldSystem::GeneratedWater SHIELD_WorldSystem::GeneratedWaterAt(float world_x,
@@ -2243,26 +2538,29 @@ SHIELD_WorldSystem::GeneratedWater SHIELD_WorldSystem::GeneratedWaterAt(float wo
     // Initial surfaces only: finite hydrology never restores these levels after
     // seeding. Sea and lake surfaces retain precedence where they are deeper.
     float level = SEA_LEVEL;
-    if (m_params.lakes_enabled && LakeInfluenceFromNoise(world_x, world_z) > 0.0f) {
-        level = std::max(level, LakeSurfaceLevel(world_x, world_z));
+    const auto lake = LakeColumnAt(world_x, world_z);
+    if (lake) {
+        level = std::max(level, lake->level);
     }
     auto source = level > SEA_LEVEL ? WaterSource::Lake : WaterSource::Sea;
     const float influence = RiverInfluenceFromNoise(world_x, world_z);
     if (influence > 0.0f) {
-        const auto shaped = ComputeShapedHeightSample(world_x, world_z);
-        // The generated depth is metres, scaled by the same course influence as
-        // the carve. Limit it to the actual carve so a shallow bank cannot spill.
-        // Later relief shifts bed and bank together; no terrain or RNG is changed.
-        const float bank_depth =
-            std::max(0.0f, RiverCarveAmount(shaped.pre_carve_height, influence));
-        const float depth = std::clamp(m_params.river_depth * influence, 0.0f, bank_depth);
-        const float channel = shaped.final_height + depth;
+        const auto shaped =
+            ComputeShapedHeightSampleImpl(world_x, world_z, /*apply_hydro=*/true, /*lakes=*/false);
+        float channel = shaped.final_height + RiverDepth(shaped.pre_carve_height, influence);
+        if (lake)
+            channel = m_lake_field->RiverSurface(*lake, channel);
         if (channel > level) {
             level = channel;
             source = WaterSource::River;
         }
     }
     return {.source = source, .level = level};
+}
+
+bool SHIELD_WorldSystem::LakesReadyAt(float world_x, float world_z) const {
+    return !m_lake_field || m_lake_field->known(World::LakeField::CellOf(world_x),
+                                                World::LakeField::CellOf(world_z));
 }
 
 float SHIELD_WorldSystem::WaterLevelAt(float world_x, float world_z) const {
@@ -2341,21 +2639,56 @@ bool SHIELD_WorldSystem::IsUnderwater(const Vec3& world_pos) const {
     return world_pos.y >= bed && surface > bed + margin;
 }
 
-float SHIELD_WorldSystem::LakeCarveAmount(float final_height,
-                                          float influence,
-                                          float lake_surface) const {
-    // Carve a basin whose floor sits lake_depth below the LOCAL lake surface (which
-    // is at the basin's elevation, not SEA_LEVEL — that is what lets a lake form on
-    // a mountain/valley). lake_max_carve * influence clamps the drop so the rim
-    // (low influence) stays above the surface and holds the water. Zero outside.
-    if (influence <= 0.0f) {
+float SHIELD_WorldSystem::CreaseHeightOffset(float world_x,
+                                             float world_z,
+                                             float continentalness) const {
+    const bool ridges = m_params.ridge_amplitude > 0.0f;
+    const bool gorges = m_params.gorge_depth > 0.0f;
+    if (!ridges && !gorges) {
         return 0.0f;
     }
-    const float lake_floor = lake_surface - m_params.lake_depth * influence;
-    if (final_height <= lake_floor) {
+    const float gate =
+        glm::smoothstep(m_params.crease_onset, m_params.crease_onset + 0.3f, continentalness);
+    if (gate <= 0.0f) {
         return 0.0f;
     }
-    return std::min(final_height - lake_floor, m_params.lake_max_carve * influence);
+    float offset = 0.0f;
+    if (ridges) {
+        // Crest belts follow the zero-line of one noise field: a sharp crest with
+        // concave flanks. A cross-field along the belt lowers stretches of the crest into
+        // walkable passes at sub-kilometre spacing so long ridge lines do not form unbroken walls.
+        const float f = m_params.ridge_frequency;
+        const float line =
+            m_continentalness_generator->GenSingle2D(world_x * f, world_z * f, m_seed + 13);
+        const float t =
+            std::clamp(std::abs(line) / std::max(m_params.ridge_width, 1e-3f), 0.0f, 1.0f);
+        float crest = (1.0f - t) * (1.0f - t);
+        if (m_params.ridge_variation > 0.0f && crest > 0.0f) {
+            const float pass = m_continentalness_generator->GenSingle2D(
+                world_x * f * 3.0f, world_z * f * 3.0f, m_seed + 14);
+            const float high = glm::smoothstep(-0.45f, 0.45f, pass);
+            crest *= 1.0f - m_params.ridge_variation * (1.0f - high);
+        }
+        offset += m_params.ridge_amplitude * crest * gate;
+    }
+    if (gorges) {
+        // Gorges follow the zero-line of a second field: flat floor, steep walls.
+        // A slower field raises stretches of the floor into fords.
+        const float f = m_params.gorge_frequency;
+        const float line =
+            m_continentalness_generator->GenSingle2D(world_x * f, world_z * f, m_seed + 15);
+        const float t =
+            std::clamp(std::abs(line) / std::max(m_params.gorge_width, 1e-3f), 0.0f, 1.0f);
+        float cut = 1.0f - glm::smoothstep(0.3f, 1.0f, t);
+        if (m_params.gorge_variation > 0.0f && cut > 0.0f) {
+            const float slow = m_continentalness_generator->GenSingle2D(
+                world_x * f * 0.3f, world_z * f * 0.3f, m_seed + 16);
+            const float ford = glm::smoothstep(0.25f, 0.55f, slow);
+            cut *= 1.0f - m_params.gorge_variation * ford;
+        }
+        offset -= m_params.gorge_depth * cut * gate;
+    }
+    return offset;
 }
 
 float SHIELD_WorldSystem::CliffTerracedHeight(float world_x, float world_z, float height) const {
@@ -2563,6 +2896,20 @@ float SHIELD_WorldSystem::SamplePristineFarDensity(const Vec3& wp,
     return std::max(filtered, analytic);
 }
 
+std::uint8_t
+FarDensityRow::SurfaceMaterial(std::size_t index, float x, std::int64_t z, float height) {
+    auto& column = taps_[index];
+    const auto bits = std::bit_cast<std::uint32_t>(height);
+    if (column.material_z != z || column.material_height_bits != bits) {
+        column.material = static_cast<std::uint8_t>(
+            world_.SurfaceVertexMaterial(x, static_cast<float>(z), height));
+        column.material_height_bits = bits;
+        column.material_z = z;
+        ++material_lookups_;
+    }
+    return column.material;
+}
+
 void FarDensityRow::Sample(const World::FarVolumePosition& first,
                            std::uint32_t spacing,
                            World::FarCaveMode mode,
@@ -2572,6 +2919,15 @@ void FarDensityRow::Sample(const World::FarVolumePosition& first,
     if (output.size() > kBatch || heights.size() != output.size() ||
         x > taps_.size() - output.size())
         throw std::invalid_argument("Invalid far density row");
+    // A saturated generation no longer tells two worlds apart, so it never matches.
+    const auto generation = world_.m_water_seed_terrain_generation.load(std::memory_order_acquire);
+    const auto origin_x = static_cast<std::int64_t>(static_cast<std::uint64_t>(first.x) -
+                                                    static_cast<std::uint64_t>(x) * spacing);
+    const Key key{generation, origin_x, spacing, mode};
+    if (key_ != key || generation == std::numeric_limits<std::uint64_t>::max()) {
+        taps_.fill({});
+        key_ = key;
+    }
     const auto& params = world_.get_params();
     const bool filtered = spacing > 8;
     const bool noise =
@@ -2583,10 +2939,9 @@ void FarDensityRow::Sample(const World::FarVolumePosition& first,
     };
     for (std::size_t i = 0; i < output.size(); ++i) {
         const auto p = position(i);
-        const auto material = p.y < heights[i] - 4.0f
-                                  ? MaterialType::Stone
-                                  : world_.SurfaceVertexMaterial(p.x, p.z, heights[i]);
-        output[i].material = static_cast<std::uint8_t>(material);
+        output[i].material = p.y < heights[i] - 4.0f
+                                 ? static_cast<std::uint8_t>(MaterialType::Stone)
+                                 : SurfaceMaterial(x + i, p.x, first.z, heights[i]);
         ValidateFarDensityPosition(p, heights[i]);
         if (!params.caves_enabled) {
             output[i].density = p.y - heights[i];
@@ -2666,15 +3021,30 @@ void FarDensityRow::Sample(const World::FarVolumePosition& first,
                                  0.0f,
                                  seed);
     };
-    generate(world_.m_cave_generator, params.cave_frequency, world_.m_seed + 1, cheese);
-    generate(
-        world_.m_spaghetti_generator, params.spaghetti_frequency, world_.m_seed + 20, spaghetti);
-    generate(world_.m_worley_generator, params.worley_frequency, world_.m_seed + 21, worley);
+    // The same comparison picks the noise-free branch below, so a batch without
+    // one deep position never reads these buffers.
+    const auto above_caves = [&](std::size_t j) {
+        return cave_surface_blend(base[j], cap[j]) == 0.0f;
+    };
+    bool deep = false;
+    for (std::size_t j = 0; j < count && !deep; ++j)
+        deep = !above_caves(j);
+    ++noise_batches_;
+    if (deep) {
+        generate(world_.m_cave_generator, params.cave_frequency, world_.m_seed + 1, cheese);
+        generate(world_.m_spaghetti_generator,
+                 params.spaghetti_frequency,
+                 world_.m_seed + 20,
+                 spaghetti);
+        generate(world_.m_worley_generator, params.worley_frequency, world_.m_seed + 21, worley);
+    } else {
+        ++skipped_noise_batches_;
+    }
     for (std::size_t i = 0; i < output.size(); ++i) {
         double sum = 0;
         for (std::size_t j = i * width; j < (i + 1) * width; ++j) {
             const auto density =
-                cave_surface_blend(base[j], cap[j]) == 0.0f
+                above_caves(j)
                     ? world_.EvaluateCaveDensity(positions[j], base[j], cap[j], carve[j])
                     : CombineCaveDensity(
                           params, base[j], cap[j], carve[j], cheese[j], spaghetti[j], worley[j]);
@@ -2911,7 +3281,35 @@ float SHIELD_WorldSystem::GetTerrainHeightAtCoarse(float world_x,
         return GetTerrainHeightAt(world_x, world_z);
     }
 
+    return CoarseHeightFromShaped(
+        world_x, world_z, sample_step, ComputeShapedHeightSample(world_x, world_z));
+}
+
+float SHIELD_WorldSystem::GetTerrainHeightAtCoarse(float world_x,
+                                                   float world_z,
+                                                   int sample_step,
+                                                   ColumnHeights& column) const {
+    column = ColumnHeights{};
+    if (sample_step <= 1) {
+        return GetTerrainHeightAt(world_x, world_z);
+    }
     const ShapedHeightSample shaped = ComputeShapedHeightSample(world_x, world_z);
+    column.base_noise = shaped.base_noise;
+    column.pre_island_height = shaped.pre_island_height;
+    column.island_noise = shaped.island_noise;
+    column.island_mask = shaped.island_mask;
+    column.final_height = shaped.final_height;
+    column.island_applied = shaped.island_applied;
+    column.valid = true;
+    if (!m_params.rivers_enabled)
+        return shaped.final_height;
+    return CoarseHeightFromShaped(world_x, world_z, sample_step, shaped);
+}
+
+float SHIELD_WorldSystem::CoarseHeightFromShaped(float world_x,
+                                                 float world_z,
+                                                 int sample_step,
+                                                 const ShapedHeightSample& shaped) const {
     const float h = shaped.pre_carve_height;
     // Average the carve over a 3x3 stencil spanning the sample_step cell so a
     // channel narrower than the step contributes only its coverage fraction of
@@ -2923,39 +3321,24 @@ float SHIELD_WorldSystem::GetTerrainHeightAtCoarse(float world_x,
     // with its neighbor (no new tile-boundary seam).
     const float r = static_cast<float>(sample_step) * 0.5f;
     float carve_sum = 0.0f;
+    float centre_influence = 0.0f;
     for (int dz = -1; dz <= 1; ++dz) {
         for (int dx = -1; dx <= 1; ++dx) {
             const float sx = world_x + static_cast<float>(dx) * r;
             const float sz = world_z + static_cast<float>(dz) * r;
-            carve_sum += RiverCarveAmount(h, RiverInfluenceFromNoise(sx, sz));
+            const float influence = RiverInfluenceFromNoise(sx, sz);
+            carve_sum += RiverCarveAmount(h, influence);
+            if (dx == 0 && dz == 0)
+                centre_influence = influence;
         }
     }
-    float result = h - carve_sum / 9.0f;
-    //  far-field fidelity: the coarse reconstruction (pre_carve + river
-    // stencil) otherwise MISSES the lake carve the near path applies after
-    // pre_carve_height, so lakes would pop in at the LOD seam. Apply the lake carve
-    // here too (one cheap point-sample of the smooth lake field) so lakes read
-    // consistently into the distance.
-    if (m_params.lakes_enabled) {
-        const float lake_surface = LakeSurfaceLevel(world_x, world_z);
-        result -= LakeCarveAmount(result, LakeInfluenceFromNoise(world_x, world_z), lake_surface);
-    }
+    float result = RiverTerracedBed(h - carve_sum / 9.0f, centre_influence);
     //  rim depression — same single point-sample the near/grid paths apply, so
-    // dolines dip the surface consistently into the far field (matches the lake
-    // carve handling above).
+    // dolines dip the surface consistently into the far field.
     result -= SurfaceBreakRimDepression(world_x, world_z);
-    //  far/amplified hydro seam fix: the near path adds the baked hydraulic
-    // erosion offset (ComputeShapedHeightSampleImpl), so omitting it here left a
-    // faint near/far drainage STEP at the live/far LOD boundary. Add the SAME
-    // offset on the coarse/far path so near and far agree. SampleHydroOffsetMeters
-    // is deterministic + recompute-on-load (per-region bake, cached), so run==replay
-    // holds; the hitch is hidden by PrefetchHydroRegions warming the far regions
-    // ahead of the bake (FarLodSystem + the far-field pass). No-op when hydro is
-    // disabled (the guard skips the bake entirely, matching the near path).
-    if (m_params.hydro_enabled) {
-        result += SampleHydroOffsetMeters(world_x, world_z);
-    }
-    return result;
+    // Hydraulic relief and lakes are the near path's own last step, so the live and
+    // far ground agree at the LOD boundary. PrefetchHydroRegions warms both ahead.
+    return FinishSurfaceHeight(world_x, world_z, result, /*lakes=*/true);
 }
 
 float SHIELD_WorldSystem::ComputeShapedHeight(float world_x, float world_z) const {
@@ -3096,19 +3479,16 @@ void SHIELD_WorldSystem::ComputeShapedHeightGrid(
         }
     }
 
-    // hydraulic relief post-pass (decision a). Adds the same baked
-    // offset the scalar path adds in ComputeShapedHeightSampleImpl, so batch and
-    // scalar stay byte-identical (parity gate). Skipped when hydro is disabled
-    // -> batch output byte-identical to the legacy path (world_hash unchanged).
-    if (m_params.hydro_enabled) {
-        for (int z = 0; z < size_z; ++z) {
-            for (int x = 0; x < size_x; ++x) {
-                const std::size_t i =
-                    static_cast<std::size_t>(x) +
-                    static_cast<std::size_t>(z) * static_cast<std::size_t>(size_x);
-                out[i] += SampleHydroOffsetMeters(
-                    static_cast<float>(base_x + x), static_cast<float>(base_z + z), &cache);
-            }
+    // Hydraulic relief and lakes: the same last step as the scalar path (parity gate).
+    for (int z = 0; z < size_z; ++z) {
+        for (int x = 0; x < size_x; ++x) {
+            const std::size_t i = static_cast<std::size_t>(x) +
+                                  static_cast<std::size_t>(z) * static_cast<std::size_t>(size_x);
+            out[i] = FinishSurfaceHeight(static_cast<float>(base_x + x),
+                                         static_cast<float>(base_z + z),
+                                         out[i],
+                                         /*lakes=*/true,
+                                         &cache);
         }
     }
 }
@@ -3317,8 +3697,12 @@ void SHIELD_WorldSystem::ComputeShapedHeightsAtPositions(
 }
 
 template<bool ApplyHydro>
-void SHIELD_WorldSystem::ComputeShapedHeightsAtPositionsImpl(
-    const float* xs, const float* zs, std::size_t count, float* out, bool complete_shaping) const {
+void SHIELD_WorldSystem::ComputeShapedHeightsAtPositionsImpl(const float* xs,
+                                                             const float* zs,
+                                                             std::size_t count,
+                                                             float* out,
+                                                             bool complete_shaping,
+                                                             bool lakes) const {
     if (count == 0) {
         return;
     }
@@ -3404,11 +3788,7 @@ void SHIELD_WorldSystem::ComputeShapedHeightsAtPositionsImpl(
                                                        &cache)
                                  .final_height;
         if constexpr (ApplyHydro) {
-            if (m_params.hydro_enabled) {
-                out[i] = height + SampleHydroOffsetMeters(xs[i], zs[i], &cache);
-            } else {
-                out[i] = height;
-            }
+            out[i] = FinishSurfaceHeight(xs[i], zs[i], height, lakes && complete_shaping, &cache);
         } else {
             out[i] = height;
         }
@@ -3573,8 +3953,8 @@ void SHIELD_WorldSystem::ClassifyVertexMaterials(const Vec3* positions,
                                                      complete_shaping,
                                                      &cache)
                                .final_height;
-            if (complete_shaping && m_params.hydro_enabled) {
-                final_height += SampleHydroOffsetMeters(p.x, p.z, &cache);
+            if (complete_shaping) {
+                final_height = FinishSurfaceHeight(p.x, p.z, final_height, /*lakes=*/true, &cache);
             }
             column = {p.x, p.z, final_height, true};
             ++cache.work.shaped_columns;
@@ -3631,6 +4011,24 @@ SHIELD_WorldSystem::compute_column_surface_span(int chunk_x, int chunk_z) const 
     const float center_x = base_x + CHUNK_SIZE_X * 0.5f;
     const float center_z = base_z + CHUNK_SIZE_Z * 0.5f;
 
+    // A crest line can pass between the five samples and stand more than a chunk
+    // above all of them. Read the finer lattice there; other worlds keep five points.
+    if (CreaseReliefActive(m_params)) {
+        constexpr std::size_t n = kCreaseSpanLattice;
+        constexpr float pitch = static_cast<float>(CHUNK_SIZE_X) / static_cast<float>(n - 1);
+        static_assert(CHUNK_SIZE_X == CHUNK_SIZE_Z && n % 2 == 1);
+        std::array<float, n * n> lattice_xs{}, lattice_zs{}, lattice_heights{};
+        for (std::size_t j = 0; j < n; ++j) {
+            for (std::size_t i = 0; i < n; ++i) {
+                lattice_xs[j * n + i] = base_x + pitch * static_cast<float>(i);
+                lattice_zs[j * n + i] = base_z + pitch * static_cast<float>(j);
+            }
+        }
+        ComputeShapedHeightsAtPositionsImpl<true>(
+            lattice_xs.data(), lattice_zs.data(), lattice_xs.size(), lattice_heights.data(), true);
+        return column_surface_span_from_lattice(chunk_x, chunk_z, lattice_heights);
+    }
+
     // batch the 5 footprint height samples (center + 4
     // corners) through the SIMD position-array path instead of 5 scalar
     // GenSingle2D sweeps. Revision 2 uses the complete shared shaping; revision 1
@@ -3671,6 +4069,27 @@ SHIELD_WorldSystem::ColumnSurfaceSpan SHIELD_WorldSystem::column_surface_span_fr
     return span;
 }
 
+SHIELD_WorldSystem::ColumnSurfaceSpan SHIELD_WorldSystem::column_surface_span_from_lattice(
+    int chunk_x,
+    int chunk_z,
+    const std::array<float, kCreaseSpanLattice * kCreaseSpanLattice>& heights) const {
+    constexpr std::size_t n = kCreaseSpanLattice;
+    // Centre and corners keep the five-point meaning for center_y and the biome.
+    ColumnSurfaceSpan span = column_surface_span_from_heights(chunk_x,
+                                                              chunk_z,
+                                                              {heights[(n / 2) * n + n / 2],
+                                                               heights[0],
+                                                               heights[n - 1],
+                                                               heights[(n - 1) * n],
+                                                               heights[n * n - 1]});
+    const float center_x = static_cast<float>(chunk_x * CHUNK_SIZE_X) + CHUNK_SIZE_X * 0.5f;
+    const float center_z = static_cast<float>(chunk_z * CHUNK_SIZE_Z) + CHUNK_SIZE_Z * 0.5f;
+    const auto [lowest, highest] = std::minmax_element(heights.begin(), heights.end());
+    span.min_y = world_to_chunk_coords(Vec3(center_x, *lowest, center_z)).y;
+    span.max_y = world_to_chunk_coords(Vec3(center_x, *highest, center_z)).y;
+    return span;
+}
+
 void SHIELD_WorldSystem::publish_generated_column_span(const Luminumbra::Chunk& chunk) {
     const auto coords = chunk.get_coords();
     m_activation_index.content_changed(coords);
@@ -3693,6 +4112,20 @@ void SHIELD_WorldSystem::publish_generated_column_span(const Luminumbra::Chunk& 
     // noise again on the next activation. Loaded/edited maps never take this path.
     (void)m_activation_index.surface_span(coords.x, coords.z, [&](int x, int z) {
         const auto& heights = chunk.heightmap_data;
+        if (CreaseReliefActive(m_params)) {
+            // The same lattice compute_column_surface_span reads, taken from the
+            // one-metre heightmap: pitch four, so every fourth row and column.
+            constexpr std::size_t n = kCreaseSpanLattice;
+            constexpr std::size_t pitch = CHUNK_SIZE_X / (n - 1);
+            static_assert(CHUNK_SIZE_X % (n - 1) == 0 && CHUNK_SIZE_X == CHUNK_SIZE_Z);
+            std::array<float, n * n> lattice{};
+            for (std::size_t j = 0; j < n; ++j) {
+                for (std::size_t i = 0; i < n; ++i) {
+                    lattice[j * n + i] = heights[j * pitch * kWidth + i * pitch];
+                }
+            }
+            return column_surface_span_from_lattice(x, z, lattice);
+        }
         const std::array<float, 5> samples{heights[(CHUNK_SIZE_Z / 2) * kWidth + CHUNK_SIZE_X / 2],
                                            heights[0],
                                            heights[kWidth - 1],
@@ -5052,55 +5485,66 @@ bool SHIELD_WorldSystem::EnsureCollisionReadyNear(const Vec3& world_pos,
 
 bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_pos,
                                                              int surface_radius,
-                                                             bool initialize_capture_water) {
+                                                             bool initialize_capture_water,
+                                                             const std::function<bool()>& admit) {
+    return PresentInitialWaterNear(world_pos, surface_radius, initialize_capture_water, admit)
+        .run();
+}
+
+Core::Steps SHIELD_WorldSystem::PresentInitialWaterNear(Vec3 world_pos,
+                                                        int surface_radius,
+                                                        bool initialize_capture_water,
+                                                        std::function<bool()> admit) {
     if (!m_water_system || m_durable_read_failed ||
         !World::SurfaceRadiiSupported(surface_radius, 0)) {
-        return false;
+        co_return false;
     }
     // Preflight the entire bounded band before publishing any mesh. Never stream here:
     // the host and client must retain the inventory established by surface admission.
     for (const float component : {world_pos.x, world_pos.y, world_pos.z}) {
         if (!std::isfinite(component) ||
             std::abs(component) >= World::kFarVolumeExactCoordinateLimitMeters - 256) {
-            return false;
+            co_return false;
         }
     }
     const IVec3 center = world_to_chunk_coords(world_pos);
-    // Fixed storage: the checked surface admission bound includes vertical margins.
-    std::array<Chunk*, World::kMaxSurfaceChunks> chunks{};
+    // Fixed storage: the checked surface admission bound includes vertical margins. Owned here,
+    // so that a pause cannot outlive a chunk.
+    std::array<std::shared_ptr<Chunk>, World::kMaxSurfaceChunks> chunks{};
     std::size_t count = 0;
     std::size_t capacity = 0;
     for (int dz = -surface_radius; dz <= surface_radius; ++dz) {
         for (int dx = -surface_radius; dx <= surface_radius; ++dx) {
+            co_yield Core::Steps::Pause{};
             const auto span = column_surface_span(center.x + dx, center.z + dz);
             if (!World::AddSurfaceColumnChunks(span.min_y, span.max_y, capacity)) {
-                return false;
+                co_return false;
             }
             for (int y = span.min_y - 1; y <= span.max_y + 1; ++y) {
                 const auto it = m_streaming_state.chunks.find(
                     Chunk::calculate_id(IVec3(center.x + dx, y, center.z + dz)));
                 if (it == m_streaming_state.chunks.end() || !it->second) {
-                    return false;
+                    co_return false;
                 }
                 auto& chunk = *it->second;
                 if (chunk.get_state() != ChunkState::Ready || chunk.pending_lod.load() >= 0 ||
                     chunk.current_lod.load() < 0 || chunk.current_lod.load() > 2) {
-                    return false;
+                    co_return false;
                 }
                 if (chunk.has_water_sim.load()) {
                     const int resolution = chunk.current_water_resolution.load();
                     if (resolution < 4 || resolution > 32) {
-                        return false;
+                        co_return false;
                     }
                     const auto cells =
                         static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
                     if (chunk.water_level_data.size() != cells ||
                         chunk.water_depth_mm.size() != cells) {
-                        return false;
+                        co_return false;
                     }
                 }
                 // At most 8192 pointers, including the surface band's vertical margins.
-                chunks[count++] = &chunk;
+                chunks[count++] = it->second;
             }
         }
     }
@@ -5111,8 +5555,9 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
     std::array<bool, World::kMaxSurfaceChunks> initialized_chunks{};
     if (initialize_capture_water) {
         for (std::size_t index = 0; index < count; ++index) {
-            auto* chunk = chunks[index];
+            auto* chunk = chunks[index].get();
             if (!chunk->has_water_sim.load()) {
+                co_yield Core::Steps::Pause{};
                 m_water_system->InitializeGeneratedWater(*chunk);
                 initialized_chunks[index] = true;
                 chunk->mark_water_state_dirty();
@@ -5159,16 +5604,22 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
             column_water_mesh_source(*chunks[index]).has_water_sim.load()) {
             continue;
         }
+        if (admit && !admit())
+            co_return false;
+        co_yield Core::Steps::Pause{};
         Chunk seed(coords);
         m_water_system->InitializeGeneratedWater(seed);
         m_generated_water_borders.emplace(key, capture_water_mesh_border(seed));
         refresh_column_water_mesh_border(*chunks[index]);
     }
     for (std::size_t index = 0; index < count; ++index) {
-        auto* chunk = chunks[index];
+        auto* chunk = chunks[index].get();
         if (chunk->water_mesh_generated.load()) {
             continue;
         }
+        if (admit && !admit())
+            co_return false;
+        co_yield Core::Steps::Pause{};
         // Capture inputs exactly like the asynchronous snapshot: the resident's
         // vertical ownership interval and the column's selected water source, so
         // stacked layers never each emit the column's whole surface.
@@ -5192,7 +5643,7 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
         presentation.water_mesh_inputs_captured = true;
         World::MarchingCubes::GenerateWaterMesh(*m_water_system, *this, presentation);
         if (!presentation.water_mesh_generated.load()) {
-            return false;
+            co_return false;
         }
         // The scratch chunk is Unloaded, so the mesher did not notify. Water presence
         // selects water-only owners, so a flip must invalidate the cached view.
@@ -5208,24 +5659,40 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
         chunk->water_mesh_version.fetch_add(1);
         chunk->water_mesh_generated.store(true, std::memory_order_release);
     }
-    return true;
+    co_return true;
 }
 
 bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                                                 PhysicsSystem* physics_system,
                                                 int surface_radius,
                                                 int collision_radius,
-                                                int render_lod0_radius) {
+                                                int render_lod0_radius,
+                                                const std::stop_token& stop) {
+    return PrepareSurfaceNear(world_pos,
+                              physics_system,
+                              surface_radius,
+                              collision_radius,
+                              render_lod0_radius,
+                              stop)
+        .run();
+}
+
+Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(Vec3 world_pos,
+                                                   PhysicsSystem* physics_system,
+                                                   int surface_radius,
+                                                   int collision_radius,
+                                                   int render_lod0_radius,
+                                                   std::stop_token stop) {
     const Persistence::WorldSaveService::ChunkReadBatch durable_reads;
     // Preserve the direct API's historical negative-to-zero normalization.
     const int radius = std::max(0, surface_radius);
     const int collision_range = std::max(0, collision_radius);
     const auto column_count = World::SurfaceColumnCount(static_cast<std::uint64_t>(radius));
-    if (m_durable_read_failed)
-        return false;
+    if (stop.stop_requested() || m_durable_read_failed)
+        co_return false;
     if (!physics_system || !column_count ||
         !World::SurfaceRadiiSupported(radius, collision_range)) {
-        return false;
+        co_return false;
     }
 
     const IVec3 center_chunk = world_to_chunk_coords(world_pos);
@@ -5236,9 +5703,10 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     std::size_t surface_index = 0;
     for (int dz = -radius; dz <= radius; ++dz) {
         for (int dx = -radius; dx <= radius; ++dx) {
+            co_yield Core::Steps::Pause{};
             const auto span = column_surface_span(center_chunk.x + dx, center_chunk.z + dz);
             if (!World::AddSurfaceColumnChunks(span.min_y, span.max_y, surface_capacity))
-                return false;
+                co_return false;
             surface_spans[surface_index++] = span;
         }
     }
@@ -5266,9 +5734,9 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     std::vector<SurfaceHorizonChunk> chunks_to_consider_for_collision;
     std::array<std::size_t, 3> lod_counts{0u, 0u, 0u};
     if (surface_capacity > chunks_to_build.max_size())
-        return false;
+        co_return false;
     if (surface_capacity > chunks_to_consider_for_collision.max_size())
-        return false;
+        co_return false;
 
     // Diagnostic breadcrumbs ( implementation note): EnsureSurfaceReadyNear blocks on
     // three unbounded job waits during the interactive "CONSTRUCTING WORLD GEOMETRY"
@@ -5281,22 +5749,30 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     // collision-build batch below was wrapped, so a generation/meshing wedge still
     // hung silently). Observability only — hash-neutral, OFF in determinism gates.
     const bool job_watchdog = Luminumbra::Core::JobWatchdogEnabled();
-    LUMINUMBRA_CORE_INFO("EnsureSurfaceReadyNear: draining generation jobs (near {:.0f},{:.0f})...",
+    LUMINUMBRA_CORE_INFO("EnsureSurfaceReadyNear: draining streaming jobs (near {:.0f},{:.0f})...",
                          world_pos.x,
                          world_pos.z);
-    Luminumbra::Core::WaitWithJobWatchdog(job_watchdog,
-                                          "EnsureSurfaceReadyNear/generation-drain",
-                                          [this]() { wait_for_generation_jobs(); });
+    // Publish staged sim truth and drain the stage-B render meshes too, so the surface band
+    // below observes fully settled chunks.
+    const auto named_wait = [job_watchdog](std::string phase, const auto& wait) {
+        Luminumbra::Core::WaitWithJobWatchdog(job_watchdog, std::move(phase), wait);
+    };
+    co_yield Core::Steps::Jobs{[this] { return !generation_jobs_active(); },
+                               [&] {
+                                   named_wait("EnsureSurfaceReadyNear/generation-drain",
+                                              [this] { wait_for_generation_jobs(); });
+                               }};
+    wait_for_generation_jobs();
     LUMINUMBRA_CORE_INFO("EnsureSurfaceReadyNear: draining meshing jobs...");
-    Luminumbra::Core::WaitWithJobWatchdog(job_watchdog,
-                                          "EnsureSurfaceReadyNear/meshing-drain",
-                                          [this]() { wait_for_meshing_jobs(); });
-    // settle the two-stage promotion pipeline too (publish staged
-    // sim truth, dispatch + drain the stage-B render meshes) so the surface
-    // band below observes fully settled chunks, exactly as before the split.
-    Luminumbra::Core::WaitWithJobWatchdog(job_watchdog,
-                                          "EnsureSurfaceReadyNear/promotion-drain",
-                                          [this]() { wait_for_streaming_jobs(); });
+    co_yield Core::Steps::Jobs{[this] { return !meshing_jobs_active(); },
+                               [&] {
+                                   named_wait("EnsureSurfaceReadyNear/meshing-drain",
+                                              [this] { wait_for_meshing_jobs(); });
+                               }};
+    wait_for_meshing_jobs();
+    co_await SettleStreamingJobs();
+    if (stop.stop_requested())
+        co_return false;
 
     chunks_to_build.reserve(surface_capacity);
     chunks_to_consider_for_collision.reserve(surface_capacity);
@@ -5304,6 +5780,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     surface_index = 0;
     for (int dz = -radius; dz <= radius; ++dz) {
         for (int dx = -radius; dx <= radius; ++dx) {
+            co_yield Core::Steps::Pause{};
             const int chunk_x = center_chunk.x + dx;
             const int chunk_z = center_chunk.z + dz;
             // Full column surface span with the same +-1 stack
@@ -5326,7 +5803,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                     it = m_streaming_state.chunks.find(id);
                 }
                 if (m_durable_read_failed)
-                    return false;
+                    co_return false;
                 if (it == m_streaming_state.chunks.end()) {
                     auto chunk = std::make_shared<Luminumbra::Chunk>(coords);
                     invalidate_renderable_chunks();
@@ -5352,6 +5829,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     std::vector<Luminumbra::Job> build_jobs;
     build_jobs.reserve(chunks_to_build.size());
     for (SurfaceHorizonChunk& build_chunk : chunks_to_build) {
+        co_yield Core::Steps::Pause{};
         const auto& source = *build_chunk.chunk;
         build_chunk.requires_generation =
             (!source.sdf_data.empty() && source.sdf_data.size() != kFullSdfLattice) ||
@@ -5418,7 +5896,8 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                 }
             }
             if (seed_inputs && seed_inputs->generation.terrain == water_seed_terrain_generation()) {
-                ComputeHighWaterSeedInputs(*seed_inputs, chunk->get_coords(), *this);
+                ComputeHighWaterSeedColumn(
+                    *seed_inputs, chunk->get_coords(), WaterSeedSite::MeshingJob);
             }
             set_renderable_chunk_state(*chunk, ChunkState::Meshing);
             Luminumbra::World::MarchingCubes::PolygoniseTerrain(
@@ -5433,6 +5912,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
         });
     }
 
+    std::size_t completed_builds = 0;
     if (m_job_system && build_jobs.size() > 128u) {
         //  ( step 3 — the world-load hang ROOT FIX): the
         // load path never waits on one monolithic batch again. The build set
@@ -5453,32 +5933,55 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                              batch_count);
         std::vector<Luminumbra::Job> sub_batch;
         sub_batch.reserve(kBootBuildSubBatch);
-        std::size_t completed = 0;
-        for (std::size_t begin = 0; begin < total_jobs; begin += kBootBuildSubBatch) {
-            const std::size_t end = std::min(begin + kBootBuildSubBatch, total_jobs);
+        std::size_t begin = 0;
+        while (const auto end =
+                   World::NextStoppableBatchEnd(begin, total_jobs, kBootBuildSubBatch, stop)) {
             sub_batch.assign(
                 std::make_move_iterator(build_jobs.begin() + static_cast<std::ptrdiff_t>(begin)),
-                std::make_move_iterator(build_jobs.begin() + static_cast<std::ptrdiff_t>(end)));
+                std::make_move_iterator(build_jobs.begin() + static_cast<std::ptrdiff_t>(*end)));
             const Luminumbra::JobHandle handle = m_job_system->dispatch_batch(sub_batch);
-            std::string phase =
+            const std::string phase =
                 "EnsureSurfaceReadyNear/surface-build batch " +
                 std::to_string(begin / kBootBuildSubBatch + 1) + "/" + std::to_string(batch_count) +
-                " (" + std::to_string(completed) + "/" + std::to_string(total_jobs) +
+                " (" + std::to_string(begin) + "/" + std::to_string(total_jobs) +
                 " built, near chunk " + std::to_string(center_chunk.x) + "," +
                 std::to_string(center_chunk.y) + "," + std::to_string(center_chunk.z) + ")";
-            Luminumbra::Core::WaitWithJobWatchdog(
-                job_watchdog, std::move(phase), [this, &handle]() { m_job_system->wait(handle); });
-            completed = end;
+            const JobsGuard running{*m_job_system, handle};
+            co_yield Core::Steps::Jobs{[&handle] { return !has_active_job(handle); },
+                                       [&] {
+                                           named_wait(phase, [&] { m_job_system->wait(handle); });
+                                       }};
+            if (m_debug_surface_build_batch_observer)
+                m_debug_surface_build_batch_observer(*end, total_jobs);
+            begin = *end;
+            completed_builds = begin;
         }
     } else {
         for (auto& job : build_jobs) {
+            co_yield Core::Steps::Pause{};
+            if (stop.stop_requested())
+                break;
             job();
+            ++completed_builds;
         }
     }
-    for (const auto& built : chunks_to_build) {
-        if (built.requires_generation)
-            publish_generated_column_span(*built.chunk);
+    for (std::size_t i = 0; i < completed_builds; ++i) {
+        co_yield Core::Steps::Pause{};
+        if (chunks_to_build[i].requires_generation)
+            publish_generated_column_span(*chunks_to_build[i].chunk);
     }
+    auto cancel_incomplete = [&](std::size_t reset_end) {
+        for (std::size_t i = 0; i < reset_end; ++i) {
+            if (chunks_to_build[i].requires_generation)
+                invalidate_collision_samples(chunks_to_build[i].chunk->get_coords());
+            set_renderable_chunk_state(*chunks_to_build[i].chunk, ChunkState::Loading);
+        }
+        ++m_dirty_generation;
+        m_collision_pass_dirty = true;
+        return false;
+    };
+    if (stop.stop_requested())
+        co_return cancel_incomplete(completed_builds);
     LUMINUMBRA_CORE_INFO(
         "EnsureSurfaceReadyNear: surface ready (took {:.0f}ms)",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _esrn_t0)
@@ -5502,6 +6005,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
             continue;
         }
 
+        co_yield Core::Steps::Pause{};
         const IVec3 coords = surface_chunk.chunk->get_coords();
         auto transition_faces = Luminumbra::World::MarchingCubes::kNoTransitionFaces;
         auto add_face_if_neighbor_is_finer =
@@ -5536,10 +6040,16 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
         }
     }
 
+    if (stop.stop_requested())
+        co_return cancel_incomplete(completed_builds);
+
     // All synchronous mesh and skirt writers have drained. Publish evidence on
     // the owner thread, against the exact version produced by those writers.
     for (const auto& built : chunks_to_build) {
         const auto& chunk = built.chunk;
+        co_yield Core::Steps::Pause{};
+        if (stop.stop_requested())
+            co_return cancel_incomplete(chunks_to_build.size());
         if (built.requires_generation)
             invalidate_collision_samples(chunk->get_coords());
         const auto evidence = CaptureNearTerrainMeshEvidence(
@@ -5549,6 +6059,12 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
         chunk->near_terrain_snapshot.store(
             World::CompleteNearTerrainMeshSnapshot(*evidence, densities),
             std::memory_order_release);
+    }
+
+    if (stop.stop_requested()) {
+        ++m_dirty_generation;
+        m_collision_pass_dirty = true;
+        co_return false;
     }
 
     std::vector<Luminumbra::Chunk*> collision_batch;
@@ -5565,8 +6081,8 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     std::size_t collision_count = 0;
     bool collision_refused = false;
     if (!collision_batch.empty()) {
-        collision_refused =
-            !refresh_chunk_collisions_batch(*physics_system, collision_batch, &collision_count);
+        collision_refused = !co_await refresh_chunk_collisions(
+            physics_system, collision_batch, &collision_count, stop);
         for (Luminumbra::Chunk* chunk : collision_batch) {
             m_activation_index.observe_collision(*chunk);
         }
@@ -5591,7 +6107,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     // gated collision scan to retry refusals and backfill out-of-range LOD0 chunks. Main-thread
     // store.
     m_collision_pass_dirty = true;
-    return !collision_refused;
+    co_return !collision_refused;
 }
 
 float SHIELD_WorldSystem::GetTerrainHeightAt(float world_x, float world_z) const {
@@ -5984,7 +6500,8 @@ bool SHIELD_WorldSystem::TryCompleteBootWaterSettle(entt::registry& registry,
     {
         const std::lock_guard<std::mutex> dispatch_lock(m_hydro_prefetch_dispatch_mutex);
         const std::lock_guard<std::mutex> prefetch_lock(m_hydro_prefetch_mutex);
-        if (has_active_job(m_hydro_prefetch_handle) || !m_hydro_prefetch_inflight.empty())
+        if (has_active_job(m_hydro_prefetch_handle) || !m_hydro_prefetch_inflight.empty() ||
+            m_ground_bake_runners != 0)
             return false;
         if (m_params.hydro_enabled && m_job_system && !anchors.empty()) {
             const float cell_size = m_params.hydro_cell_size_m;
@@ -5996,11 +6513,10 @@ bool SHIELD_WorldSystem::TryCompleteBootWaterSettle(entt::registry& registry,
                     return false;
                 const float reach_value = std::ceil(768.0f / region_size) + 1.0f;
                 // At most 45*45 = 2025 lookups per fixed boot anchor, below the
-                // 2048-region cache bound. Larger footprints conservatively run in full.
+                // smallest cache bound. Larger footprints conservatively run in full.
                 if (!std::isfinite(reach_value) || reach_value > 22.0f)
                     return false;
                 const auto reach = static_cast<std::int64_t>(reach_value);
-                const std::shared_lock<std::shared_mutex> cache_lock(m_hydro_mutex);
                 for (const auto& anchor : anchors) {
                     if (!world::ActiveRegionLedger::valid_anchor(anchor))
                         return false;
@@ -6012,7 +6528,8 @@ bool SHIELD_WorldSystem::TryCompleteBootWaterSettle(entt::registry& registry,
                                       kHydroRegionCells);
                     for (std::int64_t offset_z = -reach; offset_z <= reach; ++offset_z) {
                         for (std::int64_t offset_x = -reach; offset_x <= reach; ++offset_x) {
-                            if (!m_hydro_cache.contains({center_x + offset_x, center_z + offset_z}))
+                            if (!m_hydro_cache->contains(
+                                    {center_x + offset_x, center_z + offset_z}))
                                 return false;
                         }
                     }
@@ -6819,13 +7336,33 @@ int SHIELD_WorldSystem::EditTerrainVoxel(const Vec3& world_pos,
 }
 
 WorldGenLayerSample SHIELD_WorldSystem::SampleWorldGenLayers(const Vec3& world_pos) const {
-    WorldGenLayerSample sample;
-    sample.world_pos = world_pos;
-
     // heights come from the one shared implementation so this sample
     // path stays exactly consistent with GetTerrainHeightAt and both
     // GenerateChunkData batch loops.
-    const ShapedHeightSample height = ComputeShapedHeightSample(world_pos.x, world_pos.z);
+    return SampleWorldGenLayersFromHeight(world_pos,
+                                          ComputeShapedHeightSample(world_pos.x, world_pos.z));
+}
+
+WorldGenLayerSample SHIELD_WorldSystem::SampleWorldGenLayers(const Vec3& world_pos,
+                                                             const ColumnHeights& column) const {
+    if (!column.valid)
+        return SampleWorldGenLayers(world_pos);
+    ShapedHeightSample height;
+    height.base_noise = column.base_noise;
+    height.pre_island_height = column.pre_island_height;
+    height.island_noise = column.island_noise;
+    height.island_mask = column.island_mask;
+    height.final_height = column.final_height;
+    height.island_applied = column.island_applied;
+    return SampleWorldGenLayersFromHeight(world_pos, height);
+}
+
+WorldGenLayerSample
+SHIELD_WorldSystem::SampleWorldGenLayersFromHeight(const Vec3& world_pos,
+                                                   const ShapedHeightSample& height) const {
+    WorldGenLayerSample sample;
+    sample.world_pos = world_pos;
+
     sample.base_noise = height.base_noise;
     sample.base_height = height.pre_island_height;
     sample.final_height = height.final_height;
@@ -7968,7 +8505,12 @@ void SHIELD_WorldSystem::GenerateChunkData(Luminumbra::Chunk& chunk, int target_
 
 std::shared_ptr<HighWaterSeedInputs>
 SHIELD_WorldSystem::request_water_seed_inputs(Chunk& chunk) const {
-    if (!m_water_system || !m_params.lakes_enabled ||
+    // A staged payload is read only by WaterSystem::update's per-chunk initialization, which
+    // returns first whenever regional scheduling owns water (the shipped default). Staging it
+    // there is dead work: about two thousand height and water-level samples per column and
+    // ~2 KiB kept on every chunk. The payload only ever saved sampling, so skipping it cannot
+    // change any generated or simulated value.
+    if (!m_water_system || m_water_system->regional_scheduling() || !m_params.lakes_enabled ||
         m_water_system->sim_resolution() != HighWaterSeedInputs::kResolution ||
         chunk.has_water_sim.load(std::memory_order_acquire)) {
         return {};
@@ -8060,7 +8602,8 @@ JobHandle SHIELD_WorldSystem::dispatch_generation_jobs(
             const auto worldgen_scope = acquire_worldgen_sample_scope(); //
             GenerateChunkData(*chunk, target_step);
             if (seed_inputs && seed_inputs->generation.terrain == water_seed_terrain_generation()) {
-                ComputeHighWaterSeedInputs(*seed_inputs, chunk->get_coords(), *this);
+                ComputeHighWaterSeedColumn(
+                    *seed_inputs, chunk->get_coords(), WaterSeedSite::GenerationJob);
             }
             // stage completion only — the MAIN thread flips
             // Loading→Idle in publish_completed_generation_jobs, so chunk
@@ -8342,7 +8885,8 @@ SHIELD_WorldSystem::dispatch_meshing_jobs(std::span<const MeshingWorkItem> chunk
                 auto& scratch = *scratch_owner;
                 if (seed_inputs &&
                     seed_inputs->generation.terrain == water_seed_terrain_generation()) {
-                    ComputeHighWaterSeedInputs(*seed_inputs, scratch.get_coords(), *this);
+                    ComputeHighWaterSeedColumn(
+                        *seed_inputs, scratch.get_coords(), WaterSeedSite::MeshingScratch);
                 }
                 if (terrain_mesh_required) {
                     // 1. Generate the terrain mesh from the SDF data into a scratch chunk.
@@ -8609,6 +9153,39 @@ void SHIELD_WorldSystem::process_completed_meshing_jobs(bool force) {
     while (publish_front_meshing_batch(force)) {}
 }
 
+std::shared_ptr<const World::StartChoice> SHIELD_WorldSystem::CachedStart(
+    const std::function<std::shared_ptr<const World::StartChoice>()>& compute) const {
+    std::uint64_t generation = 0;
+    {
+        const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
+        if (m_chosen_start)
+            return m_chosen_start;
+        generation = m_chosen_start_generation;
+    }
+    // One thread searches; the others wait for its answer instead of each repeating the work. The
+    // search itself runs outside the memo's lock, so a reset never waits for it.
+    const std::lock_guard<std::mutex> compute_lock(m_chosen_start_compute_mutex);
+    {
+        const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
+        if (m_chosen_start)
+            return m_chosen_start;
+        generation = m_chosen_start_generation;
+    }
+    auto chosen = compute();
+    const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
+    // A seed or params change while the search ran makes its answer stale: use it once, keep none.
+    if (generation != m_chosen_start_generation)
+        return chosen;
+    if (!m_chosen_start)
+        m_chosen_start = std::move(chosen);
+    return m_chosen_start;
+}
+
+void SHIELD_WorldSystem::RecordStart(std::shared_ptr<const World::StartChoice> chosen) const {
+    const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
+    m_chosen_start = std::move(chosen);
+}
+
 void SHIELD_WorldSystem::set_params(const TerrainGenParams& params) {
     if (m_simulation_terrain)
         throw std::logic_error("simulation terrain pins generation dependencies");
@@ -8756,15 +9333,39 @@ IVec3 SHIELD_WorldSystem::world_to_chunk_coords(const Vec3& position) {
             chunk(position.z, CHUNK_SIZE_Z)};
 }
 
+std::span<const SHIELD_WorldSystem::StreamingLane> SHIELD_WorldSystem::streaming_lanes() {
+    using World = SHIELD_WorldSystem;
+    static constexpr StreamingLane meshing{
+        [](const World& world) { return world.meshing_jobs_active(); },
+        [](World& world) {
+            world.wait_for_meshing_jobs();
+        }};
+    static constexpr std::array lanes{
+        StreamingLane{[](const World& world) { return world.generation_jobs_active(); },
+                      [](World& world) {
+                          world.wait_for_generation_jobs();
+                      }},
+        StreamingLane{[](const World& world) { return world.hydro_prefetch_jobs_stopping(); },
+                      [](World& world) {
+                          world.wait_for_hydro_prefetch_jobs();
+                      }},
+        meshing, // publish any in-flight render meshes; frees the lanes
+        // publish staged sim truth + dispatch stage B
+        StreamingLane{[](const World& world) { return world.promotion_jobs_active(); },
+                      [](World& world) {
+                          world.wait_for_promotion_jobs();
+                      }},
+        meshing, // publish stage-B render meshes: same call, same tick
+    };
+    return lanes;
+}
+
 void SHIELD_WorldSystem::wait_for_admitted_streaming_jobs() {
     // Fence every admitted lane and publish both promotion stages before a
     // dependency can change. Budget-deferred descriptors hold no worker inputs
     // or dependency pointers; full synchronous observations settle those below.
-    wait_for_generation_jobs();
-    wait_for_hydro_prefetch_jobs();
-    wait_for_meshing_jobs();   // publish any in-flight render meshes; frees the lanes
-    wait_for_promotion_jobs(); // publish staged sim truth + dispatch stage B
-    wait_for_meshing_jobs();   // publish stage-B render meshes — same call, same tick
+    for (const auto& lane : streaming_lanes())
+        lane.settle(*this);
 }
 
 void SHIELD_WorldSystem::wait_for_streaming_jobs() {
@@ -8776,6 +9377,30 @@ void SHIELD_WorldSystem::wait_for_streaming_jobs() {
         dispatch_deferred_meshing();
         wait_for_admitted_streaming_jobs();
     }
+    observe_settled_streaming();
+}
+
+Core::Steps SHIELD_WorldSystem::SettleStreamingJobs() {
+    while (true) {
+        for (const auto& lane : streaming_lanes()) {
+            co_yield Core::Steps::Jobs{[this, &lane] { return !lane.busy(*this); },
+                                       [this, &lane] {
+                                           Luminumbra::Core::WaitWithJobWatchdog(
+                                               Luminumbra::Core::JobWatchdogEnabled(),
+                                               "SettleStreamingJobs",
+                                               [&] { lane.settle(*this); });
+                                       }};
+            lane.settle(*this);
+        }
+        if (!deferred_meshing_pending())
+            break;
+        dispatch_deferred_meshing();
+    }
+    observe_settled_streaming();
+    co_return true;
+}
+
+void SHIELD_WorldSystem::observe_settled_streaming() {
     // Observe publication after the fence, without another streaming/water
     // update or a resident-world scan. Repeated barriers preserve the backlog.
     m_streaming_telemetry_stats.last_queue_depth =
@@ -8843,7 +9468,7 @@ bool SHIELD_WorldSystem::saved_ground(const IVec3& coords,
         out = held->terrain;
         return true;
     }
-    const auto chunk = read_committed_chunk(coords, false);
+    const auto chunk = read_committed_chunk(coords);
     if (!chunk || !chunk->has_simulation_authority())
         return false;
     out.reset();
@@ -9366,6 +9991,64 @@ std::size_t SHIELD_WorldSystem::simulation_collision_projection_bytes() const {
     return bytes;
 }
 
+namespace {
+// The slab that closes the top of the highest voxel, below every slab without voxels.
+i32 structure_top_slab(std::span<const World::StructureVoxel> voxels) {
+    i32 top = Chunk::kPackedMinY;
+    for (const auto& voxel : voxels)
+        top = std::max(top,
+                       static_cast<i32>(std::floor(static_cast<float>(voxel.position.y + 1) /
+                                                   static_cast<float>(CHUNK_SIZE_Y))));
+    return top;
+}
+
+void stamp_column_structures(std::span<const World::StructureVoxel> voxels, Chunk& chunk) {
+    constexpr int kSide = CHUNK_SIZE_X + 1;
+    const IVec3 coords = chunk.get_coords();
+    for (const auto& voxel : voxels) {
+        const int lx = voxel.position.x - coords.x * CHUNK_SIZE_X;
+        const int ly = voxel.position.y - coords.y * CHUNK_SIZE_Y;
+        const int lz = voxel.position.z - coords.z * CHUNK_SIZE_Z;
+        if (ly >= 0 && ly <= CHUNK_SIZE_Y)
+            chunk.sdf_data[static_cast<std::size_t>(lx + ly * kSide +
+                                                    lz * kSide * (CHUNK_SIZE_Y + 1))] = -1.0f;
+    }
+}
+} // namespace
+
+// The solid voxels of the structures that reach one column, as the drawn chunks stamp them.
+std::vector<World::StructureVoxel> SHIELD_WorldSystem::column_structures(i32 x, i32 z) const {
+    std::vector<World::StructureVoxel> result;
+    if (!m_structures_enabled)
+        return result;
+    const int min_x = x * CHUNK_SIZE_X;
+    const int min_z = z * CHUNK_SIZE_Z;
+    for (const World::StructureTemplatePool& pool : m_structure_pools) {
+        if (!pool.ok())
+            continue;
+        const int pad = std::max(0, pool.footprint_radius);
+        for (World::StructureSite site : World::SitesInArea(pool,
+                                                            m_seed,
+                                                            min_x - pad,
+                                                            min_z - pad,
+                                                            min_x + CHUNK_SIZE_X + pad + 1,
+                                                            min_z + CHUNK_SIZE_Z + pad + 1)) {
+            const float surface = GetTerrainHeightAt(static_cast<float>(site.origin.x),
+                                                     static_cast<float>(site.origin.z));
+            if (surface < SEA_LEVEL)
+                continue;
+            site.origin.y = static_cast<int>(std::floor(surface));
+            for (const World::StructureVoxel& voxel : AssembleSite(pool, site)) {
+                const int lx = voxel.position.x - min_x;
+                const int lz = voxel.position.z - min_z;
+                if (lx >= 0 && lx <= CHUNK_SIZE_X && lz >= 0 && lz <= CHUNK_SIZE_Z)
+                    result.push_back(voxel);
+            }
+        }
+    }
+    return result;
+}
+
 // The same bounded column cache serves the body view and Jolt. Build only on
 // misses. Generated render residency (including coarse placeholders) is never
 // an input, so promotion, eviction and worker order cannot change contacts.
@@ -9380,7 +10063,11 @@ bool SHIELD_WorldSystem::sample_collision_layers(CollisionSamples& cached,
         return true;
     }
     layers.reset();
-    if (!m_params.caves_enabled && !cached.sdf)
+    if (!cached.structures_ready) {
+        cached.structures = column_structures(cached.x, cached.z);
+        cached.structures_ready = true;
+    }
+    if (!m_params.caves_enabled && !cached.sdf && cached.structures.empty())
         return true;
 
     // Cover at least 64 m below the highest sample, allowing another three
@@ -9389,7 +10076,7 @@ bool SHIELD_WorldSystem::sample_collision_layers(CollisionSamples& cached,
     const auto slab = [](float h) {
         return static_cast<i32>(std::floor(h / CHUNK_SIZE_Y));
     };
-    const i32 last = slab(*high);
+    const i32 last = std::max(slab(*high), structure_top_slab(cached.structures));
     const i32 first = std::max(
         {Chunk::kPackedMinY, slab(*low) - 4, last + 1 - static_cast<i32>(Layers::kSlabBudget)});
     std::array<std::shared_ptr<const Chunk>, Layers::kSlabBudget> slabs;
@@ -9496,59 +10183,9 @@ bool SHIELD_WorldSystem::sample_collision_layers(CollisionSamples& cached,
             slabs[count++] = std::move(generated);
         }
     }
-    // Stamp structures once per column across all generated slabs rather than
-    // enumerating and assembling each site per slab.
-    if (m_structures_enabled && !m_structure_pools.empty()) {
-        const bool any_generated = std::any_of(
-            generated_slab.begin(), generated_slab.begin() + count, [](bool v) { return v; });
-        if (any_generated) {
-            const int min_x = cached.x * CHUNK_SIZE_X;
-            const int min_z = cached.z * CHUNK_SIZE_Z;
-            constexpr int size_x = CHUNK_SIZE_X + 1;
-            constexpr int size_y = CHUNK_SIZE_Y + 1;
-            constexpr int size_z = CHUNK_SIZE_Z + 1;
-            for (const World::StructureTemplatePool& pool : m_structure_pools) {
-                if (!pool.ok())
-                    continue;
-                const int pad = std::max(0, pool.footprint_radius);
-                const std::vector<World::StructureSite> sites =
-                    World::SitesInArea(pool,
-                                       m_seed,
-                                       min_x - pad,
-                                       min_z - pad,
-                                       min_x + CHUNK_SIZE_X + pad + 1,
-                                       min_z + CHUNK_SIZE_Z + pad + 1);
-                for (const World::StructureSite& enumerated : sites) {
-                    const float surface =
-                        GetTerrainHeightAt(static_cast<float>(enumerated.origin.x),
-                                           static_cast<float>(enumerated.origin.z));
-                    if (surface < SEA_LEVEL)
-                        continue;
-                    World::StructureSite site = enumerated;
-                    site.origin.y = static_cast<int>(std::floor(surface));
-                    const auto voxels = AssembleSite(pool, site);
-                    for (std::size_t i = 0; i < count; ++i) {
-                        if (!generated_slab[i])
-                            continue;
-                        auto* chunk = const_cast<Chunk*>(slabs[i].get());
-                        const int min_y = chunk->get_coords().y * CHUNK_SIZE_Y;
-                        for (const World::StructureVoxel& voxel : voxels) {
-                            const int lx = voxel.position.x - min_x;
-                            const int ly = voxel.position.y - min_y;
-                            const int lz = voxel.position.z - min_z;
-                            if (lx < 0 || lx >= size_x || ly < 0 || ly >= size_y || lz < 0 ||
-                                lz >= size_z)
-                                continue;
-                            const size_t index = static_cast<size_t>(lx) +
-                                                 static_cast<size_t>(ly) * size_x +
-                                                 static_cast<size_t>(lz) * size_x * size_y;
-                            chunk->sdf_data[index] = -1.0f;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    for (std::size_t i = 0; i < count; ++i)
+        if (generated_slab[i])
+            stamp_column_structures(cached.structures, *const_cast<Chunk*>(slabs[i].get()));
     std::array<const Chunk*, Layers::kSlabBudget> sources;
     for (std::size_t i = 0; i < count; ++i)
         sources[i] = slabs[i].get();
@@ -9750,51 +10387,10 @@ bool SHIELD_WorldSystem::build_generated_collision_layers(
             sources[i] = &chunk;
         }
 
-        if (m_structures_enabled && !m_structure_pools.empty()) {
-            const int min_x = base_x;
-            const int min_z = base_z;
-            for (const World::StructureTemplatePool& pool : m_structure_pools) {
-                if (!pool.ok())
-                    continue;
-                const int pad = std::max(0, pool.footprint_radius);
-                const std::vector<World::StructureSite> sites =
-                    World::SitesInArea(pool,
-                                       m_seed,
-                                       min_x - pad,
-                                       min_z - pad,
-                                       min_x + CHUNK_SIZE_X + pad + 1,
-                                       min_z + CHUNK_SIZE_Z + pad + 1);
-                for (const World::StructureSite& enumerated : sites) {
-                    const float surface =
-                        GetTerrainHeightAt(static_cast<float>(enumerated.origin.x),
-                                           static_cast<float>(enumerated.origin.z));
-                    if (surface < SEA_LEVEL)
-                        continue;
-                    World::StructureSite site = enumerated;
-                    site.origin.y = static_cast<int>(std::floor(surface));
-                    const auto voxels = AssembleSite(pool, site);
-                    for (std::size_t i = 0; i < slab_count; ++i) {
-                        if (!generated_slab[i])
-                            continue;
-                        Chunk& chunk = *local_chunks[i];
-                        const int min_y = chunk.get_coords().y * CHUNK_SIZE_Y;
-                        for (const World::StructureVoxel& voxel : voxels) {
-                            const int lx = voxel.position.x - min_x;
-                            const int ly = voxel.position.y - min_y;
-                            const int lz = voxel.position.z - min_z;
-                            if (lx < 0 || lx >= size_x || ly < 0 || ly >= size_y || lz < 0 ||
-                                lz >= size_z)
-                                continue;
-                            const std::size_t index =
-                                static_cast<std::size_t>(lx) +
-                                static_cast<std::size_t>(ly) * size_x +
-                                static_cast<std::size_t>(lz) * size_x * size_y;
-                            chunk.sdf_data[index] = -1.0f;
-                        }
-                    }
-                }
-            }
-        }
+        const auto structures = column_structures(chunk_x, chunk_z);
+        for (std::size_t i = 0; i < slab_count; ++i)
+            if (generated_slab[i])
+                stamp_column_structures(structures, *local_chunks[i]);
     }
 
     const bool built =
@@ -9809,11 +10405,26 @@ bool SHIELD_WorldSystem::build_generated_collision_layers(
 
 bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_system,
                                                         std::span<Luminumbra::Chunk* const> chunks,
-                                                        std::size_t* succeeded_count) {
+                                                        std::size_t* succeeded_count,
+                                                        const std::stop_token& stop) {
+    return refresh_chunk_collisions(
+               &physics_system, {chunks.begin(), chunks.end()}, succeeded_count, stop)
+        .run();
+}
+
+Core::Steps SHIELD_WorldSystem::refresh_chunk_collisions(PhysicsSystem* physics,
+                                                         std::vector<Luminumbra::Chunk*> chunks,
+                                                         std::size_t* succeeded_count,
+                                                         std::stop_token stop) {
+    auto& physics_system = *physics;
+    if (stop.stop_requested())
+        co_return false;
     if (chunks.size() <= 1u || !m_job_system || physics_system.simulation_collisions_enabled() ||
         !physics_system.has_body_interface()) {
         bool all_ok = true;
         for (Luminumbra::Chunk* chunk : chunks) {
+            if (stop.stop_requested())
+                co_return false;
             if (replace_chunk_collision(physics_system, *chunk)) {
                 if (succeeded_count)
                     ++(*succeeded_count);
@@ -9821,7 +10432,7 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
                 all_ok = false;
             }
         }
-        return all_ok;
+        co_return all_ok;
     }
 
     using Layers = ::luminumbra::body::TerrainLayers;
@@ -9842,13 +10453,17 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
         bool heights_are_generated = false;
         bool layers_ok = true;
         JPH::ShapeSettings::ShapeResult shape_result;
+        JPH::RefConst<JPH::Shape> ground;
     };
 
     bool all_ok = true;
     std::vector<BatchItem> items;
     std::vector<Luminumbra::Job> jobs;
     for (std::size_t offset = 0; offset < chunks.size(); offset += kMaxSubBatch) {
-        const auto sub = chunks.subspan(offset, std::min(kMaxSubBatch, chunks.size() - offset));
+        if (stop.stop_requested())
+            co_return false;
+        const auto sub = std::span<Luminumbra::Chunk* const>(chunks).subspan(
+            offset, std::min(kMaxSubBatch, chunks.size() - offset));
         items.clear();
         items.resize(sub.size());
         jobs.clear();
@@ -9901,7 +10516,8 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
                 std::ranges::equal(cached->layer_heights, item.column.heights)) {
                 item.column.layers = cached->layers;
                 item.needs_layers = false;
-            } else if (!m_params.caves_enabled && (!cached || !cached->sdf)) {
+            } else if (const auto structures = column_structures(cc.x, cc.z);
+                       !m_params.caves_enabled && (!cached || !cached->sdf) && structures.empty()) {
                 item.column.layers.reset();
                 item.needs_layers = false;
             } else {
@@ -9910,7 +10526,7 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
                 const auto slab_of = [](float h) {
                     return static_cast<i32>(std::floor(h / CHUNK_SIZE_Y));
                 };
-                const i32 last = slab_of(*high);
+                const i32 last = std::max(slab_of(*high), structure_top_slab(structures));
                 const i32 first = std::max({Chunk::kPackedMinY,
                                             slab_of(*low) - 4,
                                             last + 1 - static_cast<i32>(Layers::kSlabBudget)});
@@ -9963,7 +10579,7 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
                     if (!item.layers_ok)
                         return;
                 }
-                item.shape_result = PhysicsSystem::build_terrain_shape(item.column);
+                item.shape_result = PhysicsSystem::build_terrain_shape(item.column, &item.ground);
             });
         }
 
@@ -9971,8 +10587,14 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
         // construct Jolt shapes in parallel.
         if (!jobs.empty()) {
             const JobHandle handle = m_job_system->dispatch_batch(jobs, JobPriority::High);
-            m_job_system->wait(handle);
+            const JobsGuard running{*m_job_system, handle};
+            co_yield Core::Steps::Jobs{[&handle] { return !has_active_job(handle); },
+                                       [&] {
+                                           m_job_system->wait(handle);
+                                       }};
         }
+        if (stop.stop_requested())
+            co_return false;
 
         // Main thread in exact input order: update layer cache and publish
         // Jolt bodies so BodyID allocation order stays identical to serial builds.
@@ -10016,8 +10638,11 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
                 all_ok = false;
                 continue;
             }
-            if (physics_system.publish_chunk_collision(
-                    *item.chunk, item.shape_result.Get(), true)) {
+            if (physics_system.publish_chunk_collision(*item.chunk,
+                                                       item.shape_result.Get(),
+                                                       true,
+                                                       std::move(item.ground),
+                                                       std::move(item.column.rocks))) {
                 item.chunk->has_collision.store(true, std::memory_order_release);
                 if (succeeded_count)
                     ++(*succeeded_count);
@@ -10026,7 +10651,7 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
             }
         }
     }
-    return all_ok;
+    co_return all_ok;
 }
 
 bool SHIELD_WorldSystem::sample_simulation_collision(
@@ -10087,6 +10712,7 @@ bool SHIELD_WorldSystem::sample_simulation_collision(
         cached.sdf = false;
         cached.projected = false;
         cached.layers_ready = false;
+        cached.structures_ready = false;
         cached.layers.reset();
         cached.x = chunk_x;
         cached.z = chunk_z;
@@ -10304,7 +10930,30 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::inspect_water_column(const IVec3& coo
     } else if (chunk && (m_admitted_water_columns.contains(id) || chunk->needs_authority())) {
         return chunk;
     }
-    auto committed = read_committed_chunk(coords);
+    std::shared_ptr<Chunk> committed;
+    if (!JobSystem::is_worker_thread()) {
+        committed = read_committed_chunk(coords);
+    } else if (m_durable_chunks.contains(id)) {
+        // Regional admission can hold live save ownership while every I/O worker
+        // in the world's pool waits for it. Load on the calling worker instead.
+        try {
+            if (!m_durable_chunk_loader) {
+                throw std::runtime_error("durable chunk loader unavailable");
+            }
+            committed = m_durable_chunk_loader(coords);
+            // Match read_committed_chunk for the Y=0 column checked above.
+            if (!committed || committed->get_id() != id || committed->get_coords() != coords ||
+                (committed->sdf_data.empty() && committed->heightmap_data.empty() &&
+                 !(committed->has_water_authority() &&
+                   Persistence::HasValidWaterColumnState(*committed)))) {
+                throw std::runtime_error(
+                    "expected durable chunk is missing, empty or has wrong identity");
+            }
+        } catch (const std::exception& error) {
+            record_durable_read_failure(error.what());
+            return nullptr;
+        }
+    }
     // The loader has completed and its populated storage belongs to the owner.
     // Match streamed adoption: saved generation output must not remain Loading.
     if (committed && committed->get_state() == ChunkState::Loading) {
@@ -10621,8 +11270,8 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::read_committed_chunk(const IVec3& coo
         if (!m_durable_chunk_loader)
             throw std::runtime_error("durable chunk loader unavailable");
         std::shared_ptr<Chunk> chunk;
-        // Admission and fault publication stay on the owner. Loading and derived
-        // preparation share one worker; waiting keeps restoration ahead of simulation edits.
+        // Admission and fault reporting stay on the owner. The worker finishes
+        // loading and any seed preparation before simulation can edit the chunk.
         RunWorkerBoundary(m_job_system, "committed-chunk-read", [&] {
             chunk = m_durable_chunk_loader(coords);
             if (!chunk || chunk->get_id() != Chunk::calculate_id(coords) ||
@@ -10638,16 +11287,21 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::read_committed_chunk(const IVec3& coo
                 chunk->stage_water_seed_inputs({});
                 const auto scope = acquire_worldgen_sample_scope();
                 if (const auto inputs = request_water_seed_inputs(*chunk)) {
-                    ComputeHighWaterSeedInputs(*inputs, coords, *this);
+                    ComputeHighWaterSeedColumn(*inputs, coords, WaterSeedSite::DurableLoad);
                 }
             }
         });
         return chunk;
     } catch (const std::exception& error) {
-        m_durable_read_failed = true;
-        if (m_durable_chunk_fault)
-            m_durable_chunk_fault(error.what());
+        record_durable_read_failure(error.what());
         return nullptr;
+    }
+}
+
+void SHIELD_WorldSystem::record_durable_read_failure(const char* message) const {
+    m_durable_read_failed = true;
+    if (m_durable_chunk_fault) {
+        m_durable_chunk_fault(message);
     }
 }
 
@@ -11046,9 +11700,7 @@ bool SHIELD_WorldSystem::restore_authoritative_chunk(const IVec3& coords) {
         migrate_restored_water_column(chunk);
         ++m_dirty_generation;
     } catch (const std::exception& error) {
-        m_durable_read_failed = true;
-        if (m_durable_chunk_fault)
-            m_durable_chunk_fault(error.what());
+        record_durable_read_failure(error.what());
     }
     return true;
 }

@@ -19,6 +19,7 @@
 // whenever no avatars are present.
 
 #include "../../../include/luminumbra/core/Types.h"
+#include "../body/BodyOwners.h"
 #include "../ecs/EntitySnapshot.h"
 #include "../net/ReplicationProtocol.h"
 #include "../net/SessionJoinProtocol.h"
@@ -35,12 +36,8 @@
 #include <vector>
 
 namespace luminumbra::body {
-class BodyRegistry;
 struct BodyStepResult;
 } // namespace luminumbra::body
-namespace Luminumbra::Systems {
-class PhysicsSystem;
-}
 namespace Luminumbra::Replay {
 struct BodyReplayBoot;
 }
@@ -85,32 +82,53 @@ std::vector<Net::ReplEntityState> BuildAvatarReplStates(const std::vector<Player
 // network_id for a stable snapshot.
 std::vector<Net::ReplEntityState> BuildEntityReplStates(const entt::registry& registry);
 
-// Position and facing for a SessionEvent. Decoding refuses anything but finite values.
-std::vector<std::uint8_t> EncodeAvatarSpawn(const PlayerAvatar& avatar);
-bool DecodeAvatarSpawn(std::span<const std::uint8_t> bytes, PlayerAvatar& avatar);
+// The spawn data of an Activate event: which body a new player gets, where it stands and
+// with which input epochs it starts.
+struct SessionSpawn {
+    luminumbra::body::BodyKey body;
+    Vec3 anchor{0.0f}; // standing eye height
+    std::uint32_t session_epoch = 1;
+    std::uint32_t control_epoch = 1;
+    // The character the player begins as, see Net::kMaxCharacterBytes. Empty is the default.
+    // The host has already checked it against what the game knows. This layer only keeps it.
+    std::string character = {};
+};
+std::vector<std::uint8_t> EncodeSessionSpawn(const SessionSpawn& spawn);
+// Refuses positions that are not finite, and a key or epoch that no body can have.
+bool DecodeSessionSpawn(std::span<const std::uint8_t> bytes, SessionSpawn& spawn);
 
-// Which session player controls which avatar. The host and every joined world apply the
-// same tick records to it. player_id is the avatar's controller slot and changes when an
-// earlier player departs. The session player id never changes and is never used again.
+// The body that a player gets when it joins. Player ids are never used again.
+luminumbra::body::BodyKey SessionBodyKey(std::uint64_t player);
+
+// Which session player controls which avatar and body. The host and every joined world
+// apply the same tick records to it. The avatar index is a place in the avatar list and
+// changes when an earlier player departs. The player id and the body key never change, so a
+// player that returns finds its own body.
 class SessionRoster {
 public:
-    static constexpr std::uint32_t kStateVersion = 1;
-    static constexpr std::size_t kMaxStateBytes = 4 + Net::kMaxSessionPlayers * 17;
+    static constexpr std::uint32_t kStateVersion = 2;
+    static constexpr std::size_t kMaxStateBytes = 4 + Net::kMaxSessionPlayers * 45;
     struct Entry {
         std::uint64_t player = 0;
         std::uint32_t avatar = 0;
         std::uint32_t epoch = 0;
         bool suspended = false;
+        luminumbra::body::BodyKey body;
+        // The character of the player, see SessionSpawn. It stays with the player for good.
+        std::string character = {};
     };
 
     // Names the player of an avatar that exists already. Call it before the first tick.
-    [[nodiscard]] bool Adopt(std::uint64_t player, std::uint32_t avatar);
-    // Applies the events of one record between two ticks. Departures come first, so the
-    // slots stay dense and a checkpoint can follow at any boundary. Refuses an event that
-    // does not fit without changing anything. avatars must hold every controller.
-    [[nodiscard]] bool Apply(const Net::SessionTickRecord& record,
-                             std::vector<PlayerAvatar>& avatars,
-                             Systems::PhysicsSystem& physics);
+    [[nodiscard]] bool Adopt(std::uint64_t player,
+                             std::uint32_t avatar,
+                             const luminumbra::body::BodyKey& body,
+                             std::string character = {});
+    // Works out what the events of one record mean: the bodies to change and the roster that
+    // is right once they have changed. The avatar indices stay dense and the surviving ones
+    // keep their order. Refuses an event that does not fit. Changes nothing itself.
+    [[nodiscard]] bool Plan(const Net::SessionTickRecord& record,
+                            luminumbra::body::BodyOwnerChange& change,
+                            SessionRoster& next) const;
     [[nodiscard]] const Entry* Find(std::uint64_t player) const;
     [[nodiscard]] const std::vector<Entry>& entries() const {
         return m_entries;

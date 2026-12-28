@@ -3,6 +3,11 @@
   "edges": [
     [
       "headers",
+      "src/luminumbra_client/app/ActiveSession.h",
+      "src/luminumbra_common/world/GameSession.h"
+    ],
+    [
+      "headers",
       "src/luminumbra_client/app/SessionExit.h",
       "src/luminumbra_common/world/GameSession.h"
     ],
@@ -178,21 +183,6 @@
     ],
     [
       "luminumbra_client",
-      "src/luminumbra_client/app/PlantVisuals.cpp",
-      "src/luminumbra_client/app/ProcgenPalettes.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/PlantVisuals.cpp",
-      "src/luminumbra_common/components/GrazeableComponent.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/PlantVisuals.cpp",
-      "src/luminumbra_common/systems/PlantProcgen.h"
-    ],
-    [
-      "luminumbra_client",
       "src/luminumbra_client/app/RuntimeStateRecorder.cpp",
       "src/luminumbra_common/world/GameSession.h"
     ],
@@ -208,8 +198,18 @@
     ],
     [
       "luminumbra_client",
-      "src/luminumbra_common/foliage/SpeciesRegistry.h",
-      "src/luminumbra_common/components/PlantComponents.h"
+      "src/luminumbra_server/ServerWorldRunner.h",
+      "src/luminumbra_common/world/GameSession.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_server/ServerWorldRunner.h",
+      "src/luminumbra_common/world/PlayerAvatar.h"
+    ],
+    [
+      "luminumbra_client_main",
+      "src/luminumbra_client/app/ActiveSession.h",
+      "src/luminumbra_common/world/GameSession.h"
     ],
     [
       "luminumbra_client_main",
@@ -234,12 +234,12 @@
     [
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_client/app/FarmSpeciesCache.h"
+      "src/luminumbra_client/app/GameAssets.h"
     ],
     [
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_client/app/GameAssets.h"
+      "src/luminumbra_client/app/HudGameState.h"
     ],
     [
       "luminumbra_client_main",
@@ -270,11 +270,6 @@
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
       "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_common/ai/EcologyTuningConfig.h"
     ],
     [
       "luminumbra_client_main",
@@ -339,22 +334,12 @@
     [
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/main_client.cpp",
       "src/luminumbra_common/systems/FarmingSystem.h"
     ],
     [
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
       "src/luminumbra_common/systems/PlantGrowthSystem.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_common/systems/PlantProcgen.h"
     ],
     [
       "luminumbra_client_main",
@@ -390,6 +375,11 @@
       "luminumbra_client_main",
       "src/luminumbra_common/ai/SimTuningConfig.h",
       "src/luminumbra_common/systems/PollinationSystem.h"
+    ],
+    [
+      "luminumbra_client_qa",
+      "src/luminumbra_client/app/ActiveSession.h",
+      "src/luminumbra_common/world/GameSession.h"
     ],
     [
       "luminumbra_client_qa",
@@ -503,61 +493,6 @@
     ],
     [
       "luminumbra_server_app",
-      "src/luminumbra_server/BalancedBodies.cpp",
-      "src/luminumbra_common/game/BipedRoster.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/ServerWorldRunner.cpp",
-      "src/luminumbra_common/ai/EcologyHash.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/ServerWorldRunner.cpp",
-      "src/luminumbra_common/components/AlarmComponents.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/ServerWorldRunner.cpp",
-      "src/luminumbra_common/components/CreatureComponents.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/ServerWorldRunner.cpp",
-      "src/luminumbra_common/components/DecayComponents.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/ServerWorldRunner.cpp",
-      "src/luminumbra_common/components/MigratoryComponents.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/ServerWorldRunner.cpp",
-      "src/luminumbra_common/components/MortalComponents.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/ServerWorldRunner.cpp",
-      "src/luminumbra_common/components/PackHunterComponents.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/ServerWorldRunner.cpp",
-      "src/luminumbra_common/components/TerritoryComponents.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/ServerWorldRunner.cpp",
-      "src/luminumbra_common/game/BipedRoster.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/ServerWorldRunner.cpp",
-      "src/luminumbra_common/systems/FarmingSystem.h"
-    ],
-    [
-      "luminumbra_server_app",
       "src/luminumbra_server/ServerWorldRunner.h",
       "src/luminumbra_common/world/GameSession.h"
     ],
@@ -565,11 +500,6 @@
       "luminumbra_server_app",
       "src/luminumbra_server/ServerWorldRunner.h",
       "src/luminumbra_common/world/PlayerAvatar.h"
-    ],
-    [
-      "luminumbra_server_app",
-      "src/luminumbra_server/ServerWorldSession.cpp",
-      "src/luminumbra_common/game/SessionWorld.h"
     ],
     [
       "luminumbra_server_app",
@@ -590,6 +520,76 @@
       "luminumbra_server_app",
       "src/luminumbra_server/modes/PopulatedContinuation.cpp",
       "src/luminumbra_common/world/GameSession.h"
+    ],
+    [
+      "luminumbra_session_world",
+      "src/luminumbra_server/BalancedBodies.cpp",
+      "src/luminumbra_common/game/BipedRoster.h"
+    ],
+    [
+      "luminumbra_session_world",
+      "src/luminumbra_server/ServerWorldRunner.cpp",
+      "src/luminumbra_common/ai/EcologyHash.h"
+    ],
+    [
+      "luminumbra_session_world",
+      "src/luminumbra_server/ServerWorldRunner.cpp",
+      "src/luminumbra_common/components/AlarmComponents.h"
+    ],
+    [
+      "luminumbra_session_world",
+      "src/luminumbra_server/ServerWorldRunner.cpp",
+      "src/luminumbra_common/components/CreatureComponents.h"
+    ],
+    [
+      "luminumbra_session_world",
+      "src/luminumbra_server/ServerWorldRunner.cpp",
+      "src/luminumbra_common/components/DecayComponents.h"
+    ],
+    [
+      "luminumbra_session_world",
+      "src/luminumbra_server/ServerWorldRunner.cpp",
+      "src/luminumbra_common/components/MigratoryComponents.h"
+    ],
+    [
+      "luminumbra_session_world",
+      "src/luminumbra_server/ServerWorldRunner.cpp",
+      "src/luminumbra_common/components/MortalComponents.h"
+    ],
+    [
+      "luminumbra_session_world",
+      "src/luminumbra_server/ServerWorldRunner.cpp",
+      "src/luminumbra_common/components/PackHunterComponents.h"
+    ],
+    [
+      "luminumbra_session_world",
+      "src/luminumbra_server/ServerWorldRunner.cpp",
+      "src/luminumbra_common/components/TerritoryComponents.h"
+    ],
+    [
+      "luminumbra_session_world",
+      "src/luminumbra_server/ServerWorldRunner.cpp",
+      "src/luminumbra_common/game/BipedRoster.h"
+    ],
+    [
+      "luminumbra_session_world",
+      "src/luminumbra_server/ServerWorldRunner.cpp",
+      "src/luminumbra_common/systems/FarmingSystem.h"
+    ],
+    [
+      "luminumbra_session_world",
+      "src/luminumbra_server/ServerWorldRunner.h",
+      "src/luminumbra_common/world/GameSession.h"
+    ],
+    [
+      "luminumbra_session_world",
+      "src/luminumbra_server/ServerWorldRunner.h",
+      "src/luminumbra_common/world/PlayerAvatar.h"
+    ],
+    [
+      "luminumbra_session_world",
+      "src/luminumbra_server/ServerWorldSession.cpp",
+      "src/luminumbra_common/game/SessionWorld.h"
     ]
   ]
 }

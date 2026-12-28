@@ -12,6 +12,8 @@
 namespace luminumbra::game::detail {
 // JSON's default object parser discards duplicate keys. Keep that refusal explicit.
 inline nlohmann::json ParseUniqueKeys(std::string_view bytes) {
+    if (bytes.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("raw NUL in JSON input");
     // Bound container nesting to the shared 64-level limit before constructing
     // values that dump() and destruction visit recursively. The caller caps bytes.
     if (!Luminumbra::Persistence::SavedInputLimits::JsonDepthAllowed(bytes))

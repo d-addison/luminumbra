@@ -164,6 +164,12 @@ TEST(BodyAQualification, CourseFeelMatrix) {
                 EXPECT_EQ(course.state(key).velocity_mm_s[2],
                           Accelerated(ref->sprint, tick, ref->accel));
                 EXPECT_EQ(strike.melee.phase, ExpectedPhase(pair, tick));
+                // The body on the course swings by itself, by the scheme the game ships.
+                if (pair.scheme == Directional) {
+                    MeleeState own;
+                    ASSERT_TRUE(ReadMelee(*course.policy->profile, course.state(key), own));
+                    EXPECT_EQ(own.phase, ExpectedPhase(pair, tick));
+                }
                 ++samples;
             }
             if (HasFailure())

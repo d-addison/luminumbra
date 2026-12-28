@@ -30,6 +30,7 @@
 #include "RegionalCadenceWorkload.h"
 #include "ServerStageTelemetry.h"
 #include "TerrainEditRoster.h"
+#include "luminumbra_common/HashCheckpoint.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/net/ReplicationEndpoint.h"
@@ -41,6 +42,7 @@
 #include "luminumbra_common/world/AuthorityBootDescriptor.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/PlayerAvatar.h"
+#include "luminumbra_common/world/PropKinds.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 
 namespace luminumbra::game {
@@ -50,6 +52,15 @@ struct BipedPolicy;
 namespace Luminumbra::Replay {
 struct ReplayHeader;
 }
+
+namespace Luminumbra::world {
+struct SessionAction;
+struct SessionGuard;
+struct SessionDeed;
+struct SessionHands;
+struct SessionRecord;
+struct ThrownItem;
+} // namespace Luminumbra::world
 
 namespace Luminumbra::Server {
 
@@ -127,6 +138,8 @@ private:
 struct ServerWorldRunnerConfig {
     // Runtime root with trailing separator (GameSession concatenates paths).
     std::string root_path;
+    // Holds worlds/saves. Empty means the default of the build.
+    std::filesystem::path save_root;
     // A folder of script packages. Empty means none.
     std::string packages_path;
     std::optional<luminumbra::core::SystemConfig> systems_config_override;
@@ -226,13 +239,21 @@ struct ServerWorldRunnerConfig {
     // takes effect for the fresh world Boot() creates. A loaded ledger must match an explicit
     // override; empty restores persisted settings, or defaults when no ledger exists.
     std::optional<Luminumbra::world::RegionSchedulerConfig> region_scheduler;
+    // Sessions that players can join use the Balanced plan when this is empty, and refuse a
+    // plan without exact bodies of the common controller.
     std::optional<ServerBodyPlan> body_plan;
     // Hosts a session that players can join while the world runs. The roster of a saved
     // world is cut to avatar_count: guests of an earlier host process have no membership.
     // Needs active regions. Unset, no session class is created.
     std::optional<Net::SessionJoinLimits> session_host;
+    // The race of the host's own avatars, a startable id of data/common/game/races.json. Empty
+    // or unknown gives the first startable race, or none where there is no table.
+    std::string host_character;
     // Boot only prepares an isolated world that RestoreSession replaces with the host's.
     bool joins_session = false;
+    // What the players of a session can plant. Empty means the bundled species. The host and
+    // every joining process need the same files.
+    std::filesystem::path species_directory;
     // Runs before any tick or restore, so that game state travels with a checkpoint. The
     // host and every joining process need the same modules. False refuses the boot.
     std::function<bool(world::GameSession&)> register_modules;
@@ -384,8 +405,30 @@ public:
     [[nodiscard]] SessionCheckpointTrace SessionCheckpointReport() const;
     // Host: called with the hash of every tick that joined worlds verify. Set it after Boot.
     std::function<void(std::uint64_t tick, std::uint64_t hash)> on_session_hash;
-    // Joining side: the input of its player for one tick.
-    [[nodiscard]] static std::vector<std::uint8_t> EncodeSessionMove(float x, float z);
+    // For the joining side: the body of this player, its walk in -1..1, and the input that
+    // carries its newest commands. Null or empty when there is none.
+    [[nodiscard]] const luminumbra::body::BodyEntry* SessionBody(std::uint64_t player) const;
+    [[nodiscard]] static luminumbra::body::PollInput
+    SessionWalk(const luminumbra::body::BodyState& state, float x, float z);
+    [[nodiscard]] static std::vector<std::uint8_t>
+    EncodeSessionInput(std::span<const luminumbra::body::BodyIntentV1> commands);
+    // The same with an action in front.
+    [[nodiscard]] static std::vector<std::uint8_t>
+    EncodeSessionInput(const world::SessionAction& action,
+                       std::span<const luminumbra::body::BodyIntentV1> commands);
+    // The same for a guarded action, which takes more of the input and leaves less for the
+    // body commands next to it. Empty when the kind may not travel with this guard.
+    [[nodiscard]] static std::vector<std::uint8_t>
+    EncodeSessionInput(const world::SessionAction& action,
+                       const world::SessionGuard& guard,
+                       std::span<const luminumbra::body::BodyIntentV1> commands);
+    // What the player carries and how its last action ended. Null before its first action.
+    [[nodiscard]] const world::SessionHands* SessionActionState(std::uint64_t player) const;
+    // The race a session player was given, the same in every world of the session. Empty for
+    // an unknown player or a world without session players.
+    [[nodiscard]] std::string SessionCharacter(std::uint64_t player) const;
+    // What all players did in the newest tick.
+    [[nodiscard]] std::span<const world::SessionDeed> SessionDeeds() const;
     // Joining side: continues the host's world from its checkpoint. After false the runner
     // is of no more use. scratch_parent must exist.
     [[nodiscard]] bool RestoreSession(std::string_view checkpoint,
@@ -468,6 +511,12 @@ public:
                                       Persistence::WorldStreamingStateSubHashes& out_sub,
                                       ServerTickTiming* timing = nullptr);
 
+    // What a lockstep peer exchanges at a checkpoint: the composite hash and every section,
+    // including the avatars and bodies. The composite from ComputeWorldHash() alone leaves
+    // the player state out, so a peer that only compared it could not see that state diverge.
+    // Throws as ComputeWorldHashAndSubHashes does.
+    void CaptureLockstepHashes(std::uint64_t tick, HashCheckpoint& out);
+
     //  heavy oracle support: persists the COMPLETE in-memory streamed-
     // chunk snapshot via WorldSaveService::save_world, regardless of the voxel
     // dirty flags used by GameSession::SaveWorldState. Used so a freshly loaded
@@ -508,7 +557,6 @@ public:
     world::GameSession* Session() {
         return m_session.get();
     }
-
     //  the deterministic player avatars spawned at boot (empty when
     // avatar_count == 0). Read-only view for tests/telemetry.
     const std::vector<World::PlayerAvatar>& Avatars() const {
@@ -601,6 +649,13 @@ private:
     bool PrepareSession();
     bool LoadPackages();
     bool OpenHostSession();
+    // Reads who played in the saved world. `usable` stays false when there is nobody to take
+    // up. False, with the reason in m_bootError, for a damaged record or host secret.
+    bool OpenSessionRecord(std::optional<Net::SessionCredential>& secret,
+                           world::SessionRecord& record,
+                           bool& usable);
+    // Names the owner of every body again, after players came or went.
+    void SyncSessionOwners();
     // Ends hosting before m_session goes.
     void StopHostSession();
     [[nodiscard]] bool HostsSession() const;
@@ -637,6 +692,7 @@ private:
     std::shared_ptr<SessionParts> m_parts;
     // m_session calls into the packages until it is destroyed.
     world::ScriptPackages m_packages;
+    World::PropKinds m_propKinds;
     std::unique_ptr<world::GameSession> m_session;
     const Net::SessionTickRecord* m_sessionRecord = nullptr;
     bool m_sessionRecordApplied = false;

@@ -1,4 +1,5 @@
 #include "FarFrozenObservation.h"
+#include "systems/FarDensityJobs.h"
 #include "systems/FarDensityRow.h"
 #include "world/FarEditedBake.h"
 #include "world/FarTierTable.h"
@@ -160,6 +161,9 @@ void Fingerprint(std::uint64_t& hash, std::uint64_t value) {
         value >>= 8;
     }
 }
+std::uint32_t Bits(float value) {
+    return std::bit_cast<std::uint32_t>(value);
+}
 bool Before(const FarFrozenRegion& a, const FarFrozenRegion& b) {
     return std::tie(a.tier,
                     a.support.min.z,
@@ -178,12 +182,7 @@ bool Before(const FarFrozenRegion& a, const FarFrozenRegion& b) {
 } // namespace
 
 bool FarFrozenCaptureWork::ChargeHeight() {
-    if (!CheckDeadline() || counts_.height >= limits_.height ||
-        (transaction_ && !transaction_->ChargeHeight())) {
-        return false;
-    }
-    ++counts_.height;
-    return true;
+    return CheckDeadline() && Charge(&Counts::height, 1);
 }
 std::uint64_t FarFrozenCaptureWork::RemainingDensity() const {
     const auto available = limits_.density - counts_.density;
@@ -193,28 +192,32 @@ bool FarFrozenCaptureWork::ChargeDensity() {
     return ChargeDensity(1);
 }
 bool FarFrozenCaptureWork::ChargeDensity(std::uint64_t count) {
-    if (!CheckDeadline() || !count || count > limits_.density - counts_.density ||
-        (transaction_ && !transaction_->ChargeDensity(count))) {
-        return false;
-    }
-    counts_.density += count;
-    return true;
+    return CheckDeadline() && Charge(&Counts::density, count);
 }
 bool FarFrozenCaptureWork::ChargeWater() {
-    if (!CheckDeadline() || counts_.water >= limits_.water ||
-        (transaction_ && !transaction_->ChargeWater())) {
+    return CheckDeadline() && Charge(&Counts::water, 1);
+}
+// The caller has just checked every deadline of the whole transaction chain.
+bool FarFrozenCaptureWork::Charge(std::uint64_t Counts::*kind, std::uint64_t count) {
+    if (!count || count > limits_.*kind - counts_.*kind ||
+        (transaction_ && !transaction_->Charge(kind, count))) {
         return false;
     }
-    ++counts_.water;
+    counts_.*kind += count;
     return true;
 }
 bool FarFrozenCaptureWork::CheckDeadline() {
+    FarFrozenCaptureDeadline::Reading look;
+    return CheckDeadline(look);
+}
+bool FarFrozenCaptureWork::CheckDeadline(FarFrozenCaptureDeadline::Reading& look) {
     source_changed_ = source_changed_ || (current_ && !current_(source_context_));
     if (source_changed_) {
         return false;
     }
-    const bool transaction_ok = !transaction_ || transaction_->CheckDeadline();
-    deadline_exceeded_ = deadline_exceeded_ || deadline_.expired() || source_deadline_.expired() ||
+    const bool transaction_ok = !transaction_ || transaction_->CheckDeadline(look);
+    deadline_exceeded_ = deadline_exceeded_ || deadline_.expired(look) ||
+                         source_deadline_.expired(look) ||
                          (transaction_ && transaction_->deadline_exceeded());
     return transaction_ok && !deadline_exceeded_ && !source_changed();
 }
@@ -249,7 +252,8 @@ FarFrozenObservation::FarFrozenObservation(CaptureToken,
                                            const FarFrozenCaptureSource& source)
     : pool_(std::move(pool))
     , lease_(*pool_)
-    , identity_(source.content_identity)
+    , identity_(0)
+    , base_identity_(source.content_identity)
     , pristine_identity_(source.pristine.field_identity)
     , durable_(source.durable)
     , use_(source.use)
@@ -274,7 +278,10 @@ CaptureFarFrozenObservation(std::span<const FarFrozenRegion> regions,
 
 void FarFrozenObservation::Capture::Cancel() {
     pristine_row_ = nullptr;
+    ahead_ = nullptr;
+    ahead_jobs_ = nullptr;
     image_.reset();
+    held_.reset();
     work_.reset();
     source_ = nullptr;
     regions_ = {};
@@ -304,11 +311,13 @@ void FarFrozenObservation::Capture::StartBorrowed(
 }
 void FarFrozenObservation::Capture::Start(const std::shared_ptr<const FarFrozenCaptureInput>& input,
                                           const FarFrozenCaptureLimits& limits,
-                                          const std::shared_ptr<FarVolumeMemoryPool>& pool) {
+                                          const std::shared_ptr<FarVolumeMemoryPool>& pool,
+                                          std::shared_ptr<const FarFrozenObservation> held) {
     Cancel();
     if (input) {
         StartBorrowed(input->regions, input->source, limits, pool);
         input_ = input;
+        held_ = std::move(held);
         work_.emplace(FarFrozenCaptureWork::Counts{limits.max_height_samples,
                                                    limits.max_density_samples,
                                                    limits.max_water_samples},
@@ -328,9 +337,11 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
         return result;
     }
     auto& work = *work_;
+    // The check after one step also serves the start of the next.
+    FarFrozenCaptureDeadline::Reading look;
     try {
         while (result.work < budget) {
-            if (input_ && limits_.ShouldYield())
+            if (input_ && result.work != 0 && limits_.ShouldYield(look))
                 break;
             if (input_ &&
                 (!input_->owner || !input_->current || !input_->current(input_->owner.get()))) {
@@ -339,16 +350,26 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
             }
             // Preserve synchronous preflight refusal precedence and allocation timing.
             if (phase_ != Phase::Source && phase_ != Phase::Validate && phase_ != Phase::Allocate &&
-                !work.CheckDeadline()) {
+                !work.CheckDeadline(look)) {
                 result.error = WorkError(work);
                 break;
             }
             const bool publish = phase_ == Phase::Publish;
-            std::uint64_t units = 1;
+            std::uint64_t units = 1, records = 0;
             const auto remaining = budget - result.work;
+            auto full_limit = remaining, record_limit = remaining;
+            if (limits_.frame_work) {
+                const auto& left = *limits_.frame_work;
+                full_limit = std::max<std::uint64_t>(1, std::min(remaining, left.full));
+                record_limit = std::max<std::uint64_t>(1, std::min(remaining, left.records));
+            }
             ++result.work;
-            result.error = Step(remaining, units);
+            look = {};
+            result.error = Step(full_limit, record_limit, units, records);
             result.work += units - 1;
+            result.records += records;
+            if (limits_.frame_work)
+                limits_.frame_work->Spend(units, records);
             if (result.error != Error::None) {
                 break;
             }
@@ -356,7 +377,7 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
                 result.error = Error::IdentityMismatch;
                 break;
             }
-            if (units > 1 && !work.CheckDeadline()) {
+            if (units > 1 && !work.CheckDeadline(look)) {
                 result.error = WorkError(work);
                 break;
             }
@@ -365,7 +386,10 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
                     result.error = WorkError(work);
                     break;
                 }
-                output = std::move(image_);
+                if (held_ && held_->identity_ == image_->identity_)
+                    output = std::move(held_);
+                else
+                    output = std::move(image_);
                 result.complete = true;
                 break;
             }
@@ -382,8 +406,10 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
     }
     return result;
 }
-FarFrozenCaptureError FarFrozenObservation::Capture::Step(std::uint64_t remaining,
-                                                          std::uint64_t& units) {
+FarFrozenCaptureError FarFrozenObservation::Capture::Step(std::uint64_t full_limit,
+                                                          std::uint64_t record_limit,
+                                                          std::uint64_t& units,
+                                                          std::uint64_t& records) {
     if (!work_) {
         return Error::InvalidSource;
     }
@@ -532,7 +558,8 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Step(std::uint64_t remainin
                 grid.water_bound = {
                     true, std::numeric_limits<float>::max(), std::numeric_limits<float>::lowest()};
             }
-            const auto error = density_phase_ ? Density(remaining, units) : Column();
+            const auto error =
+                density_phase_ ? Density(full_limit, record_limit, units, records) : Column();
             if (error != Error::None) {
                 return error;
             }
@@ -552,15 +579,18 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Step(std::uint64_t remainin
             }
             break;
         }
-        case Phase::Hash:
+        case Phase::Hash: {
+            const auto limit = std::min<std::uint64_t>(record_limit, 64);
             HashStep();
             // These records are already private immutable scalars. Keep the
             // original order and debit each record, including partial pumps.
-            while (pristine_row_ && units < remaining && units < 64 && phase_ == Phase::Hash) {
+            while (pristine_row_ && units < limit && phase_ == Phase::Hash) {
                 HashStep();
                 ++units;
             }
+            records = units;
             break;
+        }
         case Phase::Publish:
             break;
     }
@@ -631,8 +661,10 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Column() {
 
     return Error::None;
 }
-FarFrozenCaptureError FarFrozenObservation::Capture::Density(std::uint64_t remaining,
-                                                             std::uint64_t& units) {
+FarFrozenCaptureError FarFrozenObservation::Capture::Density(std::uint64_t full_limit,
+                                                             std::uint64_t record_limit,
+                                                             std::uint64_t& units,
+                                                             std::uint64_t& records) {
     if (!work_) {
         return Error::InvalidSource;
     }
@@ -651,16 +683,32 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Density(std::uint64_t remai
     if (pristine_row_) {
         // The validated producer has no terrain contributors for this tile.
         // Pristine and composed are identical, including the normal halo.
-        const auto count = std::min<std::uint64_t>(
-            {remaining, grid.side[0] - x, Systems::FarDensityRow::kBatch, work.RemainingDensity()});
-        if (!work.ChargeDensity(count))
-            return WorkError(work);
-        units = count;
-        const auto heights =
-            std::span(image_->heights_).subspan(grid.column_offset + z * grid.side[0] + x, count);
+        const auto available = std::min<std::uint64_t>(
+            {grid.side[0] - x, Systems::FarDensityRow::kBatch, work.RemainingDensity()});
+        if (!available)
+            return work.ChargeDensity(0) ? Error::WorkLimit : WorkError(work);
+        const auto max_take = std::min(record_limit, available);
+        const auto max_sample = std::min(full_limit, available);
         std::array<FarVolumeSample, Systems::FarDensityRow::kBatch> row;
-        auto batch = std::span(row).first(count);
-        pristine_row_->Sample(p, step, source_->pristine.caves, x, heights, batch);
+        auto batch = std::span(row).first(max_take);
+        using TakeResult = Systems::FarDensityJobs::TakeResult;
+        auto taken = TakeResult::NotReady;
+        if (ahead_ && ahead_->grid() == Systems::FarDensityGrid{
+                                            grid.origin, step, source_->pristine.caves, grid.side})
+            taken = ahead_jobs_->Take(*ahead_, x, y, z, batch, work);
+        if (taken == TakeResult::Refused)
+            return WorkError(work);
+        if (taken == TakeResult::Copied) {
+            records = max_take;
+        } else {
+            if (!work.ChargeDensity(max_sample))
+                return WorkError(work);
+            batch = std::span(row).first(max_sample);
+            const auto offset = grid.column_offset + z * grid.side[0] + x;
+            const auto heights = std::span(image_->heights_).subspan(offset, max_sample);
+            pristine_row_->Sample(p, step, source_->pristine.caves, x, heights, batch);
+        }
+        units = batch.size();
         if (!work.CheckDeadline())
             return WorkError(work);
         for (const auto& value : batch) {
@@ -703,9 +751,22 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Density(std::uint64_t remai
     return Error::None;
 }
 void FarFrozenObservation::Capture::HashStep() {
+    // Compare the very same scalars that enter the fingerprint, including
+    // signed zero but excluding any padding in the sample structs.
+    const auto fold = [this](auto read) {
+        const auto fields = read(*image_, cursor_);
+        if (held_ && fields != read(*held_, cursor_))
+            held_.reset();
+        for (const auto value : fields)
+            Fingerprint(fingerprint_, value);
+    };
     switch (hash_phase_) {
         case 0:
-            Fingerprint(fingerprint_, image_->identity_);
+            // Check every length before indexing the candidate. Once a record
+            // differs, finish the fingerprint without any more candidate reads.
+            if (held_ && !image_->SameReuseHeader(*held_))
+                held_.reset();
+            Fingerprint(fingerprint_, image_->base_identity_);
             Fingerprint(fingerprint_, image_->pristine_identity_);
             Fingerprint(fingerprint_, static_cast<std::uint8_t>(image_->caves_));
             Fingerprint(fingerprint_, static_cast<std::uint8_t>(image_->numeric_));
@@ -715,6 +776,8 @@ void FarFrozenObservation::Capture::HashStep() {
             break;
         case 1: {
             const auto& grid = image_->grids_[cursor_];
+            if (held_ && grid != held_->grids_[cursor_])
+                held_.reset();
             Fingerprint(fingerprint_, grid.region.tier);
             for (const auto p : {grid.region.support.min, grid.region.support.max}) {
                 for (const auto axis : Axes(p)) {
@@ -728,34 +791,55 @@ void FarFrozenObservation::Capture::HashStep() {
             break;
         }
         case 2:
-            Fingerprint(fingerprint_, std::bit_cast<std::uint32_t>(image_->heights_[cursor_]));
+            fold([](const FarFrozenObservation& image, std::size_t i) {
+                return std::array{Bits(image.heights_[i])};
+            });
             if (++cursor_ == image_->heights_.size()) {
                 cursor_ = 0;
                 ++hash_phase_;
             }
             break;
         case 3:
-        case 4: {
-            const auto sample = (hash_phase_ == 3 ? image_->pristine_ : image_->composed_)[cursor_];
-            Fingerprint(fingerprint_, std::bit_cast<std::uint32_t>(sample.density));
-            Fingerprint(fingerprint_, sample.material);
+        case 4:
+            fold([this](const FarFrozenObservation& image, std::size_t i) {
+                const auto& sample = (hash_phase_ == 3 ? image.pristine_ : image.composed_)[i];
+                return std::array<std::uint32_t, 2>{Bits(sample.density), sample.material};
+            });
             if (++cursor_ == image_->pristine_.size()) {
                 cursor_ = 0;
                 ++hash_phase_;
             }
             break;
-        }
-        default: {
-            const auto water = image_->water_[cursor_];
-            Fingerprint(fingerprint_, water.wet);
-            Fingerprint(fingerprint_, std::bit_cast<std::uint32_t>(water.surface_height));
+        default:
+            fold([](const FarFrozenObservation& image, std::size_t i) {
+                const auto& water = image.water_[i];
+                return std::array<std::uint32_t, 2>{water.wet, Bits(water.surface_height)};
+            });
             if (++cursor_ == image_->water_.size()) {
-                image_->identity_ = fingerprint_;
+                image_->identity_ =
+                    source_->force_content_identity_for_testing.value_or(fingerprint_);
                 phase_ = Phase::Publish;
             }
             break;
-        }
     }
+}
+
+bool FarFrozenObservation::SameReuseHeader(const FarFrozenObservation& other) const noexcept {
+    return base_identity_ == other.base_identity_ &&
+           pristine_identity_ == other.pristine_identity_ &&
+           durable_.generation == other.durable_.generation &&
+           durable_.state == other.durable_.state && use_ == other.use_ && caves_ == other.caves_ &&
+           numeric_ == other.numeric_ && pool_.get() == other.pool_.get() &&
+           lease_.bytes() == other.lease_.bytes() && grids_.size() == other.grids_.size() &&
+           heights_.size() == other.heights_.size() && pristine_.size() == other.pristine_.size() &&
+           composed_.size() == other.composed_.size() && water_.size() == other.water_.size();
+}
+
+bool FarFrozenObservation::Grid::operator==(const Grid& other) const noexcept {
+    return region.tier == other.region.tier && region.support.min == other.region.support.min &&
+           region.support.max == other.region.support.max && origin == other.origin &&
+           side == other.side && column_offset == other.column_offset &&
+           sample_offset == other.sample_offset && water_bound == other.water_bound;
 }
 
 std::optional<FarFrozenRegion> FarFrozenObservation::Region(std::size_t region) const {

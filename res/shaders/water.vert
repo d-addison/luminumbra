@@ -7,6 +7,7 @@ layout (location = 1) in vec3 a_normal;
 uniform mat4 u_model;
 uniform mat4 u_view;
 uniform mat4 u_projection;
+uniform vec3 u_camera_pos;
 uniform float u_time; // shared with the fragment stage (set once on the program)
 
 // Outputs for the fragment shader
@@ -16,35 +17,15 @@ out VS_OUT {
     float body; // 1 on open water, falling to 0 on a film too thin to stand
 } vs_out;
 
-// ===========================================================================
-//  #3: gentle Gerstner SWELLS.
-//
-// The water surface was a perfectly flat per-chunk mesh; all surface motion
-// lived in the fragment shader's per-pixel ripple NORMALS, so the silhouette
-// never moved and grazing views read as dead-flat glass. This adds a small sum
-// of Gerstner trochoids that displace the surface VERTICES (horizontal pinch +
-// vertical lift) and supplies the matching ANALYTIC normal, so the water now
-// has real rolling relief. The fragment ripple field stays on top for micro
-// detail.
-//
-// ZEN-CALM tuning (owner: "gentle, zen-calm"): long  (11..26 m), low
-// amplitudes (sum < ~0.32 m), low steepness (no curling whitecaps), slow phase.
-// The 2 m water-mesh vertex spacing (CHUNK_SIZE 16 / resolution 8) gives 5..13
-// verts per  -> smooth undulation, not facets.
-//
-// this displaces ONLY the rendered surface mesh. The sim water
-// level (collision, depth queries, world_hash) is untouched; nothing here feeds
-// back into any sim state. Pure function of (world XZ, u_time).
-// ===========================================================================
-
-// A single Gerstner wave: direction D (unit, XZ plane),  L, amplitude
-// A, steepness Q (0..1 share of the max non-self-intersecting pinch), phase
-// speed scalar. Accumulates the displacement and the analytic normal partials.
+// Gerstner swells move the rendered silhouette. The fragment shader adds the
+// finer ripples. Neither changes the water level used for collision or depth queries.
+// Accumulate displacement and normal partials for unit direction D in XZ,
+// wavelength L, amplitude A, steepness Q and phase speed.
 void gerstner_wave(vec2 D, float L, float A, float Q, float speed,
                    vec2 base_xz, float t,
                    inout vec3 disp, inout vec3 nrm)
 {
-    float w = 6.2831853 / L;          // angular  (2*pi / )
+    float w = 6.2831853 / L;
     float phase = w * dot(D, base_xz) + speed * w * t;
     float c = cos(phase);
     float s = sin(phase);
@@ -65,7 +46,7 @@ void main()
 {
     // Position in world space (for lighting and world-based effects).
     vec4 world_pos_4 = u_model * vec4(a_pos, 1.0);
-    vec2 base_xz = world_pos_4.xz; // undisplaced world XZ drives the
+    vec2 base_xz = world_pos_4.xz;
 
     vec3 disp = vec3(0.0);
     vec3 nrm = vec3(0.0, 1.0, 0.0); // start from the flat up-normal; partials below
@@ -80,8 +61,13 @@ void main()
     // The mesher marks thin films in the normal's X. A swell on a film a few
     // centimetres deep would lift its straight cell edges clear of the ground.
     vs_out.body = 1.0 - clamp(a_normal.x, 0.0, 1.0);
-    disp *= vs_out.body;
-    nrm = mix(vec3(0.0, 1.0, 0.0), nrm, vs_out.body);
+    // Sea level is zero. Use the undisturbed world height so a passing crest
+    // cannot change its own amplitude. Keep the same fades in water_motion.vert.
+    float inland = smoothstep(0.15, 0.85, world_pos_4.y);
+    float far_sheet = smoothstep(60.0, 140.0, distance(u_camera_pos.xz, base_xz));
+    float swell = vs_out.body * (1.0 - far_sheet) * mix(1.0, 0.18, inland);
+    disp *= swell;
+    nrm = mix(vec3(0.0, 1.0, 0.0), nrm, swell);
 
     world_pos_4.xyz += disp;
     vs_out.world_pos = world_pos_4.xyz;

@@ -3,7 +3,53 @@
   "id": "tide_grazer",
   "display_name": "Tide Grazer",
   "predator": false,
+  "health": 140,
   "rarity": 0.5,
   "base_color": [0.40, 0.52, 0.55],
-  "biomes": ["wetland", "desert", "strand"]
+  "biomes": ["wetland", "desert", "strand"],
+  "growth": {
+    "lifespan": 1100,
+    "maturity_percent": 26,
+    "old_percent": 78,
+    "follow_m": 5,
+    "young": {
+      "size": 580,
+      "head": 1230,
+      "legs": 925,
+      "trunk": 860,
+      "coat": 720,
+      "speed": 740,
+      "gait": 1280,
+      "voice": 630,
+      "eye_mm": 974,
+      "radius_mm": 301,
+      "height_mm": 1241
+    },
+    "adult": {
+      "size": 1000,
+      "head": 1000,
+      "legs": 1000,
+      "trunk": 1000,
+      "coat": 1000,
+      "speed": 1000,
+      "gait": 1000,
+      "voice": 1000,
+      "eye_mm": 1680,
+      "radius_mm": 520,
+      "height_mm": 2140
+    },
+    "old": {
+      "size": 965,
+      "head": 990,
+      "legs": 970,
+      "trunk": 1050,
+      "coat": 770,
+      "speed": 760,
+      "gait": 820,
+      "voice": 860,
+      "eye_mm": 1621,
+      "radius_mm": 501,
+      "height_mm": 2065
+    }
+  }
 }

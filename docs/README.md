@@ -48,6 +48,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Visual Catalog](visual-catalog.md) | Maintained visual scenario groups ([Baselines](visual-baselines.md) · [Regression guide](visual-regression.md)) |
 | [Shader-Ball Look-Dev](@ref shaderball-lookdev) | Finish class calibration under pinned lighting rigs |
 | [GPU Capture Recipe](gpu-capture-recipe.md) | Named passes, RenderDoc / Nsight Graphics captures, and CPU-side PIX timing |
+| [Vulkan Hardware Run](@ref vulkan-hardware-run) | Recording a run for one GPU vendor |
 | [World Anomaly Sweep](development/world-anomaly-sweep.md) | Headless seam, prop, and roof anomaly checks |
 
 ---
@@ -62,6 +63,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Persistent Viewport Host](persistent-viewport.md) | Authenticated complete-state viewport updates and Blender integration |
 | [Authoring Recipes](authoring-recipes.md) | Reviewed Blender ID repairs and authoring workflows |
 | [Game Assets](game-assets.md) | Acquiring the versioned asset packs, provenance records, offline staging, and repair |
+| [Held Item Contracts](item-contracts.md) | Model, rig, animation, action and effect evidence for catalogue items |
 | [Lua Scripting](scripting.md) | Supported scripting API surface and sandbox boundaries |
 | [Static Mesh & Texture Import](static-mesh-import.md) | Mesh conversion ([Texture import](texture-import.md) · [Static morphs](static-morph-assets.md)) |
 
@@ -72,11 +74,14 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | Document | Description |
 |---|---|
 | [Creature Entities](creature-entities.md) | Creature simulation, perception, rosters, and persistence |
+| [Hunters that attack players](hunter-attacks.md) | When hunting animals warn, attack and leave a player alone |
 | [Destruction](@ref destructible-props) | Fracture sets, sidecars, and structural breakup |
 | [Surface Weather](@ref surface-weather) | Wetness, snow, and weather surface state |
 | [Deterministic Work Budgets](deterministic-work-budgets.md) | Bounded per-tick work and payload profiles ([Telemetry](sim-budget-telemetry.md)) |
 | [LAN Discovery and Public Directory](@ref server-discovery) | Beacon limits, host leases and standalone directory deployment |
 | [Audio Release Policy](audio-release-policy.md) | Shipping audio defaults, `--no-audio` capture contract, and device behavior |
+| [Sound Engine](audio-sound-engine.md) | Sound events, default mix, placement, device recovery, and tests without a device |
+| [Voice Packs](@ref audio-voice-packs) | Spoken-line packs: manifests, binary performance format, loudness, export and memory limit |
 | [Developer Console](developer-console.md) | Commands, bindings, and diagnostics ([UI & Input Services](@ref ui-input-services)) |
 | [Recovery & Durability](recovery-durability-qualification.md) | Crash recovery, save verification, and regional admission contracts |
 
@@ -88,6 +93,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 |---|---|
 | [Local Checks](ci/local-checks.md) | Fast pre-push checks, formatting, and contract verification |
 | [Performance Measurement](performance.md) | Statistical benchmark comparison and regression thresholds |
+| [Profiling](profiling.md) | Which profiling layer answers which question; `tools/perf/profile.py` record, report, compare, check, client frames |
 | [Strict Diagnostics Ratchet](development/ratchet.md) | Compiler warning ratchet and deferral workflow |
 | [Code Naming Standard](development/naming.md) | Type, file, and identifier conventions |
 | [Windows Daily Runner](windows-daily-runner.md) | Self-hosted MSVC/MSYS2 proof workflow and prerequisites |

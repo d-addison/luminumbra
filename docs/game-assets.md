@@ -1,3 +1,24 @@
+release. It is pinned with `"required": false` and `"release": true`. The game starts
+and plays without it, so ordinary builds, tests, CI and a developer's default install
+do not carry or look for it: `acquire.py`, CMake and `tools/release/validate_package.py`
+only ask for `"required": true` packs. Only a pack that a build or a world entry cannot
+do without is `"required": true`.
+
+A release package does carry it. `"release": true` marks a pack that shipped builds
+include although the game can run without it, and the release workflow asks for it
+explicitly in three places:
+
+- `python3 -I -B tools/assets/acquire.py --release` installs the required packs and
+  the release packs;
+- `-DLUMINUMBRA_PACKAGE_RELEASE_PACKS=ON` makes the CMake package step verify every
+  file of those packs and install them (it is `OFF` by default, so a build with
+  `ENABLE_BINARY_RELEASES=ON` alone is unchanged);
+- `python3 tools/release/validate_package.py --release <archive>` fails when any file
+  of a release pack is missing from the package.
+
+Recordings are refused in a package everywhere except inside the installed sounds pack
+(`game-assets/sounds/<version>/`); `res/audio` and `assets/audio` stay forbidden.
+
 # Game assets
 
 The engine builds, runs its unit tests and starts its menu or headless server
@@ -89,6 +110,27 @@ archive from an engine checkout containing the pre-split history, run
 `python3 -I -B tools/assets/stage_foliage.py <new handoff directory>`, then
 install it offline to verify it against the pin.
 
+## Sounds {#optional-sounds}
+
+The optional `sounds` pack holds the recordings for the game's soundscape: 617 files in
+the `clips/` folders, 81 source recordings in all, listed in `SOURCES.txt` of the
+release. It is pinned with `"required": false`. The game starts and plays without it,
+so the minimal and binary packages do not carry it, and CMake and
+`tools/release/validate_package.py` do not look for it. Only a pack that a build or
+a world entry cannot do without is `"required": true`.
+
+The v1.0.0 archive is published as the `sounds-v1.0.0` release of the game repository
+under CC0-1.0 and United States public domain terms. Its provenance record names the
+owner's approval. Install it with
+
+```sh
+python3 -I -B tools/assets/acquire.py --pack sounds
+```
+
+The archive was written with `tar` on a folder, so it holds plain directory entries
+next to the files. `acquire.py` accepts a directory entry only when it is a parent
+folder of a pinned file, with no extra headers; every other entry is still refused.
+
 ## Tree materials
 
 The engine generates its forest trees when the client starts
@@ -109,7 +151,8 @@ A kit can replace the generated trees; see
 [Canopy qualification](@ref parts-canopy). The QA launcher uses the same content as the game. Generic
 renderer unit tests may use explicit synthetic inputs.
 
-Private audio recordings and Steam payloads are not included in public art packs.
+Steam payloads and private recordings are not included in public packs; the public
+recordings are in the optional [sounds pack](#optional-sounds).
 
 For the standalone mesh compiler's scene, transform and primitive-selection
 contract, see [Static mesh import](static-mesh-import.md).

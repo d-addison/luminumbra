@@ -206,10 +206,15 @@ class BoundedReader(io.RawIOBase):
 
 def extract_verified(archive: Path, staging: Path, pack: dict, files: dict[str, dict]) -> None:
     seen = set()
+    # A tar written by `tar -c <dir>` lists each parent directory. Plain entries for the
+    # parents of pinned files are harmless; any other directory is still refused.
+    parents = {parent for name in files for parent in PurePosixPath(name).parents if str(parent) != "."}
     with gzip.open(archive, "rb") as compressed:
         bounded = BoundedReader(compressed, pack["archive"]["uncompressed_size"])
         with tarfile.open(fileobj=bounded, mode="r|") as source:
             for member in source:
+                if member.isdir() and not member.pax_headers and PurePosixPath(member.name) in parents:
+                    continue
                 if (not member.isfile() or member.name not in files or member.name in seen or
                         member.size != files[member.name]["size"] or member.pax_headers):
                     raise ValueError(f"Unexpected archive member: {member.name}")
@@ -261,13 +266,19 @@ def install(pack: dict, root: Path, cache: Path, *, offline=False, local=None, r
     return destination
 
 
-def required_packs(manifest: dict) -> list[str]:
-    """Name every pack a game install needs. Each pin states this; none is inferred from its name."""
+def required_packs(manifest: dict, release: bool = False) -> list[str]:
+    """Name every pack a game install needs. Each pin states this; none is inferred from its name.
+
+    A release package also carries the packs that say "release": true: the game runs without
+    them, a shipped build does not leave them out. Developers and CI do not ask for them.
+    """
     names = []
     for name, pack in manifest["packs"].items():
         if not isinstance(pack, dict) or not isinstance(pack.get("required"), bool):
             raise ValueError(f"Asset pack {name} must set required to true or false")
-        if pack["required"]:
+        if not isinstance(pack.get("release", False), bool):
+            raise ValueError(f"Asset pack {name} must set release to true or false")
+        if pack["required"] or (release and pack.get("release", False)):
             names.append(name)
     if not names:
         raise ValueError("Asset manifest has no required packs")
@@ -281,6 +292,8 @@ def main() -> int:
     parser.add_argument("--root", type=Path, default=Path("."))
     parser.add_argument("--cache", type=Path, default=Path(".asset-cache"))
     parser.add_argument("--archive", type=Path, help="Verify and reuse a local archive for the pack named by --pack")
+    parser.add_argument("--release", action="store_true",
+                        help="Also install the packs a release package must carry (\"release\": true)")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--repair", action="store_true")
     args = parser.parse_args()
@@ -297,7 +310,7 @@ def main() -> int:
             if packs[args.pack]["archive"]["url"] != SEED:
                 raise ValueError("Material seed is offline only")
         else:
-            names = [args.pack] if args.pack else required_packs(manifest)
+            names = [args.pack] if args.pack else required_packs(manifest, args.release)
             packs = {name: manifest["packs"][name] for name in names}
         for name, pack in packs.items():
             destination = install(pack, args.root, args.cache, offline=args.offline,

@@ -83,8 +83,10 @@ WishStatus Seal(const body::BodyProfile& profile,
                 body::BodyIntentV1& out) {
     const auto& limits = profile.limits;
     const auto& cursor = state.ledger;
+    const auto presses =
+        static_cast<std::size_t>(std::ranges::count_if(poll.edges, body::UsesQueueSlot));
     if (poll.edges.size() > limits.edges_per_command ||
-        cursor.queue.size() + poll.edges.size() > limits.queued_edges)
+        cursor.queue.size() + presses > limits.queued_edges)
         return WishStatus::Capacity;
     auto last_edge = cursor.receipt_cursor;
     if (!cursor.terminal_ahead.empty())
@@ -116,6 +118,17 @@ WishStatus Seal(const body::BodyProfile& profile,
 
 } // namespace
 
+bool WalkInput(const body::BodyState& state, float wish_x, float wish_z, body::PollInput& poll) {
+    return ApplyWish(wish_x, wish_z, state, poll);
+}
+
+WishStatus SealLocalInput(const body::BodyProfile& profile,
+                          const body::BodyState& state,
+                          const body::PollInput& poll,
+                          body::BodyIntentV1& out) {
+    return Seal(profile, state, poll, out);
+}
+
 body::BodyKey BodyDecisionKey(const entt::registry& registry, entt::entity e) {
     if (const auto* owner = registry.try_get<BodyWishSource>(e))
         return owner->key;
@@ -141,6 +154,7 @@ bool SubmitBodyWish(BodyWishSource& source,
         return false;
     }
 
+    entry.ledger.BindSupport(profile.verbs);
     // Preparation or settlement can retry. Never consume later requests or
     // advance a waypoint while the previous command is still sealed.
     if (source.sealed.tick == entry.ledger.next_tick()) {

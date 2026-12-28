@@ -139,6 +139,8 @@ public:
         FrozenResult result{};
         std::uint64_t work = 0;
         bool complete = false;
+        bool baking = false;       // coverage only: the next row waits for workers
+        std::uint64_t records = 0; // the part of `work` that only copied or hashed
     };
     // Complete closed lattice contributors, including the rectangular normal
     // halo. Invalid/excessive coordinates preserve output.
@@ -166,11 +168,21 @@ public:
     // performs one bounded heap operation, or advances observation by one unit.
     // No unit reads more than two shared nodes or invokes more than six samplers.
     // Optional transaction counters and clock contexts must outlive the cursor.
+    // Both composition paths can return a held image after comparing it during capture.
     FrozenResult start_frozen(const std::shared_ptr<const Systems::SHIELD_WorldSystem>& world,
                               const FarVolumeRequest& request,
                               const FrozenPolicy& policy,
                               const FarFrozenCaptureLimits& limits,
-                              const std::shared_ptr<FarVolumeMemoryPool>& pool);
+                              const std::shared_ptr<FarVolumeMemoryPool>& pool,
+                              std::shared_ptr<const FarFrozenObservation> held = {});
+    // Has workers sample the tiles that will be captured next, in capture order,
+    // from their retained coverage columns. Optional: a capture samples whatever
+    // was not prepared, with the same result. Replaces the earlier preparation.
+    void prepare_frozen(const std::shared_ptr<const Systems::SHIELD_WorldSystem>& world,
+                        std::span<const FarVolumeRequest> next,
+                        const FrozenPolicy& policy,
+                        const FarFrozenCaptureLimits& limits);
+    void cancel_prepared();
     FrozenPump pump_frozen(std::uint64_t budget,
                            std::shared_ptr<const FarFrozenObservation>& output);
     void cancel_frozen();
@@ -251,7 +263,8 @@ public:
                                 const FrozenPolicy& policy,
                                 const FarFrozenCaptureLimits& limits,
                                 const std::shared_ptr<FarVolumeMemoryPool>& pool,
-                                std::shared_ptr<const FarFrozenObservation>& output) const;
+                                std::shared_ptr<const FarFrozenObservation>& output,
+                                std::shared_ptr<const FarFrozenObservation> held = {}) const;
 
 private:
     enum class PumpMode {

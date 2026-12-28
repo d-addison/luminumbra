@@ -5,8 +5,7 @@
 namespace Luminumbra::Rendering {
 
 // A host with a temporal resolve supplies the jittered raster projection and the history
-// camera. Placements stand still and only sway in
-// StaticWind, which carries its own previous time, so no per-instance history is needed.
+// camera. The pass retains each submitted equipment transform across frames.
 struct StaticTemporalView {
     glm::mat4 projection{1.0f};
     glm::mat4 previous_view_projection{1.0f};

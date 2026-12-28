@@ -78,8 +78,8 @@ bool ReadMember(std::span<const std::uint8_t>& bytes,
         state.key != expected.key || state.tick != tick ||
         state.session_epoch != expected.session_epoch ||
         state.control_epoch != expected.control_epoch ||
-        (profile && (state.modules.size() > profile->limits.modules ||
-                     state.ledger.queue.size() > profile->limits.queued_edges)))
+        state.ledger.queue.size() > entry.ledger.verb_support().QueueLimit() ||
+        (profile && state.modules.size() > profile->limits.modules))
         return false;
     bytes = bytes.subspan(length);
     std::uint8_t count = 0;
@@ -92,18 +92,19 @@ bool ReadMember(std::span<const std::uint8_t>& bytes,
         body::BodyImpulse impulse;
         impulse.tick = tick;
         std::uint8_t kind = 0;
-        if (!Get(bytes, kind) || !body::IsValidKind(kind) || !Get(bytes, impulse.source.id) ||
+        if (!Get(bytes, kind) || !Get(bytes, impulse.source.id) ||
             !Get(bytes, impulse.source.generation))
             return false;
         impulse.source.kind = static_cast<body::BodyKind>(kind);
+        if (!impulse.valid_source())
+            return false;
         for (auto& component : impulse.delta_mm_s) {
             if (!Get(bytes, component))
                 return false;
         }
         entry.pending.push_back(impulse);
     }
-    entry.ledger =
-        body::IntentLedger(std::move(state), profile ? profile->verbs : body::VerbSupport{});
+    entry.ledger = body::IntentLedger(std::move(state), entry.ledger.verb_support());
     return true;
 }
 
@@ -179,9 +180,9 @@ std::vector<std::uint8_t> EncodeGroup(const body::BodyRegistry& group,
         std::vector<std::uint8_t> record;
         if (state.tick != tick || entry.pending.size() > body::kSweepPairBudget ||
             !body::EncodeState(state, record).ok() || !ValidState(state) ||
+            state.ledger.queue.size() > entry.ledger.verb_support().QueueLimit() ||
             (profile && (record.size() > profile->limits.state_bytes ||
-                         state.modules.size() > profile->limits.modules ||
-                         state.ledger.queue.size() > profile->limits.queued_edges)) ||
+                         state.modules.size() > profile->limits.modules)) ||
             bytes.size() + 3 + record.size() +
                     entry.pending.size() * (body::kEncodedKeyBytes + 12) >
                 kMaxBodyOwnerStateBytes)
@@ -190,7 +191,7 @@ std::vector<std::uint8_t> EncodeGroup(const body::BodyRegistry& group,
         bytes.insert(bytes.end(), record.begin(), record.end());
         Put(bytes, static_cast<std::uint8_t>(entry.pending.size()));
         for (const auto& impulse : entry.pending) {
-            if (impulse.tick != tick || !impulse.source.valid())
+            if (impulse.tick != tick || !impulse.valid_source())
                 return {};
             Put(bytes, static_cast<std::uint8_t>(impulse.source.kind));
             Put(bytes, impulse.source.id);
@@ -242,8 +243,14 @@ BodyPrediction::BodyPrediction(body::BodyRegistry initial,
         if (member.shapes.count == 0 || member.shapes.count > body::kSweepShapeBudget)
             throw std::invalid_argument("invalid prediction shapes");
         // Never bring transport buffers or a lifetime receipt log into the ring.
-        member.ledger = body::IntentLedger(member.ledger.state(),
-                                           m_profile ? m_profile->verbs : body::VerbSupport{});
+        // Only the owner uses the input profile. Linked participants already
+        // have their own press limits, which must survive correction replay.
+        auto support = member.ledger.verb_support();
+        if (m_profile && member.ledger.state().key == m_owner) {
+            support = m_profile->verbs;
+            support.queued_edges = m_profile->limits.queued_edges;
+        }
+        member.ledger = body::IntentLedger(member.ledger.state(), support);
     }
     m_confirmed = this->owner().tick;
     m_last_command = this->owner().ledger.last_command_sequence;
@@ -290,6 +297,14 @@ PredictionStatus BodyPrediction::Advance(body::BodyRegistry& world,
         ledger.resync_requested())
         return result.fault == body::SweepFault::UnknownGeometry ? PredictionStatus::MissingProxy
                                                                  : PredictionStatus::StepRefused;
+    // A body held back because the proxy lacks its geometry did not move: the
+    // host, which has the geometry, moved it. That is missing data here, not a
+    // prediction. Every other isolation (a budget, an overflow) is decided by
+    // the same inputs on the host, so it is predicted exactly as the host ends it.
+    if (std::ranges::any_of(result.outcomes, [](const body::BodyOutcome& outcome) {
+            return outcome.fault == body::SweepFault::UnknownGeometry;
+        }))
+        return PredictionStatus::MissingProxy;
     entry.events.clear();
     for (const auto& receipt : ledger.history()) {
         if (receipt.status == body::EdgeStatus::Started)
@@ -300,8 +315,7 @@ PredictionStatus BodyPrediction::Advance(body::BodyRegistry& world,
     // just this tick's event identities and the canonical cursor instead.
     for (auto& member : world.entries()) {
         const auto& state = member.ledger.state();
-        member.ledger =
-            body::IntentLedger(state, m_profile ? m_profile->verbs : body::VerbSupport{});
+        member.ledger = body::IntentLedger(state, member.ledger.verb_support());
     }
     entry.post = EncodeGroup(world,
                              m_profile_epoch,
@@ -418,8 +432,7 @@ bool BodyPrediction::BeginSession(std::uint32_t session_epoch) {
     auto& ledger = m_group.Find(m_owner)->ledger;
     auto state = ledger.state();
     state.session_epoch = session_epoch;
-    ledger =
-        body::IntentLedger(std::move(state), m_profile ? m_profile->verbs : body::VerbSupport{});
+    ledger = body::IntentLedger(std::move(state), ledger.verb_support());
     return true;
 }
 
@@ -520,11 +533,15 @@ BodyPrediction::Restore(std::uint64_t tick, std::span<const std::uint8_t> bytes,
         return finish(PredictionStatus::MissingProxy);
 
     std::vector<body::BodyIntentV1> late;
+    const auto limit = scratch.Find(m_owner)->ledger.verb_support().QueueLimit();
+    std::size_t presses = 0;
     const auto collect = [&](body::BodyIntentV1 command) {
         KeepUnresolved(command, settled, m_terminal);
         if (!command.edges.empty()) {
             result.reinserted += command.edges.size();
-            if (result.reinserted <= body::kMaxQueuedEdges)
+            presses +=
+                static_cast<std::size_t>(std::ranges::count_if(command.edges, body::UsesQueueSlot));
+            if (presses <= limit && result.reinserted <= body::kMaxQueuedEdges)
                 late.push_back(std::move(command));
         }
     };
@@ -537,7 +554,7 @@ BodyPrediction::Restore(std::uint64_t tick, std::span<const std::uint8_t> bytes,
             return finish(PredictionStatus::MissingHistory);
         collect(std::move(command));
     }
-    if (result.reinserted > body::kMaxQueuedEdges)
+    if (presses > limit || result.reinserted > body::kMaxQueuedEdges)
         return finish(PredictionStatus::StepRefused);
     const bool match = std::ranges::equal(bytes, found->post);
     if (!match) {

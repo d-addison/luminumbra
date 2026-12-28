@@ -2,7 +2,7 @@
 
 Generated from [visual-catalog.json](visual-catalog.json). See the [packet and approval policy](visual-catalog.md).
 
-70 original groups, 3 retired; 12 added groups; 2 deficient baselines; 0 ready for review; 0 approved.
+70 original groups, 3 retired; 15 added groups; 2 deficient baselines; 0 ready for review; 0 approved.
 
 A catalog consistency pass establishes bookkeeping only. Every original and added group remains part of completion; source fixtures and diagnostic checks are not native acceptance.
 
@@ -47,6 +47,9 @@ A catalog consistency pass establishes bookkeeping only. Every original and adde
 | [U05](visual-catalog-ui.md) | Pause | missing | not_captured / pending |
 | [U08](visual-catalog-ui.md) | HUD | missing | not_captured / pending |
 | [U10](visual-catalog-ui.md) | Shared window/modal components | missing | not_captured / pending |
+| [U11](visual-catalog-ui.md) | Edit display | missing | not_captured / pending |
+| [U12](visual-catalog-ui.md) | Play together | missing | not_captured / pending |
+| [U13](visual-catalog-ui.md) | Container | missing | not_captured / pending |
 
 ## diagnostic
 

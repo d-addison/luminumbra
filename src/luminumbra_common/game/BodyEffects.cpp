@@ -69,8 +69,13 @@ SweepFault Volume(const Fighter& target, const SweepShape& shape, Vec3i prior, R
     c.radius = shape.radius;
     c.half_mm = shape.half_mm;
     c.orientation = shape.orientation;
+    auto next = target.offset;
+    if (out.layer == ContactLayer::Shield || out.layer == ContactLayer::Guard) {
+        prior = GripOffset(*target.grip, prior);
+        next = GripOffset(*target.grip, next);
+    }
     const auto p = RotateYaw(RotationOf(a.yaw), prior);
-    const auto q = RotateYaw(RotationOf(b.yaw), target.offset);
+    const auto q = RotateYaw(RotationOf(b.yaw), next);
     c.origin_mm = {a.position_mm[0] + p.x, a.position_mm[1] + p.y, a.position_mm[2] + p.z};
     const std::array<std::int64_t, 3> end{
         b.position_mm[0] + q.x, b.position_mm[1] + q.y, b.position_mm[2] + q.z};
@@ -207,11 +212,8 @@ struct Exchange {
             const auto& key = target.equipment.owner;
             const auto& shapes = registry.Find(key)->shapes;
             const auto* prior = target.item ? custody.Find(target.item->key) : nullptr;
-            const auto count = inputs.stances.upper.count +
-                               (prior && prior->parent == key ? target.grip->solids.count : 0);
-            const auto offset = shapes.count < count ? Vec3i{}
-                                                     : shapes.shapes[shapes.count - count].a -
-                                                           inputs.stances.upper.shapes[0].a;
+            const auto carried = prior && prior->parent == key ? target.grip->solids.count : 0;
+            const auto offset = TorsoOffset(inputs.stances, shapes, carried);
             for (const auto& hurt : hurts) {
                 auto& v = volumes.emplace_back();
                 v.layer = ContactLayer::Hurt;
@@ -341,6 +343,8 @@ struct Exchange {
             Find(participant.end.key).body = &participant;
         for (auto& participant : roster) {
             owner = participant.end.key;
+            if (participant.dropped)
+                continue; // its own contacts are out of this pass
             if (auto f = Trace(Find(owner), hits); f != SweepFault::None)
                 return f;
         }

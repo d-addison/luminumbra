@@ -22,7 +22,7 @@ public:
         auto [it, inserted] = directories.try_emplace(directory);
         if (inserted)
             it->second = read(directory / "kit.lods.json");
-        const auto found = it->second.find(mesh.filename().string());
+        const auto found = it->second.find(Filesystem::GenericUtf8PathString(mesh.filename()));
         if (found == it->second.end())
             return std::nullopt;
         return found->second;

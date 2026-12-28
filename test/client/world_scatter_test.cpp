@@ -3,12 +3,14 @@
 // world system.
 
 #include "../fixtures/TerrainFixtureParams.h"
+#include "GroundDressing.h"
 #include "WorldScatter.h"
 #include "WorldScatterStreamer.h"
 #include "core/TimelapseVista.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/systems/WildTrees.h"
 #include "luminumbra_common/world/RockField.h"
 #include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/TerrainSpawn.h"
@@ -24,6 +26,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <set>
@@ -69,6 +72,28 @@ ScatterQueries FlatQueries(float height = 10.0f) {
     return q;
 }
 
+// The shipped habitat rules, with one stone and one shrub. They place nothing where the
+// queries name no biome.
+const Luminumbra::World::BiomeTable& ShippedBiomes() {
+    static const auto table = Luminumbra::World::BiomeTable::Load(
+        std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/atlas_biomes.json");
+    return table;
+}
+const GroundDressing& ShippedDressing(std::uint32_t stone, std::uint32_t shrub) {
+    static const auto dressing = [&] {
+        GroundDressing::Parts parts;
+        for (int i = 0; i < 8; ++i)
+            parts["rock_" + std::to_string(i)] = {stone, 0.3f};
+        for (int i = 0; i < 6; ++i)
+            parts["bush_" + std::to_string(i)] = {shrub, 0.12f};
+        return GroundDressing::Load(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data/common",
+                                    ShippedBiomes(),
+                                    std::move(parts),
+                                    {});
+    }();
+    return dressing;
+}
+
 ScatterParams SyntheticParams() {
     ScatterParams p;
     p.seed = 1337;
@@ -78,6 +103,11 @@ ScatterParams SyntheticParams() {
         {ScatterLayer::Rock, {{"rock_0", 1}}, 1.0f},
         {ScatterLayer::Rock, {{"rock_1", 1}}, 1.0f},
         {ScatterLayer::Bush, {{"bush_0", 3}}, 1.0f},
+        {ScatterLayer::Dressing, {{"small_rock", 1}}, 1.0f},
+        {ScatterLayer::Dressing, {{"small_bush", 3}}, 1.0f},
+    };
+    p.dressing = [seed = p.seed](ScatterCell cell, const ScatterQueries& queries) {
+        return ShippedDressing(4, 5).cell(seed, cell, queries);
     };
     return p;
 }
@@ -347,11 +377,18 @@ TEST(WorldScatter, EveryCanopyIsATreePartAndMovesNoTree) {
 }
 
 TEST(WorldScatter, NothingStandsInWaterOrUnderACaveRoof) {
-    const auto placed = [](const ScatterQueries& queries) {
+    const auto& biomes = ShippedBiomes().biomes();
+    const auto woodland =
+        std::ranges::find_if(biomes, [](const auto& b) { return b.name == "woodland"; });
+    ASSERT_NE(woodland, biomes.end());
+    const auto placed = [id = woodland->id](ScatterQueries queries) {
+        queries.biome_id = [id](float, float) {
+            return id;
+        };
         std::array<std::size_t, kScatterLayerCount> out{};
         const WorldScatter scatter(SyntheticParams(), queries);
-        for (const auto layer : kLayers)
-            out.at(static_cast<std::size_t>(layer)) = All(scatter, layer).size();
+        for (std::size_t i = 0; i < out.size(); ++i)
+            out[i] = All(scatter, static_cast<ScatterLayer>(i)).size();
         return out;
     };
     for (const auto n : placed(FlatQueries()))
@@ -905,8 +942,9 @@ std::unique_ptr<SHIELD_WorldSystem> HillWorld(int seed) {
         nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), seed);
 }
 
-using RockKey = std::tuple<std::uint64_t, std::uint32_t, float>; // identity, shape, height
-constexpr int kRockCells = 2;                                    // each side of the origin
+// Identity, shape and height.
+using RockKey = std::tuple<luminumbra::body::RockPoseId, std::uint32_t, float>;
+constexpr int kRockCells = 2; // each side of the origin
 
 std::set<RockKey> DrawnRocks(const SHIELD_WorldSystem& world, const World::RockShapes& shapes) {
     auto params = SyntheticParams();
@@ -997,6 +1035,89 @@ TEST(WorldScatterKitRocks, OnlyAKitClearsRocksFromTheSpawn) {
     };
     EXPECT_GT(near_spawn({}), 0u);
     EXPECT_EQ(near_spawn(rules), 0u);
+}
+
+// A tree is tended where it is drawn.
+TEST(WorldScatterTest, TheTreesOfTheSimulationAreTheOnesDrawn) {
+    const auto params = SyntheticParams();
+    const auto queries = SyntheticQueries();
+    const WorldScatter scatter(params, queries);
+    const Luminumbra::World::PlantSiteRules rules{.spawn = params.spawn_anchor};
+    std::size_t trees = 0;
+    for (const auto& cell : Block(ScatterLayer::Tree, 1)) {
+        for (const auto& drawn : scatter.cell(cell)) {
+            ++trees;
+            const auto found = Luminumbra::World::NearestWildTree(
+                params.seed, params.biome_names, rules, queries, drawn.position, 0.5f);
+            if (!found)
+                FAIL() << "no wild tree at a drawn one";
+            EXPECT_EQ(found->position, drawn.position);
+        }
+    }
+    EXPECT_GT(trees, 0u);
+    EXPECT_FALSE(
+        Luminumbra::World::NearestWildTree(params.seed,
+                                           params.biome_names,
+                                           rules,
+                                           queries,
+                                           {params.spawn_anchor.x, 0, params.spawn_anchor.y},
+                                           3.0f));
+}
+
+TEST(WorldScatterTest, ATreeHiddenByALandmarkCannotBeTended) {
+    auto params = SyntheticParams();
+    params.spawn_clear_radius_m = 0.0f;
+    const auto queries = SyntheticQueries();
+    const auto before = All(WorldScatter(params, queries), ScatterLayer::Tree, 1);
+    auto landmarks = std::make_shared<World::LandmarkVolumes>();
+    landmarks->protect_radius({30, 30}, 40, 2);
+    landmarks->frame({{-120, -60}, {0, -60}, 0.5f});
+    params.landmarks = landmarks;
+    const auto drawn = Of(All(WorldScatter(params, queries), ScatterLayer::Tree, 1));
+    // Peers may have other meshes. That must not change which trees stand.
+    for (auto& part : params.parts)
+        part.top_m = 0.1f;
+    EXPECT_EQ(Of(All(WorldScatter(params, queries), ScatterLayer::Tree, 1)), drawn);
+
+    const World::PlantSiteRules rules{
+        .spawn = params.spawn_anchor, .clear_radius_m = 0.0f, .landmarks = landmarks};
+    std::size_t hidden = 0, kept = 0;
+    for (const auto& tree : before) {
+        const bool visible = std::ranges::find(drawn, Of(tree)) != drawn.end();
+        const auto found = World::NearestWildTree(
+            params.seed, params.biome_names, rules, queries, tree.position, 0.01f);
+        EXPECT_EQ(found.has_value(), visible) << tree.position.x << ',' << tree.position.z;
+        ++(visible ? kept : hidden);
+    }
+    EXPECT_GT(hidden, 0u);
+    EXPECT_GT(kept, 0u);
+}
+
+// The world's own rules reach both sides.
+TEST(WorldScatterTest, DrawingAndTendingTakeTheirRulesFromTheWorld) {
+    const auto world = HillWorld(1337);
+    const auto count = [&] {
+        auto params = ScatterWorldParams(*world);
+        params.parts = SyntheticParams().parts;
+        const auto rules = World::WorldPlantRules(*world);
+        EXPECT_EQ(params.spawn_anchor, rules.spawn);
+        EXPECT_EQ(params.landmarks, rules.landmarks);
+        const auto drawn =
+            All(WorldScatter(params, World::ScatterWorldQueries(*world)), ScatterLayer::Tree, 1);
+        for (const auto& tree : drawn)
+            EXPECT_TRUE(luminumbra::foliage::WildTreeInReach(
+                *world, luminumbra::foliage::WildTreeClearing(*world), tree.position));
+        return drawn;
+    };
+    const auto open = count();
+    ASSERT_FALSE(open.empty());
+    auto landmarks = std::make_shared<World::LandmarkVolumes>();
+    landmarks->protect_radius({0, 0}, 1000, 0);
+    world->set_landmarks(landmarks);
+    EXPECT_TRUE(count().empty());
+    for (const auto& tree : open)
+        EXPECT_FALSE(luminumbra::foliage::WildTreeInReach(
+            *world, luminumbra::foliage::WildTreeClearing(*world), tree.position));
 }
 
 } // namespace

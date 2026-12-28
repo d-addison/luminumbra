@@ -14,6 +14,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -29,6 +30,7 @@
 #include "core/GraphicsCapabilitySettings.h"
 #include "core/GraphicsPresets.h"
 #include "core/Log.h"
+#include "core/MixPresets.h"
 #include "nlohmann/json.hpp"
 #include "persistence/WorldSaveService.h"
 
@@ -153,7 +155,7 @@ void MergeDeveloperRecord(std::map<std::string, Value>& records,
 }
 
 // Never compare JSON signed and unsigned numbers before checking their representation.
-bool DeveloperInteger(const nlohmann::json& value, int minimum, int maximum, int& result) {
+bool BindingInteger(const nlohmann::json& value, int minimum, int maximum, int& result) {
     if (value.is_number_unsigned()) {
         const auto number = value.get<nlohmann::json::number_unsigned_t>();
         if (number < static_cast<nlohmann::json::number_unsigned_t>(std::max(minimum, 0)) ||
@@ -283,6 +285,71 @@ nlohmann::json ParseSettingsJson(const std::string& json_text) {
     }
 }
 
+// Each record and field is independent: damaged ones keep their defaults.
+void ParseHudSection(const nlohmann::json& data, HudSettings& hud) {
+    const auto number = [](const nlohmann::json& record, const char* field, float low, float high) {
+        const auto it = record.find(field);
+        if (it == record.end() || !it->is_number())
+            return std::optional<float>{};
+        const double value = it->get<double>();
+        if (!std::isfinite(value))
+            return std::optional<float>{};
+        return std::optional<float>{static_cast<float>(std::clamp<double>(value, low, high))};
+    };
+    if (const auto scale = number(data, "scale", HudSettings::kMinScale, HudSettings::kMaxScale))
+        hud.scale = *scale;
+    const auto elements = data.find("elements");
+    if (elements == data.end() || !elements->is_object())
+        return;
+    for (const auto& [id, record] : elements->items()) {
+        if (id.empty() || id.size() > HudSettings::kIdLimit || !record.is_object() ||
+            (!hud.elements.contains(id) && hud.elements.size() >= HudSettings::kRecordLimit))
+            continue;
+        HudPlacement placement;
+        if (const auto anchor = record.find("anchor");
+            anchor != record.end() && anchor->is_object()) {
+            const auto side = [&](const char* field) {
+                const auto it = anchor->find(field);
+                const bool valid = it != anchor->end() && it->is_number_integer() &&
+                                   (*it == -1 || *it == 0 || *it == 1);
+                return valid ? std::optional<int>{it->get<int>()} : std::nullopt;
+            };
+            constexpr float limit = HudSettings::kOffsetLimit;
+            const auto horizontal = side("horizontal"), vertical = side("vertical");
+            const auto x = number(*anchor, "x", -limit, limit);
+            const auto y = number(*anchor, "y", -limit, limit);
+            if (horizontal && vertical && x && y)
+                placement.anchor = HudAnchor{*horizontal, *vertical, *x, *y};
+        }
+        placement.scale =
+            number(record, "scale", HudSettings::kMinScale, HudSettings::kMaxScale).value_or(1.0f);
+        placement.opacity =
+            number(record, "opacity", HudSettings::kMinOpacity, 1.0f).value_or(1.0f);
+        if (const auto visible = record.find("visible");
+            visible != record.end() && visible->is_boolean())
+            placement.visible = visible->get<bool>();
+        hud.elements[id] = placement;
+    }
+}
+
+nlohmann::json HudSection(const HudSettings& hud) {
+    nlohmann::json section = {{"scale", hud.scale}, {"elements", nlohmann::json::object()}};
+    for (const auto& [id, placement] : hud.elements) {
+        if (placement == HudPlacement{})
+            continue;
+        auto& record = section["elements"][id];
+        record = {{"scale", placement.scale},
+                  {"opacity", placement.opacity},
+                  {"visible", placement.visible}};
+        if (const auto& anchor = placement.anchor)
+            record["anchor"] = {{"horizontal", anchor->horizontal},
+                                {"vertical", anchor->vertical},
+                                {"x", anchor->x},
+                                {"y", anchor->y}};
+    }
+    return section;
+}
+
 // Overlay the `user.*` section of `data` onto `user`, setting only named fields (merge
 // semantics: an absent field keeps its current/default value). render-client-only; never hashed.
 void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
@@ -290,6 +357,8 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
         return;
     const nlohmann::json& u = data["user"];
 
+    if (u.contains("hud") && u["hud"].is_object())
+        ParseHudSection(u["hud"], user.hud);
     if (u.contains("developer") && u["developer"].is_object()) {
         const auto& d = u["developer"];
         // Each record is independent: malformed siblings never discard valid preferences.
@@ -356,8 +425,8 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
                     !record.contains("mods") || !record["mods"].is_number_integer())
                     continue;
                 int key = 0, mods = 0;
-                if (!DeveloperInteger(record["key"], -1, 348, key) ||
-                    !DeveloperInteger(record["mods"], 0, 15, mods))
+                if (!BindingInteger(record["key"], -1, 348, key) ||
+                    !BindingInteger(record["mods"], 0, 15, mods))
                     continue;
                 const bool known_key =
                     key == -1 || key == 32 || key == 39 || (key >= 44 && key <= 57) || key == 59 ||
@@ -413,13 +482,51 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
             user.audio_sfx = a["sfx"].get<float>();
         if (a.contains("music") && a["music"].is_number())
             user.audio_music = a["music"].get<float>();
+        if (a.contains("doppler") && a["doppler"].is_boolean())
+            user.audio_doppler = a["doppler"].get<bool>();
+        if (a.contains("ambient") && a["ambient"].is_number())
+            user.audio_ambient = a["ambient"].get<float>();
+        if (a.contains("listening") &&
+            (a["listening"] == "automatic" || a["listening"] == "speakers" ||
+             a["listening"] == "headphones"))
+            user.audio_listening = a["listening"].get<std::string>();
+        // Files from before the two named presets hold the earlier loudness names.
+        if (a.contains("preset") && a["preset"].is_string())
+            if (const auto preset = mix_presets::FromSaved(a["preset"].get<std::string>()))
+                user.audio_preset = std::string(mix_presets::EntryOf(*preset).name);
     }
     if (u.contains("controls") && u["controls"].is_object()) {
         for (const auto& [action, key] : u["controls"].items()) {
-            if (key.is_number_integer())
-                user.keybinds[action] = key.get<int>();
+            int code = 0;
+            if (BindingInteger(key, -1, std::numeric_limits<int>::max(), code))
+                user.keybinds[action] = code;
         }
     }
+    if (u.contains("mouse_binds") && u["mouse_binds"].is_object()) {
+        for (const auto& [action, button] : u["mouse_binds"].items()) {
+            int code = 0;
+            if (BindingInteger(button, -1, std::numeric_limits<int>::max(), code))
+                user.mouse_binds[action] = code;
+        }
+    }
+    if (u.contains("pad_binds") && u["pad_binds"].is_object()) {
+        for (const auto& [action, buttons] : u["pad_binds"].items())
+            if (buttons.is_string())
+                user.pad_binds[action] = buttons.get<std::string>();
+    }
+    if (u.contains("toggle_actions") && u["toggle_actions"].is_object()) {
+        for (const auto& [action, toggle] : u["toggle_actions"].items())
+            if (toggle.is_boolean())
+                user.toggle_actions[action] = toggle.get<bool>();
+    }
+    if (u.contains("invert_look") && u["invert_look"].is_boolean())
+        user.invert_look = u["invert_look"].get<bool>();
+    if (u.contains("death_cost") && u["death_cost"].is_string())
+        user.death_cost = u["death_cost"].get<std::string>();
+    if (u.contains("color_vision") && u["color_vision"].is_string())
+        user.color_vision = u["color_vision"].get<std::string>();
+    if (u.contains("language") && u["language"].is_string())
+        user.language = u["language"].get<std::string>();
 }
 
 constexpr std::array kBackendNames{"gl", "vulkan"};
@@ -519,6 +626,7 @@ bool ParseGraphicsSection(const nlohmann::json& data,
             !graphics["preset_revision"].is_number_integer() ||
             (graphics["preset_revision"] != 1 && graphics["preset_revision"] != 2 &&
              graphics["preset_revision"] != 3 && graphics["preset_revision"] != 4 &&
+             graphics["preset_revision"] != 5 &&
              graphics["preset_revision"] != kGraphicsPresetRevision) ||
             !graphics.contains("overrides") || !graphics["overrides"].is_object()) {
             error = "invalid graphics preset, revision or overrides";
@@ -863,6 +971,13 @@ std::string SystemConfig::ComputeConfigSubHash() const {
     return CreateConfigRegistry().ComputeSubHash();
 }
 
+namespace {
+bool IsLifetimeParam(SysParam id) {
+    return id == SysParam::ReproLifespanMinTicks || id == SysParam::ReproLifespanMaxTicks ||
+           id == SysParam::ReproOldAgePercent || id == SysParam::EcoPredatorHungerGrowth;
+}
+} // namespace
+
 SimulationIdentityValues::SimulationIdentityValues() {
     enabled.fill(true);
     for (const auto& pm : kParams) {
@@ -918,7 +1033,7 @@ std::string SimulationIdentityValues::ComputeIdentityForRevision(std::uint32_t r
         byte(static_cast<std::uint8_t>(key.key));
         byte(static_cast<std::uint8_t>(enabled[static_cast<std::size_t>(key.key)]));
         for (const auto& pm : kParams) {
-            if (pm.owner != key.key)
+            if (pm.owner != key.key || IsLifetimeParam(pm.id))
                 continue;
             byte(static_cast<std::uint8_t>(pm.id));
             const bool binary64 = pm.owner == SysKey::SimForaging;
@@ -960,6 +1075,19 @@ std::string SimulationIdentityValues::ComputeIdentityForRevision(std::uint32_t r
         integer(daylight_numerator, 32);
         integer(daylight_denominator, 32);
         integer(lunar_cycle_days, 32);
+        // Sessions without lifetimes keep the bytes that they had before these parameters existed.
+        for (const auto& pm : kParams) {
+            const auto value = scalars[static_cast<std::size_t>(pm.id)];
+            if (!IsLifetimeParam(pm.id) || value == pm.default_scalar)
+                continue;
+            for (const char ch : std::string("lifetimes:v1:"))
+                byte(static_cast<std::uint8_t>(static_cast<unsigned char>(ch)));
+            byte(static_cast<std::uint8_t>(pm.id));
+            if (pm.owner == SysKey::SimReproduction)
+                integer(static_cast<std::uint32_t>(value), 32);
+            else
+                scalar(static_cast<float>(value));
+        }
         if (revision >= kRegionalActivationAuthorityRulesRevision &&
             enabled[static_cast<std::size_t>(SysKey::SimActiveRegions)]) {
             // Distinguish enabled recordings made before elapsed consumers and
@@ -1124,11 +1252,22 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
         {"master", m_user.audio_master},
         {"sfx", m_user.audio_sfx},
         {"music", m_user.audio_music},
+        {"ambient", m_user.audio_ambient},
+        {"doppler", m_user.audio_doppler},
+        {"listening", m_user.audio_listening},
+        {"preset", m_user.audio_preset},
     };
     nlohmann::json controls = nlohmann::json::object();
     for (const auto& [action, key] : m_user.keybinds)
         controls[action] = key;
     user["controls"] = controls;
+    user["mouse_binds"] = m_user.mouse_binds;
+    user["pad_binds"] = m_user.pad_binds;
+    user["toggle_actions"] = m_user.toggle_actions;
+    user["invert_look"] = m_user.invert_look;
+    user["death_cost"] = m_user.death_cost;
+    user["color_vision"] = m_user.color_vision;
+    user["language"] = m_user.language;
     nlohmann::json developer;
     developer["schema_version"] = 1;
     developer["widgets"] = nlohmann::json::object();
@@ -1169,6 +1308,7 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
         }
     }
     user["developer"] = developer;
+    user["hud"] = HudSection(m_user.hud);
 
     nlohmann::json overrides = nlohmann::json::object();
     for (const auto& [key, value] : m_user.graphics.overrides) {

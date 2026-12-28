@@ -23,6 +23,7 @@
 #include <functional>
 #include <glm/glm.hpp>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -61,6 +62,9 @@ JoltRuntimeLeaseHandle acquire_jolt_runtime_lease();
 
 struct ChunkCollisionData {
     JPH::BodyID body_id;
+    // Keep the exact ground from streaming, including custom heightmaps and restored edits.
+    JPH::RefConst<JPH::Shape> ground;
+    ::luminumbra::body::ColumnRocksPtr rocks;
 };
 
 class PhysicsSystem {
@@ -108,11 +112,15 @@ public:
     // Prepare replacement geometry before removing an existing legacy collider.
     bool refresh_chunk_collision(Chunk& chunk);
     // Pure thread-safe helper to build a terrain collider shape from a prepared column.
-    static JPH::ShapeSettings::ShapeResult build_terrain_shape(const body::ViewColumn& column);
+    static JPH::ShapeSettings::ShapeResult
+    build_terrain_shape(const body::ViewColumn& column,
+                        JPH::RefConst<JPH::Shape>* ground = nullptr);
     // Main-thread publication of a prebuilt terrain shape for a legacy chunk collider.
     bool publish_chunk_collision(Chunk& chunk,
                                  const JPH::RefConst<JPH::Shape>& shape,
-                                 bool replace_existing);
+                                 bool replace_existing,
+                                 JPH::RefConst<JPH::Shape> ground = {},
+                                 body::ColumnRocksPtr rocks = {});
     bool has_body_interface() const {
         return m_body_interface != nullptr;
     }
@@ -162,9 +170,17 @@ public:
     // Owner-thread collision mode/readiness queries used by terrain refresh.
     bool simulation_collisions_enabled() const;
     bool simulation_collisions_ready() const;
+    // Refit only the rocks of the published terrain, preserving body IDs and coverage.
+    [[nodiscard]] bool refresh_grown_collisions();
+    // Published columns or streamed slabs visited by plant refits since construction.
+    [[nodiscard]] std::uint64_t grown_collision_visits() const {
+        return m_grown_collision_visits;
+    }
     void clear_simulation_collisions();
     // Const diagnostics, never session hash/save inputs. Counts actual sampled columns.
     std::size_t simulation_collision_sample_count() const;
+    // Const diagnostic, never session hash/save input. Counts Jolt terrain shapes constructed.
+    std::size_t terrain_shape_build_count() const;
     // Host anchors skipped by the last uncached preparation attempt, at most
     // kSimulationOwnerBudget. Reset on clear; tick reuse retains this diagnostic.
     std::size_t simulation_collision_uncovered_owner_count() const;
@@ -185,7 +201,7 @@ public:
     // waits with its blocked ring edges while covered neighbours advance.
     // Regional hosts publish through the private terrain slots; nonregional hosts
     // sample the same grid directly and create no Jolt body.
-    // The same tick, edit revision and owner set returns the same lease.
+    // The same tick, terrain and trunk revisions and owner set return the same lease.
     body::PrepareOutcome prepare_collision_view(std::span<const body::OwnerRequest> owners,
                                                 std::span<const body::OwnerGroupSpan> groups,
                                                 std::uint64_t tick);
@@ -207,6 +223,14 @@ public:
     // a key again replaces it. These are engine values, not Jolt bodies, so they
     // add no allocator history and no save content.
     bool register_collision_solid(const body::SolidDescriptor& solid);
+    // First fraction along a segment through static geometry and registered body solids.
+    // Empty means clear. Unpublished simulation columns block at the start.
+    [[nodiscard]] std::optional<float> simulation_hit(const glm::vec3& from,
+                                                      const glm::vec3& to) const;
+    // Owner-thread queries against the canonical terrain and explicit simulation solids.
+    // Independent of both the streamed bodies and the current solver horizon.
+    [[nodiscard]] std::optional<float> authority_hit(const glm::vec3& from,
+                                                     const glm::vec3& to) const;
     bool move_collision_solid(const body::SolidKey& key,
                               const glm::vec3& center,
                               float yaw,
@@ -296,9 +320,21 @@ public:
     glm::vec3 get_avatar_velocity(std::size_t index) const;
     bool is_avatar_grounded(std::size_t index) const;
 
+    // Creature capsule from feet up: cylinder half-height + hemispherical caps at both ends.
+    static constexpr float kCreatureCapsuleRadiusM = 0.4f;
+    static constexpr float kCreatureCapsuleHalfHeightM = 0.9f;
+    static constexpr float kCreatureCapsuleOffsetM = 1.3f;
+    static constexpr float kCreatureCapsuleHeightM =
+        kCreatureCapsuleOffsetM + kCreatureCapsuleHalfHeightM + kCreatureCapsuleRadiusM;
+    static constexpr float kCreatureCapsulePaddingM = 0.02f;
+
     // Persistent creatures use separate runtime handles. They never consume a
     // network player slot or take part in the all-player step / owner snapshot.
-    std::size_t create_creature_avatar(const Vec3& position, const Vec3& velocity, bool grounded);
+    std::size_t create_creature_avatar(const Vec3& position,
+                                       const Vec3& velocity,
+                                       bool grounded,
+                                       int radius_mm = 400,
+                                       int height_mm = 2600);
     void reset_creature_avatar(std::size_t handle,
                                const Vec3& position,
                                const Vec3& velocity,
@@ -401,6 +437,15 @@ public:
     };
 
     AudioRaycastResult audio_raycast(const glm::vec3& from, const glm::vec3& to) const;
+
+    // --- Shelter, for the simulation. Only the static world counts: never a creature, a moving
+    // body or an avatar, frozen or not. Collision that is not loaded does not block. ---
+
+    // Whether the static world lies between two points.
+    [[nodiscard]] bool world_blocks(const glm::vec3& from, const glm::vec3& to) const;
+    // How much of the sky is open above a point, 0..1000. Five fixed rays: one straight up
+    // for 400 and four leaning out by 30 degrees for 150 each.
+    [[nodiscard]] std::uint32_t sky_open_milli(const glm::vec3& at) const;
     float calculate_audio_occlusion(const glm::vec3& source, const glm::vec3& listener) const;
     std::vector<glm::vec3> calculate_audio_reflection_points(const glm::vec3& source,
                                                              const glm::vec3& listener,
@@ -469,6 +514,7 @@ public:
 
 private:
     bool capture_player_owner(World::PhysicsOwnerState& output) const;
+    [[nodiscard]] std::optional<float> static_hit(const glm::vec3& from, const glm::vec3& to) const;
     friend class PropIsland;
     void startup_with_workers(unsigned workers);
     [[nodiscard]] bool step_solver(float delta_time);
@@ -487,6 +533,9 @@ private:
                               std::span<const World::PhysicsOwnerState> remaining_frozen = {});
     struct SimulationCollisions;
     std::unique_ptr<SimulationCollisions> m_simulation_collisions;
+    struct RayColumns;
+    mutable std::unique_ptr<RayColumns> m_ray_columns;
+    mutable std::size_t m_terrain_shape_builds = 0;
     // Body collision view state; engine values only, never Jolt bodies.
     struct BodyViewState;
     std::unique_ptr<BodyViewState> m_body_view;
@@ -550,8 +599,14 @@ private:
     std::size_t m_live_avatar_count = 0;
     JPH::Ref<JPH::Shape> m_avatar_shape;
 
-    // Track collision bodies for loaded chunks
-    std::unordered_map<ChunkID, ChunkCollisionData> m_chunk_bodies;
+    // Keep every vertical slab of a streamed column together for sparse refits.
+    struct ColumnOrder {
+        bool operator()(ChunkID left, ChunkID right) const;
+    };
+    std::map<ChunkID, ChunkCollisionData, ColumnOrder> m_chunk_bodies;
+    std::uint64_t m_chunk_grown_revision = 0;
+    std::uint64_t m_grown_collision_visits = 0;
+    void wake_overlaps(std::span<const body::RockBox> bounds, float margin);
 
     // Batched physics queries
     BatchedPhysicsQueries m_batched_queries;

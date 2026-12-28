@@ -3,7 +3,53 @@
   "id": "grovestrider",
   "display_name": "Grovestrider",
   "predator": false,
+  "health": 160,
   "rarity": 0.35,
   "base_color": [0.36, 0.42, 0.30],
-  "biomes": ["wetland", "plains", "highlands", "woodland"]
+  "biomes": ["wetland", "plains", "highlands", "woodland"],
+  "growth": {
+    "lifespan": 1000,
+    "maturity_percent": 25,
+    "old_percent": 75,
+    "follow_m": 4,
+    "young": {
+      "size": 580,
+      "head": 1230,
+      "legs": 925,
+      "trunk": 860,
+      "coat": 720,
+      "speed": 740,
+      "gait": 1280,
+      "voice": 630,
+      "eye_mm": 916,
+      "radius_mm": 232,
+      "height_mm": 1078
+    },
+    "adult": {
+      "size": 1000,
+      "head": 1000,
+      "legs": 1000,
+      "trunk": 1000,
+      "coat": 1000,
+      "speed": 1000,
+      "gait": 1000,
+      "voice": 1000,
+      "eye_mm": 1580,
+      "radius_mm": 400,
+      "height_mm": 1860
+    },
+    "old": {
+      "size": 965,
+      "head": 990,
+      "legs": 970,
+      "trunk": 1050,
+      "coat": 770,
+      "speed": 760,
+      "gait": 820,
+      "voice": 860,
+      "eye_mm": 1524,
+      "radius_mm": 386,
+      "height_mm": 1794
+    }
+  }
 }

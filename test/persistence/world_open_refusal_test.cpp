@@ -317,7 +317,7 @@ protected:
         save = root / "worlds/saves/fixture";
         Write(
             save / "world_info.json",
-            R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":26,"name":"Fixture","seed":"1337","worldType":"default","creationTime":1,"spawnPoint":{"x":8,"y":18,"z":8}})");
+            R"({"container_version":2,"terrainGenerationRevision":1,"authorityRulesRevision":27,"name":"Fixture","seed":"1337","worldType":"default","creationTime":1,"spawnPoint":{"x":8,"y":18,"z":8}})");
         jobs.startup(1);
         WorldStreamingState state;
         auto chunk = state.get_or_create_chunk(IVec3(0, 0, 0));
@@ -742,25 +742,9 @@ TEST_F(WorldOpenRefusal, OlderAuthorityRevisionRefusedBeforeAnyChunkReadOrReplac
     const auto original = DiskBytes(save);
     for (const auto& path : {metadata, manifest}) {
         const auto bytes = Read(path);
-        for (const auto& revision : nlohmann::json::array({nullptr,
-                                                           17,
-                                                           18,
-                                                           19,
-                                                           19.0,
-                                                           20,
-                                                           20.0,
-                                                           21,
-                                                           21.0,
-                                                           22,
-                                                           22.0,
-                                                           23,
-                                                           23.0,
-                                                           -1,
-                                                           true,
-                                                           25,
-                                                           25.0,
-                                                           "26",
-                                                           27})) {
+        for (const auto& revision :
+             nlohmann::json::array({nullptr, 17,   18, 19,   19.0, 20,   20.0, 21,   21.0, 22, 22.0,
+                                    23,      23.0, -1, true, 25,   25.0, 26,   26.0, "27", 28})) {
             SCOPED_TRACE(path.filename().string() + " " + revision.dump());
             auto document = nlohmann::json::parse(bytes);
             if (revision.is_null())
@@ -774,9 +758,9 @@ TEST_F(WorldOpenRefusal, OlderAuthorityRevisionRefusedBeforeAnyChunkReadOrReplac
             const auto inspected = Persistence::InspectSavedWorld(root, "fixture");
             const auto superseded =
                 revision.is_null() || (revision.is_number_integer() && revision.get<int>() >= 17 &&
-                                       revision.get<int>() < 26);
+                                       revision.get<int>() < 27);
             const auto reason = superseded       ? "Create a new world"
-                                : revision == 27 ? "future"
+                                : revision == 28 ? "future"
                                                  : "corrupt";
             EXPECT_NE(inspected.error.find("authority rules revision"), std::string::npos)
                 << inspected.error;
@@ -968,7 +952,7 @@ TEST_F(WorldOpenRefusal, IndexedAuthorityRevisionCheckedBeforeSnapshotFingerprin
          {directory / "world_info.json", WorldSaveService::world_manifest_path(directory)}) {
         const auto bytes = Read(path);
         auto document = nlohmann::json::parse(bytes);
-        EXPECT_EQ(document.value("authorityRulesRevision", 0), 26);
+        EXPECT_EQ(document.value("authorityRulesRevision", 0), 27);
         document.erase("authorityRulesRevision");
         Write(path, document.dump());
         const auto before = DiskBytes(directory);
@@ -2391,7 +2375,7 @@ TEST_F(WorldOpenRefusal, NonEmbeddedRevisionSixHillsPreservesTerrainIdentity) {
     EXPECT_TRUE(params.structures_enabled);
     EXPECT_TRUE(params.surface_breaks_enabled);
     EXPECT_EQ(World::ComputeTerrainParamsHash(params, session.GetWorldSystem()->get_seed()),
-              16636010052247870746ull);
+              15049248298647457776ull);
     EXPECT_EQ(session.GetLastLoadedChunkCount(), 1u);
     EXPECT_EQ(DiskBytes(root), before);
 }
@@ -3042,7 +3026,8 @@ void PreparePendingSnapshot(GameSession& session,
 
     chunk->heightmap_data.front() = 42.0f;
     chunk->mark_voxel_data_dirty();
-    registry.get<Components::PlantGrowthComponent>(plant).growth_points = 123;
+    registry.patch<Components::PlantGrowthComponent>(
+        plant, [](auto& growth) { growth.growth_points = 123; });
     energy->QueueDeposit(2, 0, 0, 0, 1000);
     ASSERT_NO_FATAL_FAILURE(ApplySnapshotTestEnergy(session, 0));
 }
@@ -3330,6 +3315,46 @@ void ExpectCaptureSubHashes(const Persistence::WorldStreamingStateSubHashes& act
     EXPECT_EQ(actual.weather, expected.weather);
     EXPECT_EQ(actual.aether, expected.aether);
     EXPECT_EQ(actual.aether_state, expected.aether_state);
+}
+
+// A composite that moves must name the part that moved it.
+TEST(AuthorityHashCapture, EveryRawContributorHasItsOwnNamedPart) {
+    namespace P = Persistence;
+    WorldStreamingState state;
+    const std::array<std::pair<const char*, std::string P::AuthorityRuntimeHashes::*>, 4> parts{
+        {{"components", &P::AuthorityRuntimeHashes::components},
+         {"containers", &P::AuthorityRuntimeHashes::containers},
+         {"destruction", &P::AuthorityRuntimeHashes::destruction},
+         {"trace_fields", &P::AuthorityRuntimeHashes::trace_fields}}};
+    const auto empty = P::CaptureAuthorityHashes(state, 0);
+    ASSERT_TRUE(empty.capture.has_value());
+    if (!empty.capture)
+        return;
+    std::map<std::string, std::string> none;
+    for (const auto& [name, member] : parts)
+        none.emplace(name, "");
+    EXPECT_EQ(empty.capture->sub.contributors, none);
+    for (const auto& [name, member] : parts) {
+        SCOPED_TRACE(name);
+        P::AuthorityRuntimeHashes runtime;
+        runtime.*member = "state";
+        const auto changed = P::CaptureAuthorityHashes(state, 0, std::nullopt, {}, runtime);
+        ASSERT_TRUE(changed.capture.has_value());
+        if (!changed.capture)
+            return;
+        EXPECT_NE(changed.capture->composite, empty.capture->composite);
+        auto expected = none;
+        expected[name] = P::StableChecksum("state");
+        EXPECT_EQ(changed.capture->sub.contributors, expected);
+        // The part is a report only: a capture without parts gives the same composite.
+        const auto alone = P::CaptureAuthorityHashes(
+            state, 0, std::nullopt, {}, runtime, P::AuthorityCaptureParts::Composite);
+        ASSERT_TRUE(alone.capture.has_value());
+        if (!alone.capture)
+            return;
+        EXPECT_EQ(alone.capture->composite, changed.capture->composite);
+        EXPECT_TRUE(alone.capture->sub.contributors.empty());
+    }
 }
 
 TEST(AuthorityHashCapture, PreparationKeepsLegacyPrecedenceAndRegionalFolds) {
@@ -6065,28 +6090,28 @@ TEST_F(WorldOpenRefusal, OwnerContinuationTransientSnapshotsRetainOwnersAndMetad
           std::string("{\"seed\":\"1337\",\"seedConversionVersion\":1,"
                       "\"resolvedSeed\":1337}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":26,\"seed\":"),
+                      "\"authorityRulesRevision\":27,\"seed\":"),
           std::string("[]"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":26,\"seed\":\"\"}"),
+                      "\"authorityRulesRevision\":27,\"seed\":\"\"}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":26,\"seed\":1337}"),
+                      "\"authorityRulesRevision\":27,\"seed\":1337}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":26,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":27,\"seed\":\"1337\","
                       "\"resolvedSeed\":1337}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":26,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":27,\"seed\":\"1337\","
                       "\"seedConversionVersion\":1}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":26,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":27,\"seed\":\"1337\","
                       "\"seedConversionVersion\":2,"
                       "\"resolvedSeed\":1337}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":26,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":27,\"seed\":\"1337\","
                       "\"seedConversionVersion\":1,"
                       "\"resolvedSeed\":1338}"),
           std::string("{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                      "\"authorityRulesRevision\":26,\"seed\":\"1337\","
+                      "\"authorityRulesRevision\":27,\"seed\":\"1337\","
                       "\"seedConversionVersion\":1,"
                       "\"resolvedSeed\":4294967296}")}) {
         SCOPED_TRACE(invalid);
@@ -6106,10 +6131,10 @@ TEST_F(WorldOpenRefusal, OwnerContinuationTransientSnapshotsRetainOwnersAndMetad
     for (const auto& compatible :
          {nlohmann::json{{"container_version", WorldSaveService::kContainerVersion},
                          {"terrainGenerationRevision", 1},
-                         {"authorityRulesRevision", 26}},
+                         {"authorityRulesRevision", 27}},
           nlohmann::json{{"container_version", WorldSaveService::kContainerVersion},
                          {"terrainGenerationRevision", 1},
-                         {"authorityRulesRevision", 26},
+                         {"authorityRulesRevision", 27},
                          {"seed", "1337"},
                          {"seedConversionVersion", world::kSeedConversionVersion},
                          {"resolvedSeed", 1337u},
@@ -6505,9 +6530,11 @@ TEST_P(CompleteSaveFailure, SiblingWriterFailureKeepsMetadataAndDirtyChunksPendi
     session->SetSpawnPoint(Vec3(21, 22, 23));
     chunk->heightmap_data.front() = 47.0f;
     chunk->mark_voxel_data_dirty();
-    auto plants = session->GetRegistry().view<Components::PlantGrowthComponent>();
-    for (auto plant : plants)
-        plants.get<Components::PlantGrowthComponent>(plant).growth_points += 7;
+    const auto plants = session->GetRegistry().view<const Components::PlantGrowthComponent>();
+    for (const auto plant : plants) {
+        session->GetRegistry().patch<Components::PlantGrowthComponent>(
+            plant, [](auto& growth) { growth.growth_points += 7; });
+    }
     session->GetEnergyFieldState()->QueueDeposit(7, 0, 0, 0, 500);
     ASSERT_NO_FATAL_FAILURE(ApplySnapshotTestEnergy(*session, 0));
 
@@ -8412,7 +8439,7 @@ TEST_F(WorldOpenRefusal, ClockAmbientAnchorsRefuseOutOfDomainCoordinatesBeforeAd
     const auto input = root / "ambient-input";
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 26},
+                               {"authorityRulesRevision", 27},
                                {"seed", "1337"}};
     world::WorldClock(4).write_metadata(metadata);
     GameSession live;
@@ -8518,7 +8545,7 @@ TEST_F(WorldOpenRefusal, ScheduleAdmissionIsAtomicAcrossReadersAndWriters) {
     const auto script = ShortWeatherScript();
     const nlohmann::json valid = {{"container_version", P::kScheduledWeatherMetadataVersion},
                                   {"terrainGenerationRevision", 1},
-                                  {"authorityRulesRevision", 26},
+                                  {"authorityRulesRevision", 27},
                                   {"weatherSchedule", script.canonical_bytes()},
                                   {"weatherScheduleTick", 4},
                                   {"weatherScheduleAnchor", {0.0f, 0.0f, 0.0f}}};
@@ -8872,7 +8899,7 @@ TEST_F(WorldOpenRefusal, ScheduleClockWithoutCalendarDoesNotRewindAnExistingLedg
     const auto script = ShortWeatherScript();
     const nlohmann::json metadata = {{"container_version", P::kScheduledWeatherMetadataVersion},
                                      {"terrainGenerationRevision", 1},
-                                     {"authorityRulesRevision", 26},
+                                     {"authorityRulesRevision", 27},
                                      {"weatherSchedule", script.canonical_bytes()},
                                      {"weatherScheduleTick", 4},
                                      {"weatherScheduleAnchor", {0.0f, 0.0f, 0.0f}}};
@@ -9146,7 +9173,7 @@ TEST_F(WorldOpenRefusal, ScheduledMetadataRoundTripsBothClockBackendsAndLegacyBy
         }
     }
     const std::string legacy = "{\"container_version\":2,\"terrainGenerationRevision\":1,"
-                               "\"authorityRulesRevision\":26,\"extension\":\"retained\"}\n";
+                               "\"authorityRulesRevision\":27,\"extension\":\"retained\"}\n";
     const auto output = root / "legacy-metadata";
     fs::create_directories(output);
     ASSERT_TRUE(WorldSaveService::save_metadata(legacy, output));
@@ -9159,7 +9186,7 @@ TEST_F(WorldOpenRefusal, ScheduledMetadataRoundTripsBothClockBackendsAndLegacyBy
     const nlohmann::json indexed_metadata = {
         {"container_version", WorldSaveService::kIndexedMetadataVersion},
         {"terrainGenerationRevision", 1},
-        {"authorityRulesRevision", 26},
+        {"authorityRulesRevision", 27},
         {"snapshotFormat", 1},
         {"extension", "retained"}};
     const auto indexed_bytes = indexed_metadata.dump(4) + "\n";

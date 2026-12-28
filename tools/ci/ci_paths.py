@@ -38,6 +38,7 @@ PYTHON_TESTS = (
     "tools/gates/test_temporal_assembly.py",
     "tools/gates/test_shader_scenes.py",
     "tools/test_frozen_terrain_presets.py",
+    "tools/test_land_look_limits.py",
     "tools/roadmap/test_generate_roadmap.py",
     "test/tools/test_regenerate_region_fixtures.py",
     "tools/gates/test_diagnostic_rois.py",
@@ -57,6 +58,7 @@ PYTHON_TESTS = (
     "tools/gates/test_visual_lint.py",
     "test/tools/test_runtime_config_contract.py",
     "test/tools/test_server_discovery_wiring.py",
+    "test/tools/test_play_together_wiring.py",
     "test/tools/test_inline_texture_qualification.py",
     "test/tools/test_graphics_ui_contract.py",
     "test/tools/test_platform_services_contract.py",
@@ -108,6 +110,7 @@ PYTHON_TESTS = (
     "tools/ci/test_load_sensitive_tests.py",
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
+    "tools/ci/test_source_lists.py",
     "tools/ci/test_public_api.py",
     "tools/ci/test_workflow_ccache_provisioning.py",
     "tools/ci/test_workflow_fast_linker.py",
@@ -187,6 +190,9 @@ PYTHON_TESTS = (
     "tools/perf/test_far_world_report.py",
     "tools/gates/test_far_ladder_oracle.py",
     "tools/perf/test_perf.py",
+    "tools/perf/test_profile.py",
+    "tools/perf/test_coarse_vertex_wiring.py",
+    "tools/perf/test_step_marker_processes.py",
     "tools/perf/test_plan_qualification.py",
     "tools/perf/test_prepare_server_comparison.py",
     "tools/perf/test_reference_workloads.py",
@@ -224,6 +230,17 @@ PYTHON_TESTS = (
     "tools/release/test_cross_platform_determinism.py",
     "tools/assets/test_acquire.py",
     "tools/assets/test_check_provenance.py",
+    "tools/assets/test_character_kit.py",
+    "tools/assets/test_fit_matrix.py",
+    "tools/assets/test_grip_profile.py",
+    "tools/assets/test_pose_samples.py",
+    "tools/assets/test_refusal_cases.py",
+    "tools/assets/test_render_item_pictures.py",
+    "tools/assets/test_review_pairs.py",
+    "tools/assets/test_solid_mass.py",
+    "tools/golden_path/test_evidence.py",
+    "tools/golden_path/test_workflow.py",
+    "tools/golden_path/test_tracks.py",
     "tools/assets/test_validate_prop_container.py",
     "tools/audio/test_bank_validate.py",
     "tools/audio/test_loudness_spectral_reference.py",
@@ -395,6 +412,7 @@ PYTHON_SELF_CHECKS = {
     "tools/blender/validate_glb.py": (
         "tools/blender/test_validate_glb.py",
         "tools/blender/test_validate_glb_kit.py",
+        "tools/assets/test_validate_creature.py",
     ),
     "tools/blender/test_validate_glb.py": ("tools/blender/test_validate_glb.py",),
     "tools/blender/test_validate_glb_kit.py": ("tools/blender/test_validate_glb_kit.py",),
@@ -402,7 +420,11 @@ PYTHON_SELF_CHECKS = {
     "tools/blender/test_qualify_exports.py": ("tools/blender/test_qualify_exports.py",),
     "tools/assets/physical_materials.py": ("tools/assets/test_physical_materials.py",),
     "tools/assets/test_physical_materials.py": ("tools/assets/test_physical_materials.py",),
-    "tools/assets/asset_kit.py": ("tools/assets/test_asset_kit.py",),
+    "tools/assets/validate_creature.py": ("tools/assets/test_validate_creature.py",),
+    "tools/assets/test_validate_creature.py": ("tools/assets/test_validate_creature.py",),
+    "tools/assets/asset_kit.py": ("tools/assets/test_asset_kit.py", "tools/assets/test_cover_surface.py"),
+    "tools/assets/cover_surface.py": ("tools/assets/test_cover_surface.py",),
+    "tools/assets/test_cover_surface.py": ("tools/assets/test_cover_surface.py",),
     "tools/assets/test_asset_kit.py": ("tools/assets/test_asset_kit.py",),
     "tools/assets/matlib.py": ("tools/assets/test_matlib.py",),
     "tools/assets/test_matlib.py": ("tools/assets/test_matlib.py",),
@@ -549,7 +571,9 @@ NATIVE_PYTHON_INPUTS = frozenset({
     "test/fixtures/world_content/world_kit.py",
     "tools/assets/prepare_kit_browser.py", "tools/assets/make_matlib_seed.py",
     "tools/assets/matlib.py", "tools/assets/test_matlib.py", "tools/assets/asset_kit.py", "tools/assets/physical_materials.py",
+    "tools/assets/cover_surface.py",
     "tools/ui/check_l10n_a11y.py",
+    "tools/blender/authoring/probes/test_probes.py",
 })
 SERVER_PERF_PYTHON_PREFIXES = ("tools/perf/", "tools/persistence/")
 
@@ -730,7 +754,7 @@ def classify_shader_scenes(root: Path, event: str, base: str, head: str) -> bool
 NATIVE_CONTRACT_DIRECTORY = "tools/qualify/"
 NATIVE_CONTRACT_NAMES = (
     "plan", "process", "manifest", "lab", "recovery", "repeats", "server", "matrix",
-    "soak", "regions", "fields", "cadence", "ladder", "night", "sweep", "end_to_end", "evidence",
+    "soak", "regions", "fields", "cadence", "ladder", "night", "sweep", "end_to_end", "evidence", "backend",
 )
 NATIVE_CONTRACT_TESTS = tuple(f"{NATIVE_CONTRACT_DIRECTORY}test_native_{name}.py"
                               for name in NATIVE_CONTRACT_NAMES)
@@ -776,7 +800,8 @@ def tracked_paths(root: Path) -> list[str]:
 
 def _python_runner(argv: list[str]) -> tuple[set[str], list[tuple[PurePosixPath, str]]]:
     """Recognize script execution and unittest discovery, not arbitrary .py arguments."""
-    if not argv or not re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?|\$\{Python3?_EXECUTABLE\}", argv[0]):
+    if not argv or not re.fullmatch(
+            r"python(?:3(?:\.\d+)?)?(?:\.exe)?|\$\{Python3?_EXECUTABLE\}|\$\{_vl_python\}", argv[0]):
         return set(), []
     index = 1
     while index < len(argv):

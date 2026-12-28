@@ -5,6 +5,7 @@
 
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/ExposureModel.h"
+#include "luminumbra_client/rendering/GroundPatch.h"
 #include "luminumbra_client/rendering/LocalPrecipitation.h"
 #include "luminumbra_client/rendering/SunLightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
@@ -14,9 +15,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -64,6 +67,13 @@ protected:
                     std::vector<std::uint32_t>& actual,
                     std::vector<std::uint32_t>& expected);
     void GrassPrefixParity();
+    void TerrainDetail();
+
+    // The pixel scenes are references from software GL. A scene that only measures time may
+    // run on any renderer and say which one it ran on.
+    virtual bool RequiresSoftwareRenderer() const {
+        return true;
+    }
 
     void SetUp() override {
         initialized = glfwInit() == GLFW_TRUE;
@@ -78,7 +88,9 @@ protected:
         ASSERT_NE(gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress)), 0);
         ASSERT_NE(glGetString(GL_RENDERER), nullptr);
         const std::string renderer(reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
-        ASSERT_NE(renderer.find("llvmpipe"), std::string::npos) << renderer;
+        if (RequiresSoftwareRenderer()) {
+            ASSERT_NE(renderer.find("llvmpipe"), std::string::npos) << renderer;
+        }
         RecordProperty("renderer", renderer);
         glDisable(GL_DITHER);
         glDisable(GL_BLEND);
@@ -1406,6 +1418,130 @@ TEST_F(ShaderScene, TreeImpostorAtlasCutout) {
     ASSERT_FALSE(HasFailure());
     Save("tree-cutout", pixels);
 }
+
+// Continue the Soil/Grass draw with a known water surface and synthetic mip
+// levels. The saved reference stays independent of contact and texture detail.
+void ShaderScene::TerrainDetail() {
+    using Luminumbra::Rendering::GroundPatch;
+    const auto read = [](int x, int y) {
+        glm::vec4 sample;
+        glReadPixels(x, y, 1, 1, GL_RGBA, GL_FLOAT, &sample);
+        return sample;
+    };
+    const auto dry = read(64, 64);
+    constexpr float grass = 64.5f / Size;
+    EXPECT_NEAR(dry.a, .9f - .1f * grass, 1e-5f);
+    constexpr int side = GroundPatch::side;
+    const float packed = GroundPatch::BankHeight(.25f, .25f);
+    std::vector<glm::vec4> ground(side * side, glm::vec4(0, 0, 0, packed));
+    glActiveTexture(GL_TEXTURE14);
+    glBindTexture(GL_TEXTURE_2D, textures[2]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, side, side, 0, GL_RGBA, GL_FLOAT, ground.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    for (int y : {16, 64, 80, 104, 127}) {
+        SCOPED_TRACE(y);
+        const float height = (static_cast<float>(y) + .5f) * 2 / Size - 1;
+        const float wet = std::clamp(.25f - height + .65f, 0.f, 1.f);
+        const auto bank = read(64, y);
+        const glm::vec3 expected = glm::vec3(dry) * (1.f - .42f * wet);
+        EXPECT_LT(glm::distance(glm::vec3(bank), expected), 1e-5f);
+        EXPECT_NEAR(bank.a, dry.a * (1.f - .48f * wet), 1e-5f);
+    }
+    // Only the positive-X half of the footprint stays wet across the wrap.
+    const glm::vec4 absent(0, 0, 0, GroundPatch::unknown);
+    std::fill(ground.begin(), ground.end(), absent);
+    ground[0].a = packed;
+    ground[(side - 1) * side].a = packed;
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, side, side, GL_RGBA, GL_FLOAT, ground.data());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    EXPECT_NEAR(read(64, 16).a, dry.a * (1.f - .48f * (.5f + 1.f / Size)), 1e-5f);
+    // A wet riverbed four metres overhead must leave this cave dry.
+    const glm::vec4 overhead(0, 0, 0, GroundPatch::BankHeight(4, 4.5f));
+    std::fill(ground.begin(), ground.end(), overhead);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, side, side, GL_RGBA, GL_FLOAT, ground.data());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    EXPECT_LT(glm::distance(read(64, 64), dry), 1e-5f);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    // The sharp Soil sample lies in a hollow, while Grass matches its local
+    // mean. Test normalization via roughness, independent of the albedo tint.
+    glActiveTexture(GL_TEXTURE1);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    for (int mip = 0, width = 8; width > 0; ++mip, width /= 2) {
+        const auto count = static_cast<std::size_t>(width * width);
+        std::vector<glm::vec4> image(3 * count, glm::vec4(.25f));
+        std::fill_n(image.begin(), count, glm::vec4(.5f, .5f, 1, 1));
+        if (mip == 0)
+            std::fill_n(image.data() + count, count, glm::vec4(.125f));
+        glTexImage3D(GL_TEXTURE_2D_ARRAY,
+                     mip,
+                     GL_RGBA32F,
+                     width,
+                     width,
+                     3,
+                     0,
+                     GL_RGBA,
+                     GL_FLOAT,
+                     image.data());
+    }
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    EXPECT_NEAR(read(64, 64).a, .9f - .1f * grass / (1.f - .175f), 1e-5f);
+    glUniform1f(Uniform("u_lodBias"), -.5f);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    EXPECT_NEAR(read(64, 64).a, dry.a, 1e-5f);
+    glUniform1f(Uniform("u_lodBias"), 0);
+
+    // One-metre stripes repeat at the two pixels below. Only the rotated
+    // projection crosses the stripe edge. Sand's existing finer layer samples
+    // the same half at both positions.
+    std::array<glm::vec4, 64> stripes{};
+    for (std::size_t i = 0; i < stripes.size(); ++i)
+        stripes[i] = glm::vec4(i % 8 < 4 ? .125f : .375f);
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, 8, 8, 1, GL_RGBA, GL_FLOAT, stripes.data());
+    glActiveTexture(GL_TEXTURE0);
+    constexpr auto column = std::to_array<glm::vec4>(
+        {{0, .8f, 1, 0}, {1 / 255.f, 0, 1 / 64.f, 1}, {0, 1, 0, 0}, {1, 1, 1, 1}});
+    glDisableVertexAttribArray(2);
+    glm::mat4 projection(1);
+    projection[2][2] = .001f;
+    glUniformMatrix4fv(Uniform("projection"), 1, GL_FALSE, &projection[0][0]);
+    const auto difference = [&](float distance, bool flat) {
+        glm::mat4 model(1);
+        if (flat) {
+            // Lay the quad in XZ and look straight down at it.
+            model[1] = glm::vec4(0, 0, -1, 0);
+            model[2] = glm::vec4(0, 1, 0, 0);
+            glVertexAttrib3f(1, 0, 0, 1);
+        } else {
+            // Keep the bank's up normal to isolate XY detail from slope substitution.
+            glVertexAttrib3f(1, 0, 1, 0);
+        }
+        glm::mat4 view = glm::transpose(model);
+        view[3][2] = -distance;
+        const glm::mat3 normalView(view);
+        glUniformMatrix4fv(Uniform("model"), 1, GL_FALSE, &model[0][0]);
+        glUniformMatrix4fv(Uniform("view"), 1, GL_FALSE, &view[0][0]);
+        glUniformMatrix3fv(Uniform("u_normalViewMatrix"), 1, GL_FALSE, &normalView[0][0]);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        return std::abs(read(86, 64).r - read(22, 64).r);
+    };
+    for (int id = 1; id <= 5; ++id) {
+        SCOPED_TRACE(id);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, id, 0, 1, 4, GL_RGBA, GL_FLOAT, column.data());
+        glVertexAttribI1ui(2, static_cast<GLuint>(id));
+        for (const bool flat : {false, true}) {
+            SCOPED_TRACE(flat);
+            EXPECT_LT(difference(90, flat), 1e-5f);
+            EXPECT_GT(difference(2, flat), .01f);
+        }
+    }
+    glUniform1i(Uniform("u_macroRockOverlay"), 0);
+    EXPECT_LT(difference(2, true), 1e-5f);
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST_F(ShaderScene, TerrainMaterialTransition) {
     const GLuint vertex = Compile(GL_VERTEX_SHADER, "g_buffer.vert");
     const GLuint fragment = Compile(GL_FRAGMENT_SHADER, "g_buffer.frag");
@@ -1569,15 +1705,15 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
         {2 / 255.f, 0, 3 / 64.f, 1}, // texture layers
         {0, 1, 0, 0},
         {0, 1, 0, 0}, // scale
-        {1, .95f, .9f, 1},
-        {1, .96f, .9f, 1}, // tint
+        {.92f, .88f, .82f, 1},
+        {.86f, 1, .82f, 1}, // tint
     });
     glActiveTexture(GL_TEXTURE0);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 2, 0, 2, 4, GL_RGBA, GL_FLOAT, columns.data());
     constexpr auto layers = std::to_array<glm::vec4>({
         {.5f, .5f, 1, 1}, // flat normal
-        {.114f, .061f, .041f, 1},
-        {.056f, .071f, .014f, 1},
+        {.110f, .063f, .039f, 1},
+        {.062f, .086f, .024f, 1},
     });
     glActiveTexture(GL_TEXTURE1);
     glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA32F, 1, 1, 3, 0, GL_RGBA, GL_FLOAT, layers.data());
@@ -1588,6 +1724,8 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
         const auto i = 3 * (y * Size + x);
         return glm::vec3(pixels[i], pixels[i + 1], pixels[i + 2]);
     };
+    TerrainDetail();
+    ASSERT_FALSE(HasFatalFailure());
     ReleaseDraw();
 
     // The high ecology camera starts at TOD .05 in midwinter. Read the full
@@ -1628,8 +1766,8 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
     const auto key =
         R::SunBaseHue() * R::SunIrradiance(glm::vec3(1), glm::vec3(1), sun.upFactor) * tint;
     const auto light = R::SurfaceSkyAmbient(ambient, sun.elevationRad) + .2f * key;
-    const glm::vec3 drySoil(.114f, .061f * .95f, .041f * .90f);
-    const glm::vec3 grass(.056f, .071f * .96f, .014f * .90f);
+    const glm::vec3 drySoil(.110f * .92f, .063f * .88f, .039f * .82f);
+    const glm::vec3 grass(.062f * .86f, .086f, .024f * .82f);
     for (const auto y : {16u, 56u, 64u, 72u, 127u}) {
         SCOPED_TRACE(y); // submerged, waterline and dry control
         const glm::vec3 soil = albedo(0, y);
@@ -2631,7 +2769,7 @@ TEST_F(ShaderScene, GrassHasSeparatedBladesAndClutterHasCutoutCorners) {
     ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
     glDisable(GL_CULL_FACE);
     glViewport(0, 0, Size, Size);
-    // Four fixed draws, each with 12 vertices and a 128-square RGBA readback.
+    // Five fixed draws, each with 12 vertices and a 128-square RGBA readback.
     std::array<float, PixelCount * 4> pixels{};
     const auto alpha = [&pixels](int x, int y) {
         return pixels[(static_cast<std::size_t>(y) * Size + static_cast<std::size_t>(x)) * 4 + 3];
@@ -2662,6 +2800,19 @@ TEST_F(ShaderScene, GrassHasSeparatedBladesAndClutterHasCutoutCorners) {
     EXPECT_GT(alpha(64, 40), .9f);
     EXPECT_EQ(alpha(50, 40), 0);
     EXPECT_EQ(alpha(78, 40), 0);
+    EXPECT_GT(alpha(70, 108), .2f);
+    const auto blade = (40 * Size + 64) * 4;
+    const float nearGreen = pixels[blade + 1];
+
+    // Halfway through the fade the lower blade still has half coverage.
+    // The high tip has settled and the green approaches the darker turf.
+    glUniform3f(Uniform("u_cameraPos"), 0, -.8f, 15);
+    draw(1);
+    ASSERT_FALSE(HasFailure());
+    EXPECT_NEAR(alpha(64, 40), .5f, .01f);
+    EXPECT_EQ(alpha(70, 108), 0);
+    EXPECT_LT(pixels[blade + 1], nearGreen * .9f);
+    glUniform3f(Uniform("u_cameraPos"), 0, 0, 3);
 
     draw(0);
     ASSERT_FALSE(HasFailure());
@@ -2687,6 +2838,204 @@ TEST_F(ShaderScene, GrassHasSeparatedBladesAndClutterHasCutoutCorners) {
     for (std::size_t pixel = 0; pixel < PixelCount; ++pixel) {
         EXPECT_EQ(pixels[pixel * 4 + 3], 0) << "fully faded cards must leave no silhouette";
     }
+}
+
+// The foliage program over one cover card, with a kit's surface page bound as three layered
+// images. Page one is bound by the page vectors; page zero is the drawn blade.
+class CoverScene : public ShaderScene {
+protected:
+    std::array<GLuint, 3> maps{};
+    std::array<float, PixelCount * 4> pixels{};
+
+    // Only a measuring run (tools/perf/cover_patch_cost.py) leaves software GL. The pixel scene
+    // of this fixture never runs with the variable set.
+    bool RequiresSoftwareRenderer() const override {
+        return std::getenv("LUMINUMBRA_MEASURE_COVER_PATCH") == nullptr;
+    }
+
+    void TearDown() override {
+        glDeleteTextures(static_cast<GLsizei>(maps.size()), maps.data());
+        ShaderScene::TearDown();
+    }
+
+    void Prepare() {
+        program = Link(Compile(GL_VERTEX_SHADER, "foliage.vert"),
+                       Compile(GL_FRAGMENT_SHADER, "foliage.frag"));
+        ASSERT_NE(program, 0u);
+        glUseProgram(program);
+        constexpr auto identity =
+            std::to_array<float>({1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+        for (const auto* name : {"u_view", "u_projection"})
+            glUniformMatrix4fv(Uniform(name), 1, GL_FALSE, identity.data());
+        glUniform3f(Uniform("u_cameraPos"), 0, 0, 3);
+        glUniform1f(Uniform("u_fadeStart"), 10);
+        glUniform1f(Uniform("u_fadeEnd"), 20);
+        glUniform3f(Uniform("u_sunColor"), 1, 1, 1);
+        glUniform3f(Uniform("u_moonDir"), 0, 1, 0);
+        glUniform3f(Uniform("u_ambientColor"), .05f, .05f, .05f);
+
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glVertexAttrib3f(0, 0, -.8f, 0);
+        glVertexAttrib2f(1, .8f, 1.6f);
+        glVertexAttrib4f(2, .5f, .5f, .5f, 0);
+        glVertexAttrib2f(3, 0, 0);
+        glVertexAttrib1f(4, 0);
+        glVertexAttrib1f(5, 0);
+        glGenFramebuffers(1, &framebuffer);
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        glGenTextures(1, attachments.data());
+        glBindTexture(GL_TEXTURE_2D, attachments[0]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, Size, Size, 0, GL_RGBA, GL_FLOAT, nullptr);
+        glFramebufferTexture2D(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, attachments[0], 0);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+        glDisable(GL_CULL_FACE);
+        glViewport(0, 0, Size, Size);
+
+        // One layer each of green with full cut-out, a flat normal, and a surface image whose
+        // alpha holds the leaf thickness.
+        glGenTextures(static_cast<GLsizei>(maps.size()), maps.data());
+        const std::array<std::array<std::uint8_t, 4>, 3> texels{
+            {{70, 190, 60, 255}, {128, 128, 255, 255}, {255, 160, 0, 255}}};
+        for (std::size_t map = 0; map < maps.size(); ++map) {
+            std::vector<std::uint8_t> data;
+            for (int i = 0; i < 16; ++i)
+                data.insert(data.end(), texels[map].begin(), texels[map].end());
+            glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(map));
+            glBindTexture(GL_TEXTURE_2D_ARRAY, maps[map]);
+            glTexImage3D(GL_TEXTURE_2D_ARRAY,
+                         0,
+                         GL_RGBA8,
+                         4,
+                         4,
+                         1,
+                         0,
+                         GL_RGBA,
+                         GL_UNSIGNED_BYTE,
+                         data.data());
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        }
+        glUniform1i(Uniform("u_coverColor"), 0);
+        glUniform1i(Uniform("u_coverNormal"), 1);
+        glUniform1i(Uniform("u_coverOrm"), 2);
+    }
+
+    // The page's vectors are the transmitted tint and light, the back tint and cut-off, then
+    // thickness in alpha, a drawn back, and the page marked as bound.
+    void Draw(float page,
+              float sun_travel_z,
+              float transmitted,
+              float bound,
+              GLsizei count = 1,
+              bool read = true) {
+        std::array<float, 48 * 4> vectors{};
+        const auto first = std::to_array<float>(
+            {.3f, .9f, .3f, transmitted, .8f, .9f, .8f, .5f, 1.f, 1.f, bound, 0.f});
+        std::copy(first.begin(), first.end(), vectors.begin());
+        glUniform4fv(Uniform("u_coverPage[0]"), 48, vectors.data());
+        glUniform3f(Uniform("u_sunDirection"), 0, 0, sun_travel_z);
+        glVertexAttrib1f(6, 1024.f * page);
+        constexpr std::array<float, 4> clear{};
+        glClearBufferfv(GL_COLOR, 0, clear.data());
+        glDrawArraysInstanced(GL_TRIANGLES, 0, 12, count);
+        if (read)
+            glReadPixels(0, 0, Size, Size, GL_RGBA, GL_FLOAT, pixels.data());
+        ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    }
+};
+
+// A cover card whose surface page comes from a kit: the page's colour reaches the screen, light
+// from behind crosses the leaf where its thickness allows, and a draw with no bound page is the
+// plain blade as before.
+TEST_F(CoverScene, ALeafIsLitFromBehindAndAPageNeverBoundKeepsTheBlade) {
+    Prepare();
+    ASSERT_FALSE(HasFailure());
+    const auto centre = (64 * Size + 64) * 4;
+    // The sun travels away from the eye (front lit), and toward it (the leaf is backlit).
+    Draw(1, -1, 0, 1);
+    ASSERT_FALSE(HasFailure());
+    const float front_green = pixels[centre + 1], front_red = pixels[centre];
+    EXPECT_GT(pixels[centre + 3], .9f);
+    EXPECT_GT(front_green, front_red) << "the page's green colour reaches the screen";
+
+    Draw(1, 1, 0, 1);
+    ASSERT_FALSE(HasFailure());
+    const float behind_dark = pixels[centre + 1];
+    EXPECT_LT(behind_dark, front_green * .5f) << "without leaf light the far side stays dark";
+
+    Draw(1, 1, .8f, 1);
+    ASSERT_FALSE(HasFailure());
+    const float behind_lit = pixels[centre + 1];
+    EXPECT_GT(behind_lit, behind_dark * 2.f) << "light crosses a leaf that passes light";
+    EXPECT_GT(pixels[centre + 1], pixels[centre]) << "and takes the leaf's tint";
+
+    // The same card with the page unbound is the drawn blade, so it takes no page colour.
+    Draw(1, -1, 0, 0);
+    ASSERT_FALSE(HasFailure());
+    const float blade_green = pixels[centre + 1];
+    Draw(0, -1, 0, 1);
+    ASSERT_FALSE(HasFailure());
+    EXPECT_EQ(pixels[centre + 1], blade_green) << "no page and no flag draw the same blade";
+}
+
+// The cost of a dense patch of cover cards, drawn as blades and from a surface page. It stacks
+// every card on one spot, which is the worst case for overdraw. By default it draws a few cards
+// for a few frames, so that the measurement itself stays working. For the real figure:
+//   LUMINUMBRA_MEASURE_COVER_PATCH=1 [LUMINUMBRA_COVER_PATCH_CARDS=65536] shader_scene_render_test
+//     --gtest_filter=CoverScene.TheCostOfADensePatch
+// It prints one COVER_PATCH_DEVICE line (vendor, renderer and version, separated by '|') and one
+// COVER_PATCH_COST line with the mean milliseconds of each frame. Only a measuring run may leave
+// software GL; tools/perf/cover_patch_cost.py runs it and refuses software figures.
+TEST_F(CoverScene, TheCostOfADensePatch) {
+    Prepare();
+    ASSERT_FALSE(HasFailure());
+    const bool measuring = std::getenv("LUMINUMBRA_MEASURE_COVER_PATCH") != nullptr;
+    GLsizei cards = measuring ? 16384 : 16;
+    if (const char* text = measuring ? std::getenv("LUMINUMBRA_COVER_PATCH_CARDS") : nullptr)
+        cards = std::clamp(std::atoi(text), 1, 1 << 20);
+    const int warmup = measuring ? 5 : 1, frames = measuring ? 30 : 2;
+    // Mean milliseconds per frame of one kind of card: blade, surface page, or backlit page.
+    const auto measure = [&](float page, float travel, float transmitted, float bound) {
+        double total = 0;
+        for (int frame = 0; frame < warmup + frames; ++frame) {
+            glFinish();
+            const auto start = std::chrono::steady_clock::now();
+            Draw(page, travel, transmitted, bound, cards, false);
+            glFinish();
+            const std::chrono::duration<double, std::milli> taken =
+                std::chrono::steady_clock::now() - start;
+            if (frame >= warmup)
+                total += taken.count();
+        }
+        return total / frames;
+    };
+    const double blade = measure(0, -1, 0, 0);
+    const double page = measure(1, -1, 0, 1);
+    const double backlit = measure(1, 1, .8f, 1);
+    ASSERT_FALSE(HasFailure());
+    // The device identity travels with the figure so that a script can refuse software timings.
+    const auto text = [](GLenum name) {
+        const auto* value = glGetString(name);
+        return std::string(value ? reinterpret_cast<const char*>(value) : "");
+    };
+    std::printf("COVER_PATCH_DEVICE vendor=%s|renderer=%s|version=%s\n",
+                text(GL_VENDOR).c_str(),
+                text(GL_RENDERER).c_str(),
+                text(GL_VERSION).c_str());
+    std::printf("COVER_PATCH_COST cards=%d blade_ms=%.4f page_ms=%.4f backlit_ms=%.4f "
+                "page_over_blade=%.3f backlit_over_blade=%.3f\n",
+                static_cast<int>(cards),
+                blade,
+                page,
+                backlit,
+                page / blade,
+                backlit / blade);
+    EXPECT_GT(blade, 0.0);
+    EXPECT_GT(page, 0.0);
+    EXPECT_GT(backlit, 0.0);
 }
 
 TEST_F(ShaderScene, BirchAndPineTurnByStandAndKeepUnrampedCardsUnchanged) {

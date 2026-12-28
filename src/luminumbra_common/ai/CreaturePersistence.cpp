@@ -1,6 +1,8 @@
 #include "CreaturePersistence.h"
 #include "CreatureBehaviours.h"
+#include "CreatureBodyCodec.h"
 #include "CreatureReproductionSystem.h"
+#include "CreatureSquare.h"
 
 #include "InstinctPlanner.h"
 #include "StimulusChannels.h"
@@ -24,6 +26,7 @@
 #include "components/ThirstComponents.h"
 #include "core/WaterComponents.h"
 #include "persistence/PlantPersistence.h"
+#include "simulation/SimulationParticipantOrder.h"
 #include "world/ActiveRegionLedger.h"
 #include "world/GroundObjectStore.h"
 #include <luminumbra/core/Types.h>
@@ -51,6 +54,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -79,6 +83,13 @@ std::size_t ControllerBytes(const Json& value) {
     return std::min(kCreatureControllerStampBytes,
                     sizeof(R"(,"Controller":)") - 1 + value.dump().size());
 }
+// The text of one Body member, up to its fixed budget.
+std::size_t BodyTextBytes(const Json& value) {
+    return std::min(kMaxCreatureBodyTextBytes, sizeof(R"(,"Body":)") - 1 + value.dump().size());
+}
+std::size_t BodyByteCredit(std::size_t text_bytes) {
+    return std::min(text_bytes, kMaxCreatureBodyTotalBytes);
+}
 // Build the DOM through the public SAX handler API, checking budgets before insertion.
 // Arrays/objects are never materialized by an unbounded intermediate DOM parser.
 class BoundedCreatureJson : public nlohmann::json_sax<Json> {
@@ -88,22 +99,33 @@ class BoundedCreatureJson : public nlohmann::json_sax<Json> {
         std::size_t count = 0;
         std::size_t limit = 0;
         std::size_t controller_nodes = 0;
+        std::size_t body_nodes = 0;
     };
     std::vector<Frame> frames;
     std::size_t nodes = 0;
     std::size_t record_count = 0;
-    bool ControllerMember() const {
+    bool ComponentMember(std::string_view name) const {
         return frames.size() >= 4 && frames[0].value.is_object() && frames[0].key == "entities" &&
                frames[1].value.is_array() && frames[2].value.is_object() &&
                frames[2].key == "components" && frames[3].value.is_object() &&
-               frames[3].key == "Controller";
+               frames[3].key == name;
+    }
+    bool ControllerMember() const {
+        return ComponentMember("Controller");
+    }
+    bool BodyMember() const {
+        return bodies && ComponentMember("Body");
     }
     void Node() {
         if (ControllerMember() && frames[3].controller_nodes < kCreatureControllerStampNodes) {
             ++frames[3].controller_nodes;
             ++controller_nodes;
         }
-        Require(++nodes <= CreatureNodeLimit(record_count, controller_nodes),
+        if (BodyMember() && frames[3].body_nodes < kCreatureBodyNodes) {
+            ++frames[3].body_nodes;
+            ++body_nodes;
+        }
+        Require(++nodes <= CreatureNodeLimit(record_count, controller_nodes) + body_nodes,
                 "creature node limit");
     }
     void BeginValue() {
@@ -117,6 +139,8 @@ class BoundedCreatureJson : public nlohmann::json_sax<Json> {
     void Attach(Json value) {
         if (frames.size() == 4 && ControllerMember())
             controller_bytes += ControllerBytes(value);
+        if (frames.size() == 4 && BodyMember())
+            body_bytes += BodyTextBytes(value);
         if (frames.empty())
             result = std::move(value);
         else if (frames.back().value.is_array())
@@ -151,8 +175,16 @@ class BoundedCreatureJson : public nlohmann::json_sax<Json> {
     Json result;
     std::size_t controller_bytes = 0;
     std::size_t controller_nodes = 0;
+    std::size_t body_bytes = 0;
+    std::size_t body_nodes = 0;
+    bool bodies;
 
 public:
+    explicit BoundedCreatureJson(bool admit_bodies)
+        : bodies(admit_bodies) {}
+    std::size_t BodyByteCount() const {
+        return body_bytes;
+    }
     Json& Result() {
         return result;
     }
@@ -210,18 +242,24 @@ public:
 // Apply the same budgets to writer input without parsing or allocating a second DOM.
 void CheckJsonBudgets(const Json& document) {
     std::size_t nodes = 0, controller_nodes = 0, stamp_nodes = 0;
+    std::size_t body_nodes = 0, member_nodes = 0;
     const auto count = document.at("entities").size();
-    const auto node = [&](bool controller) {
+    const auto node = [&](bool controller, bool body) {
         if (controller && stamp_nodes < kCreatureControllerStampNodes) {
             ++stamp_nodes;
             ++controller_nodes;
         }
-        Require(++nodes <= CreatureNodeLimit(count, controller_nodes), "creature node limit");
+        if (body && member_nodes < kCreatureBodyNodes) {
+            ++member_nodes;
+            ++body_nodes;
+        }
+        Require(++nodes <= CreatureNodeLimit(count, controller_nodes) + body_nodes,
+                "creature node limit");
     };
     struct Frame {
         const Json* value = nullptr;
         Json::const_iterator next{};
-        bool entities = false, controller = false, entered = false;
+        bool entities = false, controller = false, body = false, entered = false;
     };
     // At most 32 structured levels, plus a scalar leaf at depth 32.
     std::array<Frame, 33> frames{};
@@ -231,7 +269,7 @@ void CheckJsonBudgets(const Json& document) {
         auto& frame = frames[depth];
         const auto& value = *frame.value;
         if (!frame.entered) {
-            node(frame.controller);
+            node(frame.controller, frame.body);
             frame.entered = true;
             if (value.is_structured()) {
                 Require(depth < 32, "creature nesting limit");
@@ -258,13 +296,17 @@ void CheckJsonBudgets(const Json& document) {
             continue;
         }
         const auto it = frame.next++;
-        bool controller = frame.controller;
+        bool controller = frame.controller, body = frame.body;
         if (value.is_object()) {
             if (depth == 3 && it.key() == "Controller") {
                 stamp_nodes = 0;
                 controller = true;
             }
-            node(controller);
+            if (depth == 3 && it.key() == "Body") {
+                member_nodes = 0;
+                body = true;
+            }
+            node(controller, body);
             Require(it.key().size() <= kMaxCreatureString, "creature string limit");
         }
         const bool entities = depth == 0 && value.is_object() && it.key() == "entities";
@@ -272,6 +314,7 @@ void CheckJsonBudgets(const Json& document) {
                            .next = {},
                            .entities = entities,
                            .controller = controller,
+                           .body = body,
                            .entered = false};
     }
 }
@@ -304,6 +347,7 @@ void Scalar(const Json& j, T& value) {
 struct Context {
     const entt::registry* registry = nullptr;
     const IdMap* ids = nullptr;
+    bool ecology = false;
 };
 Identity DurableReference(const entt::registry& registry, entt::entity e) {
     if (e == entt::null)
@@ -324,6 +368,21 @@ Identity DurableReference(const entt::registry& registry, entt::entity e) {
         return {"plant", identity->id};
     }
     throw std::invalid_argument("creature reference has no supported durable identity");
+}
+
+// Checkpoints also cover live, session-only targets. Save files continue to
+// require resolvable durable references and reject dangling ones.
+Identity EcologyReference(const entt::registry& registry, entt::entity entity) {
+    if (entity == entt::null)
+        return {"null", 0};
+    if (!registry.valid(entity))
+        return {"invalid", 0};
+    if (registry.any_of<C::CreatureRegionComponent, C::PlantTag>(entity))
+        return DurableReference(registry, entity);
+    const auto* identity = registry.try_get<C::SimulationIdentityComponent>(entity);
+    Require(identity && Luminumbra::simulation::IsValidSimulationId(identity->id),
+            "ecology reference without a simulation identity");
+    return {"participant", identity->id};
 }
 
 template<class T>
@@ -348,9 +407,14 @@ public:
     bool Contains(const char* key) const {
         return data.contains(key);
     }
+    // The key a field is stored under. Every reader of a record uses it, so none copies the form.
+    template<class T>
+    static std::string KeyOf(const char* name) {
+        return std::string(name) + (std::is_floating_point_v<T> ? "_bits" : "");
+    }
     template<class T>
     void operator()(const char* name, T& value) {
-        const std::string key = std::string(name) + (std::is_floating_point_v<T> ? "_bits" : "");
+        const std::string key = KeyOf<T>(name);
         ++fields;
         if (reading)
             Decode(data.at(key), value, context);
@@ -360,7 +424,8 @@ public:
     void ref(const char* name, entt::entity& value) {
         ++fields;
         if (!reading) {
-            const auto [kind, id] = DurableReference(*context.registry, value);
+            const auto [kind, id] = context.ecology ? EcologyReference(*context.registry, value)
+                                                    : DurableReference(*context.registry, value);
             data[name] = {{"kind", kind}, {"id", id}};
             return;
         }
@@ -512,6 +577,10 @@ void Fields(Archive& a, C::CreatureGenomeComponent& c) {
     a("generation", c.generation);
     a("female", c.female);
     a("courting_ticks", c.courting_ticks);
+    if (a.IsReading() ? a.Contains("parent") : c.parent != entt::null) {
+        a.ref("parent", c.parent);
+        Require(c.parent != entt::null, "empty creature parent");
+    }
 }
 
 void Fields(Archive& a, C::MortalComponent& c) {
@@ -538,6 +607,45 @@ void Fields(Archive& a, C::ThirstComponent& c) {
 void Fields(Archive& a, C::CircadianComponent& c) {
     a("nocturnal", c.nocturnal);
     a("activity", c.activity);
+}
+
+void Fields(Archive& a, C::CreatureFlightComponent& c) {
+    a("mode", c.mode);
+    a("agl", c.agl);
+    a("heading_x", c.heading_x);
+    a("heading_z", c.heading_z);
+    a("vertical_speed", c.vertical_speed);
+    a("energy", c.energy);
+    a("mode_ticks", c.mode_ticks);
+    a("anchor_x", c.anchor_x);
+    a("anchor_z", c.anchor_z);
+    a("circle_dir", c.circle_dir);
+    a("site_valid", c.site_valid);
+}
+
+void Fields(Archive& a, C::CreatureWoundComponent& c) {
+    a("health", c.health);
+    a("from_x", c.from_x);
+    a("from_z", c.from_z);
+    a("hit_tick", c.hit_tick);
+}
+
+void Fields(Archive& a, C::CreatureThreatComponent& c) {
+    a("stage", c.stage);
+    a("since", c.since);
+    a("until", c.until);
+    a("seen_tick", c.seen_tick);
+    a("target", c.target);
+    a("target_generation", c.target_generation);
+    a("aim_x_mm", c.aim_x_mm);
+    a("aim_z_mm", c.aim_z_mm);
+    a("chase_tick", c.chase_tick);
+    a("start_x_mm", c.start_x_mm);
+    a("start_z_mm", c.start_z_mm);
+    a("mark_tick", c.mark_tick);
+    a("mark_x_mm", c.mark_x_mm);
+    a("mark_z_mm", c.mark_z_mm);
+    a("strike_tick", c.strike_tick);
 }
 
 void Fields(Archive& a, C::AlarmComponent& c) {
@@ -798,6 +906,10 @@ void Decode(const Json& j, T& value, const Context& context) {
         a.finish();
     }
 }
+// Generous bounds for a saved flyer: far beyond any species' ceiling or speed.
+constexpr float kMaxFlightHeight = 4096.0f;
+constexpr float kMaxFlightSpeed = 256.0f;
+
 void Normal(float v) {
     Require(v >= 0 && v <= 1, "creature normalized scalar outside domain");
 }
@@ -853,6 +965,14 @@ void CheckComponents(const entt::registry& r, entt::entity e) {
         Require(v <= 1, "invalid creature flag");
     };
     if (const auto* c = r.try_get<C::CreatureGenomeComponent>(e)) {
+        if (c->parent != entt::null) {
+            Require(r.valid(c->parent), "missing creature parent");
+            const auto* parent = r.try_get<C::CreatureRegionComponent>(c->parent);
+            const auto* kind = r.try_get<C::CreatureComponent>(c->parent);
+            Require(parent && kind && parent->persistent_id < owner.persistent_id &&
+                        kind->species_id == cr.species_id && c->generation > 0,
+                    "invalid creature parent");
+        }
         Nonnegative(c->move_speed);
         Normal(c->vigilance);
         Normal(c->hunger_threshold);
@@ -862,8 +982,10 @@ void CheckComponents(const entt::registry& r, entt::entity e) {
         Require(c->vision_cos_half_fov >= -1 && c->vision_cos_half_fov <= 1,
                 "invalid creature FOV");
     }
-    if (const auto* c = r.try_get<C::MortalComponent>(e))
+    if (const auto* c = r.try_get<C::MortalComponent>(e)) {
         flag(c->dead);
+        Require(c->lifespan_ticks > 0, "empty creature lifespan");
+    }
     if (const auto* c = r.try_get<C::DecayComponent>(e)) {
         flag(c->fully_decomposed);
         Require(c->decay_ticks <= c->decay_duration && c->nutrient_released_milli <= 1000,
@@ -876,6 +998,40 @@ void CheckComponents(const entt::registry& r, entt::entity e) {
     }
     if (const auto* c = r.try_get<C::CircadianComponent>(e)) {
         Normal(c->activity);
+    }
+    if (const auto* c = r.try_get<C::CreatureFlightComponent>(e)) {
+        Normal(c->energy);
+        const float heading = c->heading_x * c->heading_x + c->heading_z * c->heading_z;
+        Require(static_cast<unsigned>(c->mode) < C::kCreatureFlightModeCount &&
+                    (c->circle_dir == 1 || c->circle_dir == -1) && heading > 0.98f &&
+                    heading < 1.02f && std::abs(c->agl) <= kMaxFlightHeight &&
+                    std::abs(c->vertical_speed) <= kMaxFlightSpeed,
+                "invalid creature flight");
+    }
+    if (const auto* c = r.try_get<C::CreatureWoundComponent>(e))
+        Require(c->health > 0 && c->health <= kFullCreatureHealth && std::isfinite(c->from_x) &&
+                    std::isfinite(c->from_z),
+                "invalid creature wound");
+    if (const auto* c = r.try_get<C::CreatureThreatComponent>(e)) {
+        // Far below the range, so that no distance overflows.
+        constexpr std::int32_t kMost = 1'000'000'000;
+        const auto within = [](std::int32_t value, std::int32_t most) {
+            return value >= -most && value <= most;
+        };
+        const bool winds_up = c->stage == C::CreatureThreatStage::WindUp;
+        const bool aims = c->aim_x_mm != 0 || c->aim_z_mm != 0;
+        const std::int32_t aim = winds_up ? 10'000 : 1'000'000;
+        const bool chased = c->chase_tick != 0;
+        Require(static_cast<unsigned>(c->stage) < C::kCreatureThreatStageCount && c->target != 0 &&
+                    c->since <= c->seen_tick && c->chase_tick <= c->seen_tick &&
+                    c->mark_tick <= c->seen_tick && c->strike_tick <= c->seen_tick &&
+                    within(c->aim_x_mm, aim) && within(c->aim_z_mm, aim) &&
+                    within(c->start_x_mm, kMost) && within(c->start_z_mm, kMost) &&
+                    within(c->mark_x_mm, kMost) && within(c->mark_z_mm, kMost) &&
+                    (aims || !winds_up) &&
+                    (chased || c->stage == C::CreatureThreatStage::Warn ||
+                     c->stage == C::CreatureThreatStage::Leave),
+                "invalid creature threat");
     }
     if (const auto* c = r.try_get<C::AlarmComponent>(e)) {
         flag(c->alarmed);
@@ -997,6 +1153,45 @@ void CheckRecord(const CreatureRecord& record) {
             "creature identity mismatch");
 }
 
+Json EncodeBody(const CreatureBodyComponent& body) {
+    std::string bytes;
+    Require(EncodeCreatureBody(body, bytes), "invalid creature body continuation");
+    return {{"blocks", CreatureBodyBlocks(bytes)}};
+}
+
+void DecodeBody(const Json& data, CreatureBodyComponent& body) {
+    Keys(data, {"blocks"});
+    const auto& blocks = data.at("blocks");
+    Require(
+        blocks.is_array() && blocks.size() <= kMaxCreatureBodyBlocks &&
+            std::all_of(blocks.begin(), blocks.end(), [](const Json& b) { return b.is_string(); }),
+        "invalid creature body blocks");
+    std::string bytes;
+    Require(CreatureBodyBytes(blocks.get<std::vector<std::string>>(), bytes) &&
+                DecodeCreatureBody(bytes, body),
+            "invalid creature body continuation");
+}
+
+bool HasBody(const CreatureSnapshot& snapshot) {
+    return std::any_of(snapshot.entities.begin(), snapshot.entities.end(), [](const auto& record) {
+        return record.components.contains("Body");
+    });
+}
+
+// Participation, tier and graph checks need every record, so they run after all decoding.
+template<class Entities>
+void CheckBodies(const entt::registry& registry, const Entities& entities) {
+    std::vector<const CreatureBodyComponent*> bodies;
+    for (const auto e : entities) {
+        const char* conflict = CreatureBodyConflict(registry, e);
+        Require(conflict == nullptr, conflict);
+        if (const auto* body = registry.try_get<CreatureBodyComponent>(e))
+            bodies.push_back(body);
+    }
+    const char* conflict = CreatureBodyGraphConflict(bodies);
+    Require(conflict == nullptr, conflict);
+}
+
 void AdoptLegacyController(CreatureRecord& record) {
     if (!record.components.contains("Controller"))
         record.components["Controller"] = {{"version", 1},
@@ -1045,6 +1240,12 @@ void DecodeComponents(entt::registry& registry,
             Decode(data, registry.emplace<C::ThirstComponent>(entity), context);
         else if (it.key() == "Circadian")
             Decode(data, registry.emplace<C::CircadianComponent>(entity), context);
+        else if (it.key() == "Flight")
+            Decode(data, registry.emplace<C::CreatureFlightComponent>(entity), context);
+        else if (it.key() == "Wound")
+            Decode(data, registry.emplace<C::CreatureWoundComponent>(entity), context);
+        else if (it.key() == "Threat")
+            Decode(data, registry.emplace<C::CreatureThreatComponent>(entity), context);
         else if (it.key() == "Alarm")
             Decode(data, registry.emplace<C::AlarmComponent>(entity), context);
         else if (it.key() == "PackHunter")
@@ -1110,6 +1311,8 @@ void DecodeComponents(entt::registry& registry,
             Decode(data, registry.emplace<C::WaterSourceComponent>(entity), context);
         else if (it.key() == "WaterFlowSource")
             Decode(data, registry.emplace<C::FlowingWaterSourceComponent>(entity), context);
+        else if (it.key() == "Body")
+            DecodeBody(data, registry.emplace<CreatureBodyComponent>(entity));
         else
             throw std::invalid_argument("unknown creature component");
     }
@@ -1139,19 +1342,104 @@ IdMap ExistingIdentities(const entt::registry& registry) {
     }
     return ids;
 }
-} // namespace
+// One stored field of a record, read the way the archive reads it: the same key, the same checks.
+template<class T>
+T StoredField(const Json& object, const char* name) {
+    T value{};
+    Decode(object.at(Archive::KeyOf<T>(name)), value, Context{});
+    return value;
+}
 
-CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry) {
+// Use one component inventory for participant discovery, live checkpoints and
+// creature saves. A transform alone does not make a presentation entity participate.
+template<class Visitor>
+void VisitEcologyComponents(Visitor&& visit) {
+    visit.template operator()<C::CreatureLocomotionStateComponent>("LocomotionState");
+    visit.template operator()<C::CreatureComponent>("Creature");
+    visit.template operator()<C::CreatureGenomeComponent>("Genome");
+    visit.template operator()<C::MortalComponent>("Mortal");
+    visit.template operator()<C::DecayComponent>("Decay");
+    visit.template operator()<C::ThirstComponent>("Thirst");
+    visit.template operator()<C::CircadianComponent>("Circadian");
+    visit.template operator()<C::CreatureFlightComponent>("Flight");
+    visit.template operator()<C::CreatureWoundComponent>("Wound");
+    visit.template operator()<C::CreatureThreatComponent>("Threat");
+    visit.template operator()<C::AlarmComponent>("Alarm");
+    visit.template operator()<C::PackHunterComponent>("PackHunter");
+    visit.template operator()<C::TerritoryComponent>("Territory");
+    visit.template operator()<C::TerritoryBiasComponent>("TerritoryBias");
+    visit.template operator()<C::MigratoryComponent>("Migratory");
+    visit.template operator()<C::ScavengerComponent>("Scavenger");
+    visit.template operator()<C::NeedsComponent>("Needs");
+    visit.template operator()<C::SensesComponent>("Senses");
+    visit.template operator()<C::OpportunityComponent>("Opportunity");
+    visit.template operator()<C::ActionPlanComponent>("ActionPlan");
+    visit.template operator()<C::InstinctAgent>("InstinctAgent");
+    visit.template operator()<C::LocomotionProfile>("LocomotionProfile");
+    visit.template operator()<C::SensableComponent>("Sensable");
+    visit.template operator()<C::PerceptionComponent>("Perception");
+    visit.template operator()<C::AwarenessComponent>("Awareness");
+    visit.template operator()<C::LocomotionIntentComponent>("LocomotionIntent");
+    visit.template operator()<C::ScentSenseComponent>("ScentSense");
+    visit.template operator()<C::LocomotionPathComponent>("LocomotionPath");
+    visit.template operator()<C::StimulusSubscriptionComponent>("StimulusSubscription");
+    visit.template operator()<C::InstinctAgentComponent>("InstinctAgentState");
+    visit.template operator()<C::ForagerComponent>("Forager");
+    visit.template operator()<C::FoodSourceComponent>("FoodSource");
+    visit.template operator()<C::FieldEmitterComponent>("FieldEmitter");
+    visit.template operator()<C::GrazeableComponent>("Grazeable");
+    visit.template operator()<C::WaterHoleComponent>("WaterHole");
+    visit.template operator()<C::CombustibleComponent>("Combustible");
+    visit.template operator()<C::IgnitionSourceComponent>("IgnitionSource");
+    visit.template operator()<C::WaterSourceComponent>("WaterSource");
+    visit.template operator()<C::FlowingWaterSourceComponent>("WaterFlowSource");
+}
+
+void EncodeEcologyComponents(const entt::registry& registry,
+                             entt::entity entity,
+                             Json& components,
+                             const Context& context) {
+    if (const auto* transform = registry.try_get<C::TransformComponent>(entity))
+        components["Transform"] = {{"version", 1}, {"data", Encode(*transform, context)}};
+    VisitEcologyComponents([&]<class T>(const char* name) {
+        if constexpr (std::is_empty_v<T>) {
+            if (registry.all_of<T>(entity))
+                components[name] = {{"version", 1}, {"data", Json::object()}};
+        } else if (const auto* state = registry.try_get<T>(entity)) {
+            components[name] = {{"version", 1}, {"data", Encode(*state, context)}};
+        }
+    });
+    if (registry.all_of<C::PendingDeletion>(entity))
+        components["PendingDeletion"] = {{"version", 1}, {"data", Json::object()}};
+}
+
+CreatureSnapshot CaptureRegionalCreatures(const Context& context,
+                                          const CreatureSnapshotOptions& options) {
+    const auto& registry = *context.registry;
+    const auto bodies = registry.view<const CreatureBodyComponent>();
+    Require(bodies.empty() || options.bodies, "creature body continuation is not enabled");
+    for (const auto e : bodies) {
+        Require(registry.all_of<C::CreatureComponent>(e), "creature body without a creature");
+        Require(registry.all_of<C::CreatureRegionComponent>(e), "creature body without an owner");
+    }
+    if (!bodies.empty()) {
+        if (context.ecology)
+            CheckBodies(registry, registry.view<const C::CreatureRegionComponent>());
+        else
+            CheckBodies(registry, registry.view<const C::CreatureComponent>());
+    }
     CreatureSnapshot snapshot;
-    const auto ids = ExistingIdentities(registry);
-    const Context context{&registry, &ids};
     for (auto e : registry.view<const C::CreatureComponent>()) {
+        if (context.ecology && !registry.all_of<C::CreatureRegionComponent>(e))
+            continue;
         Require(registry.all_of<C::TransformComponent,
                                 C::CreatureRegionComponent,
                                 C::CreatureCoarseComponent>(e),
                 "unadmitted persistent creature");
         CheckComponents(registry, e);
         CreatureRecord record{registry.get<C::CreatureRegionComponent>(e).persistent_id};
+        if (const auto* identity = registry.try_get<C::SimulationIdentityComponent>(e))
+            Require(identity->id == record.id, "conflicting creature simulation identity");
         const auto* saved_controller = registry.try_get<C::CreatureControllerComponent>(e);
         const C::CreatureControllerComponent controller{
             registry.all_of<C::CreaturePhysicsComponent>(e) ||
@@ -1160,91 +1448,15 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry) {
                     registry.all_of<C::CreatureLocomotionStateComponent>(e),
                 "missing creature controller continuation state");
         record.components["Controller"] = {{"version", 1}, {"data", Encode(controller, context)}};
-        if (const auto* c = registry.try_get<C::TransformComponent>(e))
-            record.components["Transform"] = {{"version", 1}, {"data", Encode(*c, context)}};
+        EncodeEcologyComponents(registry, e, record.components, context);
         if (const auto* c = registry.try_get<C::CreatureRegionComponent>(e))
             record.components["Region"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (const auto* c = registry.try_get<C::CreatureCoarseComponent>(e))
             record.components["Coarse"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::CreatureLocomotionStateComponent>(e))
-            record.components["LocomotionState"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::CreatureComponent>(e))
-            record.components["Creature"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::CreatureGenomeComponent>(e))
-            record.components["Genome"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::MortalComponent>(e))
-            record.components["Mortal"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::DecayComponent>(e))
-            record.components["Decay"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::ThirstComponent>(e))
-            record.components["Thirst"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::CircadianComponent>(e))
-            record.components["Circadian"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::AlarmComponent>(e))
-            record.components["Alarm"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::PackHunterComponent>(e))
-            record.components["PackHunter"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::TerritoryComponent>(e))
-            record.components["Territory"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::TerritoryBiasComponent>(e))
-            record.components["TerritoryBias"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::MigratoryComponent>(e))
-            record.components["Migratory"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::ScavengerComponent>(e))
-            record.components["Scavenger"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::NeedsComponent>(e))
-            record.components["Needs"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::SensesComponent>(e))
-            record.components["Senses"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::OpportunityComponent>(e))
-            record.components["Opportunity"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::ActionPlanComponent>(e))
-            record.components["ActionPlan"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (registry.all_of<C::InstinctAgent>(e))
-            record.components["InstinctAgent"] = {{"version", 1}, {"data", Json::object()}};
-        if (const auto* c = registry.try_get<C::LocomotionProfile>(e))
-            record.components["LocomotionProfile"] = {{"version", 1},
-                                                      {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::SensableComponent>(e))
-            record.components["Sensable"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::PerceptionComponent>(e))
-            record.components["Perception"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::AwarenessComponent>(e))
-            record.components["Awareness"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::LocomotionIntentComponent>(e))
-            record.components["LocomotionIntent"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::ScentSenseComponent>(e))
-            record.components["ScentSense"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::LocomotionPathComponent>(e))
-            record.components["LocomotionPath"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::StimulusSubscriptionComponent>(e))
-            record.components["StimulusSubscription"] = {{"version", 1},
-                                                         {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::InstinctAgentComponent>(e))
-            record.components["InstinctAgentState"] = {{"version", 1},
-                                                       {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::ForagerComponent>(e))
-            record.components["Forager"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::FoodSourceComponent>(e))
-            record.components["FoodSource"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::FieldEmitterComponent>(e))
-            record.components["FieldEmitter"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (registry.all_of<ReproductionBorn>(e))
             record.components["ReproductionBorn"] = {{"version", 1}, {"data", Json::object()}};
-        if (registry.all_of<C::PendingDeletion>(e))
-            record.components["PendingDeletion"] = {{"version", 1}, {"data", Json::object()}};
-        if (const auto* c = registry.try_get<C::GrazeableComponent>(e))
-            record.components["Grazeable"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::WaterHoleComponent>(e))
-            record.components["WaterHole"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::CombustibleComponent>(e))
-            record.components["Combustible"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::IgnitionSourceComponent>(e))
-            record.components["IgnitionSource"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::WaterSourceComponent>(e))
-            record.components["WaterSource"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::FlowingWaterSourceComponent>(e))
-            record.components["WaterFlowSource"] = {{"version", 1}, {"data", Encode(*c, context)}};
+        if (const auto* c = registry.try_get<CreatureBodyComponent>(e))
+            record.components["Body"] = {{"version", 1}, {"data", EncodeBody(*c)}};
         snapshot.entities.push_back(std::move(record));
         Require(snapshot.entities.size() <= kMaxCreatures, "creature count limit");
     }
@@ -1254,10 +1466,95 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry) {
     return snapshot;
 }
 
+} // namespace
+
+CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry) {
+    return BuildCreatureSnapshot(registry, CreatureSnapshotOptions{});
+}
+
+CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
+                                       const CreatureSnapshotOptions& options) {
+    const auto ids = ExistingIdentities(registry);
+    return CaptureRegionalCreatures({&registry, &ids}, options);
+}
+
+std::string BuildEcologyProjection(const entt::registry& registry) {
+    // A single participant can appear in several pools. Handles are local lookup
+    // keys only. Plants have their own checkpoint slot; client dressing has no identity.
+    std::unordered_set<entt::entity> seen;
+    std::vector<entt::entity> participants;
+    const auto collect = [&]<class T>(const char*) {
+        for (const auto entity : registry.view<const T>()) {
+            if (!registry.any_of<C::PlantTag, C::CreatureRegionComponent, C::ClientDressingTag>(
+                    entity) &&
+                seen.insert(entity).second)
+                participants.push_back(entity);
+        }
+    };
+    VisitEcologyComponents(collect);
+    // Durable records combine these roles into one controller continuation.
+    collect.template operator()<C::CreatureControllerComponent>("Controller");
+    collect.template operator()<C::CreaturePhysicsComponent>("Physics");
+    const bool regional = !registry.view<const C::CreatureRegionComponent>().empty();
+    Require(regional || registry.view<const CreatureBodyComponent>().empty(),
+            "creature body without an owner");
+    if (!regional && participants.empty())
+        return {};
+    Luminumbra::simulation::OrderSimulationParticipants(registry, participants);
+    const auto durable = ExistingIdentities(registry);
+    const Context context{&registry, &durable, true};
+    // Regional creatures retain the exact save encoding, including body
+    // continuation and newborn retirement markers.
+    std::string bytes;
+    if (regional) {
+        const auto snapshot = CaptureRegionalCreatures(context, {.bodies = true});
+        bytes = "ecology:v3:" + SerializeCreatureSnapshot(snapshot);
+    }
+    if (participants.empty())
+        return bytes;
+    bytes += "ecology:participants:v1:" + std::to_string(participants.size()) + ":";
+    for (const auto entity : participants) {
+        const auto id = registry.get<C::SimulationIdentityComponent>(entity).id;
+        Require(!durable.contains({"plant", id}) && !durable.contains({"creature", id}),
+                "duplicate ecology simulation identity");
+        Json components = Json::object();
+        EncodeEcologyComponents(registry, entity, components, context);
+        if (const auto* controller = registry.try_get<C::CreatureControllerComponent>(entity))
+            components["Controller"] = {{"version", 1}, {"data", Encode(*controller, context)}};
+        if (registry.all_of<C::CreaturePhysicsComponent>(entity))
+            components["Physics"] = {{"version", 1}, {"data", Json::object()}};
+        bytes += Json{{"id", id}, {"components", std::move(components)}}.dump() + "\n";
+    }
+    return bytes;
+}
+
+CreatureRecordPlace CreatureRecordPlaceOf(const CreatureRecord& record) {
+    const auto data = [&](const char* name) -> const Json& {
+        return record.components.at(name).at("data");
+    };
+    CreatureRecordPlace place;
+    const auto& coarse = data("Coarse");
+    if (StoredField<C::CreatureTier>(coarse, "tier") == C::CreatureTier::Coarse) {
+        place.square = DistantPolicy::SquareAt(StoredField<std::int64_t>(coarse, "x_mm"),
+                                               StoredField<std::int64_t>(coarse, "z_mm"));
+    } else {
+        const auto& at = data("Transform");
+        place.square = SquareOfPosition(StoredField<float>(at, "position_x"),
+                                        StoredField<float>(at, "position_z"));
+    }
+    const auto& creature = data("Creature");
+    const bool eaten = StoredField<bool>(creature, "eaten");
+    const bool dead = record.components.contains("Mortal") &&
+                      StoredField<std::uint8_t>(data("Mortal"), "dead") != 0;
+    place.predator = StoredField<bool>(creature, "is_predator");
+    place.living = !eaten && !dead;
+    return place;
+}
+
 std::string SerializeCreatureSnapshot(const CreatureSnapshot& snapshot) {
     Require(snapshot.entities.size() <= kMaxCreatures, "creature count limit");
     Json records = Json::array();
-    std::size_t controller_bytes = 0;
+    std::size_t controller_bytes = 0, body_bytes = 0;
     std::uint64_t previous = 0;
     for (const auto& record : snapshot.entities) {
         CheckRecord(record);
@@ -1266,28 +1563,44 @@ std::string SerializeCreatureSnapshot(const CreatureSnapshot& snapshot) {
         auto normalized = record;
         AdoptLegacyController(normalized);
         controller_bytes += ControllerBytes(normalized.components.at("Controller"));
+        if (normalized.components.contains("Body"))
+            body_bytes += BodyTextBytes(normalized.components.at("Body"));
         records.push_back({{"id", record.id}, {"components", std::move(normalized.components)}});
     }
-    const Json document{{"schema", kCreatureSchema}, {"entities", std::move(records)}};
+    const Json document{{"schema", HasBody(snapshot) ? kCreatureBodySchema : kCreatureSchema},
+                        {"entities", std::move(records)}};
     CheckJsonBudgets(document);
     std::string bytes = document.dump() + "\n";
-    Require(bytes.size() <= CreatureByteLimit(snapshot.entities.size(), controller_bytes),
+    Require(body_bytes <= kMaxCreatureBodyTotalBytes, "creature body byte limit");
+    Require(bytes.size() <=
+                CreatureByteLimit(snapshot.entities.size(), controller_bytes) + body_bytes,
             "creature byte limit");
     return bytes;
 }
 
 bool LoadCreatureSnapshot(std::string_view bytes, CreatureSnapshot& out, std::string& error) {
+    return LoadCreatureSnapshot(bytes, out, error, CreatureSnapshotOptions{});
+}
+
+bool LoadCreatureSnapshot(std::string_view bytes,
+                          CreatureSnapshot& out,
+                          std::string& error,
+                          const CreatureSnapshotOptions& options) {
     try {
         // Bound allocation before SAX parsing, then credit only metadata present in the input.
-        Require(bytes.size() <= kMaxStampedCreatureBytes, "creature byte limit");
-        BoundedCreatureJson decoder;
+        Require(bytes.size() <=
+                    kMaxStampedCreatureBytes + (options.bodies ? kMaxCreatureBodyTotalBytes : 0),
+                "creature byte limit");
+        BoundedCreatureJson decoder(options.bodies);
         Require(Json::sax_parse(bytes.begin(), bytes.end(), &decoder), "invalid creature JSON");
         Json& j = decoder.Result();
         Keys(j, {"schema", "entities"});
-        Require(j.at("schema") == kCreatureSchema, "unsupported creature schema");
+        const bool bodies = options.bodies && j.at("schema") == kCreatureBodySchema;
+        Require(bodies || j.at("schema") == kCreatureSchema, "unsupported creature schema");
         auto& records = j.at("entities");
         Require(records.is_array() && records.size() <= kMaxCreatures, "creature count limit");
-        Require(bytes.size() <= CreatureByteLimit(records.size(), decoder.ControllerByteCount()),
+        Require(bytes.size() <= CreatureByteLimit(records.size(), decoder.ControllerByteCount()) +
+                                    BodyByteCredit(decoder.BodyByteCount()),
                 "creature byte limit");
         CreatureSnapshot candidate;
         std::uint64_t previous = 0;
@@ -1302,6 +1615,7 @@ bool LoadCreatureSnapshot(std::string_view bytes, CreatureSnapshot& out, std::st
             previous = record.id;
             candidate.entities.push_back(std::move(record));
         }
+        Require(HasBody(candidate) == bodies, "creature body under the wrong schema");
         // Payload decode also validates unknown components, versions, bounds and references.
         // Plant targets are collected as placeholders here; their durable existence is checked
         // against the actual plant snapshot during cross-store validation.
@@ -1384,6 +1698,9 @@ void ApplyCreatureSnapshot(entt::registry& registry, const CreatureSnapshot& sna
     for (std::size_t i = 0; i < prepared.size(); ++i)
         DecodeComponents(scratch, prepared[i], snapshot.entities[i], context);
 
+    if (HasBody(snapshot))
+        CheckBodies(scratch, prepared);
+
     // All schema/domain/reference refusals have completed. Publish typed values only;
     // never decode input into the destination or destroy entities to undo a refusal.
     std::map<entt::entity, entt::entity> remap;
@@ -1402,7 +1719,9 @@ void ApplyCreatureSnapshot(entt::registry& registry, const CreatureSnapshot& sna
                 registry.emplace<T>(destination);
         } else if (auto* value = scratch.try_get<T>(source)) {
             T component = std::move(*value);
-            if constexpr (std::is_same_v<T, C::SensesComponent>) {
+            if constexpr (std::is_same_v<T, C::CreatureGenomeComponent>) {
+                component.parent = reference(component.parent);
+            } else if constexpr (std::is_same_v<T, C::SensesComponent>) {
                 component.nearest_food_source = reference(component.nearest_food_source);
                 component.nearest_water_source = reference(component.nearest_water_source);
                 component.nearest_threat = reference(component.nearest_threat);
@@ -1428,6 +1747,9 @@ void ApplyCreatureSnapshot(entt::registry& registry, const CreatureSnapshot& sna
         copy.template operator()<C::DecayComponent>(source, destination);
         copy.template operator()<C::ThirstComponent>(source, destination);
         copy.template operator()<C::CircadianComponent>(source, destination);
+        copy.template operator()<C::CreatureFlightComponent>(source, destination);
+        copy.template operator()<C::CreatureWoundComponent>(source, destination);
+        copy.template operator()<C::CreatureThreatComponent>(source, destination);
         copy.template operator()<C::AlarmComponent>(source, destination);
         copy.template operator()<C::PackHunterComponent>(source, destination);
         copy.template operator()<C::TerritoryComponent>(source, destination);
@@ -1459,6 +1781,7 @@ void ApplyCreatureSnapshot(entt::registry& registry, const CreatureSnapshot& sna
         copy.template operator()<C::IgnitionSourceComponent>(source, destination);
         copy.template operator()<C::WaterSourceComponent>(source, destination);
         copy.template operator()<C::FlowingWaterSourceComponent>(source, destination);
+        copy.template operator()<CreatureBodyComponent>(source, destination);
     }
 }
 
@@ -1489,7 +1812,8 @@ bool ValidateCreatureSnapshot(const CreatureSnapshot& snapshot,
         Require(luminumbra::foliage::ApplyPlantEntitySnapshot(scratch, plants),
                 "invalid plant targets");
         ApplyCreatureSnapshot(scratch, snapshot);
-        Require(SerializeCreatureSnapshot(BuildCreatureSnapshot(scratch)) ==
+        Require(SerializeCreatureSnapshot(BuildCreatureSnapshot(
+                    scratch, CreatureSnapshotOptions{.bodies = HasBody(snapshot)})) ==
                     SerializeCreatureSnapshot(snapshot),
                 "noncanonical creature payload");
         return true;
@@ -1501,7 +1825,7 @@ bool ValidateCreatureSnapshot(const CreatureSnapshot& snapshot,
 
 std::string CreatureRegionProjection(const entt::registry& registry,
                                      Luminumbra::world::RegionKey key) {
-    auto snapshot = BuildCreatureSnapshot(registry);
+    auto snapshot = BuildCreatureSnapshot(registry, CreatureSnapshotOptions{.bodies = true});
     std::erase_if(snapshot.entities, [key](const CreatureRecord& record) {
         const auto& owner = record.components.at("Region").at("data");
         return owner.at("owner_x") != key.x || owner.at("owner_z") != key.z;
@@ -1521,8 +1845,17 @@ void InstallFounderCreature(entt::registry& registry,
     creature.species_id = founder.species;
     creature.is_predator = founder.predator;
     InstallCreatureBehaviours(registry, entity, founder.predator, founder.nocturnal);
-    registry.emplace<C::CreatureGenomeComponent>(entity).female = founder.female;
-    registry.emplace<C::MortalComponent>(entity);
+    auto& genome = registry.emplace<C::CreatureGenomeComponent>(entity);
+    genome.female = founder.female;
+    auto& mortal = registry.emplace<C::MortalComponent>(entity);
+    if (founder.life) {
+        genome.age_ticks = founder.life->age_ticks;
+        genome.reproduce_cooldown = founder.life->cooldown_ticks;
+        mortal.age_ticks = founder.life->age_ticks;
+        mortal.lifespan_ticks = founder.life->lifespan_ticks;
+        // A mortal founder also has to make room again once its carcass is gone.
+        registry.emplace<ReproductionBorn>(entity);
+    }
     registry.emplace<C::DecayComponent>(entity);
     registry.emplace<C::ThirstComponent>(entity);
     registry.emplace<C::CreatureControllerComponent>(entity, true);

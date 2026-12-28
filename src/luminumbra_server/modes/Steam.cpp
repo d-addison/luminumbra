@@ -156,14 +156,15 @@ int RunSteamJoin(const ServerCliOptions& options) {
     local_identity.client_id = 1;
     Luminumbra::Net::AdmittedReplicationTransport admitted(
         transport, Luminumbra::Net::ReplicationAdmissionRole::Joiner, std::move(local_identity), 0);
+    std::optional<Luminumbra::Containers::ItemTraitsTable> traits;
     if (!AwaitBodyAdmission(admitted,
-                            RuntimeBodyIdentityFrom(options),
+                            RuntimeBodyIdentityFrom(options, traits),
                             &Luminumbra::Net::SteamLink::RunCallbacks)) {
         transport.Close();
         Luminumbra::Net::SteamLink::Shutdown();
         return 1;
     }
-    Luminumbra::Net::ReplicationClient client(1, &admitted);
+    Luminumbra::Net::ReplicationClient client(1, &admitted, traits ? &*traits : nullptr);
     client.EnableBody();
     Luminumbra::Server::ServerMovementSender movement;
     std::uint32_t last_seq = 0;

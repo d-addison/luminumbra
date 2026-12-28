@@ -39,16 +39,14 @@ SHIPPING_COMMON = {"aether": 4096, "crops": 6, "events": 8, "grazing": 6, "plant
                  "pollination": 6, "scent": 65536, "server_physics": 1, "server_water": 352,
                  "soil": 65536, "wind_weather": 8192}
 SHIPPING_WORK = {
-    "default": {**SHIPPING_COMMON, "alarm": 12, "circadian": 13, "creatures": 72, "decay": 70,
-                "lifespan": 13, "migration": 13, "packs": 1, "server_streaming": 320,
-                "territory": 13},
-    "mountains": {**SHIPPING_COMMON, "alarm": 4, "circadian": 6, "creatures": 79, "decay": 77,
-                  "lifespan": 6, "migration": 6, "packs": 2, "server_streaming": 320,
-                  "territory": 6},
-    "archipelago": {**SHIPPING_COMMON, "alarm": 1, "circadian": 1, "creatures": 24, "decay": 22,
-                    "lifespan": 1, "migration": 1, "territory": 1},
+    "default": {**SHIPPING_COMMON, "alarm": 7, "circadian": 7, "creatures": 76, "decay": 74,
+                "lifespan": 7, "migration": 7, "territory": 7},
+    "mountains": {**SHIPPING_COMMON, "alarm": 10, "circadian": 12, "creatures": 81, "decay": 79,
+                  "lifespan": 12, "migration": 12, "packs": 2, "server_streaming": 320,
+                  "territory": 12},
+    "archipelago": {**SHIPPING_COMMON, "creatures": 41, "decay": 39},
 }
-SHIPPING_TOTAL = {"default": 144264, "mountains": 144243, "archipelago": 143788}
+SHIPPING_TOTAL = {"default": 143922, "mountains": 144277, "archipelago": 143817}
 HASH = "0123456789abcdef"
 FIXTURE_HASH = HASH * 4
 ZERO_HASH = "0" * 64
@@ -238,6 +236,11 @@ class SimBudgetGateTests(unittest.TestCase):
                                    backlog_growth=17, drain_steps=3),
             "water_upload": dict(uploaded_bytes=1048576, uploads=4, backlog=17,
                                  backlog_growth=17, drain_steps=5),
+            "worldgen_sampling": dict(columns_computed=4, height_samples=1024,
+                                      water_level_samples=1024, cache_resident_bytes=8486912),
+            "session_digest": dict(calls=1, bytes_folded=40000),
+            "regional_seed_staging": dict(seed_requests=0, seed_height_samples=0,
+                                          staged_payloads=0),
         })
         registration = (root / "test/CMakeLists.txt").read_text(encoding="utf-8")
         cmake = re.sub(r"#[^\n]*", "", registration)

@@ -66,6 +66,8 @@ ServerMismatch CompareDiscoveryIdentity(const DiscoveryIdentity& local,
         return ServerMismatch::Protocol;
     if (local.protocol.mod_set_identity != server.protocol.mod_set_identity)
         return ServerMismatch::Mods;
+    if (local.protocol.rock_kit != server.protocol.rock_kit)
+        return ServerMismatch::RockKit;
     if (local.tick_rate_hz != server.tick_rate_hz)
         return ServerMismatch::TickRate;
     if (local.system_config_identity != server.system_config_identity)
@@ -93,7 +95,8 @@ bool ReadIdentity(std::string_view input, DiscoveryIdentity& identity) {
     if (!Number(Take(version, '.'), protocol.major) ||
         !Number(Take(version, '.'), protocol.minor) || !Number(version, protocol.patch) ||
         !Number(Take(input), protocol.replication_protocol_version) ||
-        !Number(Take(input), protocol.mod_set_identity) || !Number(Take(input), identity.seed) ||
+        !Number(Take(input), protocol.mod_set_identity) ||
+        !Number(Take(input), protocol.rock_kit) || !Number(Take(input), identity.seed) ||
         !Number(Take(input), identity.tick_rate_hz))
         return false;
     identity.preset = Take(input);
@@ -107,9 +110,10 @@ std::string WriteIdentity(const DiscoveryIdentity& identity) {
     return std::to_string(identity.protocol_version) + '\t' + std::to_string(protocol.major) + '.' +
            std::to_string(protocol.minor) + '.' + std::to_string(protocol.patch) + '\t' +
            std::to_string(protocol.replication_protocol_version) + '\t' +
-           std::to_string(protocol.mod_set_identity) + '\t' + std::to_string(identity.seed) + '\t' +
-           std::to_string(identity.tick_rate_hz) + '\t' + identity.preset + '\t' +
-           identity.system_config_identity + '\t' + identity.preset_content_hash;
+           std::to_string(protocol.mod_set_identity) + '\t' + std::to_string(protocol.rock_kit) +
+           '\t' + std::to_string(identity.seed) + '\t' + std::to_string(identity.tick_rate_hz) +
+           '\t' + identity.preset + '\t' + identity.system_config_identity + '\t' +
+           identity.preset_content_hash;
 }
 } // namespace DiscoveryWire
 
@@ -143,7 +147,7 @@ bool ValidAdvertisement(const ServerAdvertisement& server) {
 std::string EncodeBeacon(const ServerAdvertisement& server) {
     if (!ValidAdvertisement(server))
         return {};
-    return "LUM2\t" + server.endpoint + '\t' + server.name + '\t' + server.world + '\t' +
+    return "LUM3\t" + server.endpoint + '\t' + server.name + '\t' + server.world + '\t' +
            std::to_string(server.players) + '\t' + std::to_string(server.max_players) + '\t' +
            std::to_string(server.bots) + '\t' +
            (server.admission == ServerAdmission::AcceptingNew ? 'N' : 'R') + '\t' +
@@ -153,7 +157,7 @@ std::string EncodeBeacon(const ServerAdvertisement& server) {
 std::optional<ServerAdvertisement> DecodeBeacon(std::string_view datagram) {
     using namespace DiscoveryWire;
     if (datagram.empty() || datagram.size() > kMaxBeaconBytes || datagram.back() != '\n' ||
-        Take(datagram) != "LUM2")
+        Take(datagram) != "LUM3")
         return std::nullopt;
     datagram.remove_suffix(1);
     ServerAdvertisement server;

@@ -1,5 +1,6 @@
 #include "RenderResourceRegistry.h"
 
+#include "rhi/PassResources.h"
 #include "rhi/gl/ResourceTable.h"
 
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include <cstddef>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -54,8 +56,10 @@ std::size_t RenderResourceRegistry::format_bytes(Rhi::StorageFormat format) {
             return 8;
         case RGB32F:
             return 12;
-        case BC7Unorm: // One 4x4 block.
+        case BC5Unorm: // One 4x4 block.
+        case BC7Unorm:
         case RGBA32F:
+        case RGBA32UI:
             return 16;
         case Unknown:
             break;
@@ -75,7 +79,7 @@ std::size_t RenderResourceRegistry::texture_allocation_bytes(const TextureDesc& 
     if (block_bytes == maximum) {
         return maximum;
     }
-    const u32 block = desc.format == Rhi::StorageFormat::BC7Unorm ? 4u : 1u;
+    const u32 block = block_compressed(desc.format) ? 4u : 1u;
     std::size_t total = 0;
     u32 width = desc.width;
     u32 height = desc.height;
@@ -202,7 +206,7 @@ std::size_t RenderResourceRegistry::allocated_bytes() const {
 std::vector<RenderResourceRegistry::AllocationRecord>
 RenderResourceRegistry::allocation_ledger() const {
     std::vector<AllocationRecord> result;
-    if (m_palette_buffer)
+    if (m_palette_bytes)
         result.push_back(
             {"palette_history", AllocationKind::Buffer, m_palette_buffer, m_palette_bytes});
     for (const auto& [name, texture] : m_owned_textures) {
@@ -251,7 +255,7 @@ bool RenderResourceRegistry::valid_fbo(const FboDesc& desc) const {
             const bool borrowed = m_borrowed_motion && attachment.name == "gbuffer_motion";
             const auto* image =
                 borrowed ? &m_borrowed_motion->desc : owned_texture_desc(attachment.name);
-            if (!image || image->format == StorageFormat::BC7Unorm)
+            if (!image || block_compressed(image->format))
                 return false;
             format = image->format;
             image_layered = image->depth != 0 || image->layers > 1;
@@ -321,7 +325,7 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
             return false;
         if (e.kind == Rhi::ResourceKind::Texture) {
             const auto* image = owned_texture_desc(e.name);
-            if (!image || image->format == Rhi::StorageFormat::BC7Unorm)
+            if (!image || block_compressed(image->format))
                 return false;
             auto desc = *image;
             desc.width = e.width;
@@ -348,13 +352,23 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
         if (found && found != fbo.desc.attachments.size())
             return false;
     }
+    // New storage goes to the device in use, so it cannot stand for that of another.
+    const bool elsewhere = Rhi::PassResources::current() != nullptr;
+    for (const auto& e : extents) {
+        const bool kept_elsewhere = e.kind == Rhi::ResourceKind::Texture
+                                        ? !m_owned_textures.find(e.name)->second.gl_id
+                                        : !m_owned_renderbuffers.find(e.name)->second.gl_id;
+        if (kept_elsewhere != elsewhere)
+            return false;
+    }
     RenderResourceRegistry replacement;
     const TargetExtent* motion = nullptr;
     // The temporary registry retires partial allocations on every exit.
     for (const auto& e : extents) {
         const auto key = std::string(e.name);
         if (const auto it = m_owned_textures.find(key); it != m_owned_textures.end()) {
-            if (e.name == "gbuffer_motion" &&
+            // A Vulkan image has one size for life, so there it is made anew like the rest.
+            if (!elsewhere && e.name == "gbuffer_motion" &&
                 it->second.desc.lifetime == ResourceLifetime::History) {
                 motion = &e;
                 replacement.m_borrowed_motion = &it->second;
@@ -398,6 +412,11 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
             auto& live = current.at(name);
             // Never transfer a handle between devices. Each table keeps its
             // slot and publishes a fresh generation for the exchanged storage.
+            // The other device gave each image a handle of its own, so they go along.
+            if (elsewhere) {
+                std::swap(live, candidate);
+                continue;
+            }
             m_imports->retire_aliases(live.handle, live.gl_id);
             std::swap(live, candidate);
             std::swap(live.handle, candidate.handle);
@@ -468,9 +487,77 @@ void RenderResourceRegistry::clear_adopted() {
     m_imports->reset();
 }
 
+Rhi::GeometryHandle RenderResourceRegistry::create_mesh(Rhi::PassResources& device,
+                                                        Rhi::MeshShape shape,
+                                                        std::span<const float> corners) {
+    const auto mesh = device.create_mesh(shape, corners);
+    if (mesh)
+        m_device_meshes.push_back(mesh);
+    return mesh;
+}
+
+Rhi::GeometryHandle
+RenderResourceRegistry::create_ground(Rhi::PassResources& device, u32 vertices, u32 indices) {
+    const auto mesh = device.create_ground(vertices, indices);
+    if (mesh)
+        m_device_meshes.push_back(mesh);
+    return mesh;
+}
+
+Rhi::TextureHandle RenderResourceRegistry::adopt_square(const std::string& name,
+                                                        Rhi::TextureHandle& image,
+                                                        u32 side,
+                                                        bool packed) {
+    if (owns_texture(name) || owns_renderbuffer(name))
+        throw std::logic_error("Duplicate image " + name);
+    if (!Rhi::PassResources::owner(image))
+        throw std::invalid_argument("No device has the image " + name);
+    OwnedTexture owned;
+    owned.desc.width = owned.desc.height = side;
+    owned.desc.format = packed ? Rhi::StorageFormat::BC7Unorm : Rhi::StorageFormat::RGBA8Unorm;
+    owned.handle = image;
+    owned.allocation_bytes = texture_allocation_bytes(owned.desc, packed ? 32u : 1u);
+    m_owned_textures.emplace(name, owned);
+    return std::exchange(image, {});
+}
+
+Rhi::TextureHandle RenderResourceRegistry::create_layers(Rhi::PassResources& device,
+                                                         std::string_view name,
+                                                         const Rhi::LayeredImage& image,
+                                                         const char* label) {
+    const std::string key(name);
+    if (owns_texture(key) || owns_renderbuffer(key))
+        return {};
+    OwnedTexture owned;
+    owned.desc.width = owned.desc.height = image.side;
+    owned.desc.layers = image.layers;
+    owned.desc.format = image.format;
+    owned.handle = device.create_layers(image, label);
+    if (!owned.handle)
+        return {};
+    owned.allocation_bytes = texture_allocation_bytes(owned.desc, image.levels);
+    return m_owned_textures.emplace(key, owned).first->second.handle;
+}
+
 template<Rhi::ResourceKind K>
 bool RenderResourceRegistry::valid(Rhi::Handle<K> handle) const {
-    return m_table->find(handle) || m_imports->find(handle);
+    if (m_table->find(handle) || m_imports->find(handle))
+        return true;
+    const auto has = [&](const auto& entries) {
+        return Rhi::PassResources::owner(handle) &&
+               std::ranges::any_of(
+                   entries, [&](const auto& entry) { return entry.second.handle == handle; });
+    };
+    if constexpr (K == Rhi::ResourceKind::Texture)
+        return has(m_owned_textures);
+    if constexpr (K == Rhi::ResourceKind::Target)
+        return has(m_owned_fbos);
+    if constexpr (K == Rhi::ResourceKind::DepthAttachment)
+        return has(m_owned_renderbuffers);
+    if constexpr (K == Rhi::ResourceKind::Geometry)
+        return Rhi::PassResources::owner(handle) &&
+               std::ranges::find(m_device_meshes, handle) != m_device_meshes.end();
+    return false;
 }
 
 template<Rhi::ResourceKind K>
@@ -479,7 +566,7 @@ bool RenderResourceRegistry::release(Rhi::Handle<K> handle) {
         m_imports->retire(handle);
         return true;
     }
-    if (!m_table->find(handle))
+    if (!valid(handle))
         return false;
     const auto release_owned = [&](const auto& entries) {
         for (const auto& [key, entry] : entries) {
@@ -496,6 +583,10 @@ bool RenderResourceRegistry::release(Rhi::Handle<K> handle) {
         return release_owned(m_owned_fbos);
     if constexpr (K == Rhi::ResourceKind::DepthAttachment)
         return release_owned(m_owned_renderbuffers);
+    if constexpr (K == Rhi::ResourceKind::Geometry) {
+        Rhi::PassResources::owner(handle)->release(handle);
+        return std::erase(m_device_meshes, handle) != 0;
+    }
     return false;
 }
 

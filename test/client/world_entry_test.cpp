@@ -2,7 +2,10 @@
 #include "../support/PersistenceFileOps.h"
 #include "../support/SessionEnergyTick.h"
 #include "../support/WorldgenTestData.h"
+#include "luminumbra_client/app/ProfileFlyGround.h"
+#include "luminumbra_client/rendering/FrameCpuSteps.h"
 #include "luminumbra_client/world/WorldEntry.h"
+#include "luminumbra_client/world/WorldEntryPreparation.h"
 #include "luminumbra_client/world/WorldPresentation.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/core/JobSystem.h"
@@ -26,6 +29,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -93,6 +97,7 @@ void Advance(WorldEntry<Request>& entry, Runner& runner) {
         [&] { return runner.drain(); });
 }
 
+using Luminumbra::Client::LateWorldNotice;
 using Luminumbra::Client::WorldPresentationGate;
 using Luminumbra::Client::WorldPresentationReadiness;
 using Luminumbra::Client::WorldPresentationState;
@@ -128,21 +133,77 @@ constexpr bool PresentationPolicyBlocksUntilReady() {
             return false;
         }
     }
-    WorldPresentationGate frames;
-    for (unsigned frame = 1; frame < Luminumbra::Client::kWorldPresentationFrameDeadline; ++frame) {
-        if (frames.observe({}, 0s) != WorldPresentationState::Waiting) {
-            return false;
-        }
-    }
     WorldPresentationGate wall;
-    return frames.observe({}, 0s) == WorldPresentationState::TimedOut && !frames.waiting() &&
-           wall.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline - 1ns) ==
+    return wall.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline - 1ns) ==
                WorldPresentationState::Waiting &&
            wall.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline) ==
                WorldPresentationState::TimedOut &&
            !wall.waiting();
 }
 static_assert(PresentationPolicyBlocksUntilReady());
+
+// A fast PC draws many loading frames per second. Counting them would end the wait
+// long before the deadline, although the same work is still running.
+constexpr bool PresentationIsBoundedByTimeOnly() {
+    using Luminumbra::Client::kWorldPresentationFrameDeadline;
+    WorldPresentationGate gate;
+    for (unsigned frame = 0; frame <= kWorldPresentationFrameDeadline; ++frame)
+        if (gate.observe({}, 0s) != WorldPresentationState::Waiting)
+            return false;
+    gate.restart_for_view();
+    return gate.waiting() && gate.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline) ==
+                                 WorldPresentationState::TimedOut;
+}
+static_assert(PresentationIsBoundedByTimeOnly());
+
+// Water around a capture camera far from the spawn: the evicted spawn band can never be
+// prepared again and does not show, so only the band around the camera decides.
+constexpr bool TimelapseWaterFollowsTheCamera() {
+    using Luminumbra::Client::CameraInSpawnBand;
+    const auto yes = [] {
+        return true;
+    };
+    const auto no = [] {
+        return false;
+    };
+    Luminumbra::Client::TimelapseWater away, near_spawn, never;
+    return !away.prepare(false, no, no) && away.prepare(false, no, yes) &&
+           !away.prepare(false, yes, no) && !near_spawn.prepare(true, no, no) &&
+           near_spawn.prepare(true, yes, no) && near_spawn.prepare(true, no, no) &&
+           !never.prepare(true, no, no) && CameraInSpawnBand(-12, 12, 0, 0, 12) &&
+           !CameraInSpawnBand(0, 13, 0, 0, 12) && !CameraInSpawnBand(-13, 0, 0, 0, 12);
+}
+static_assert(TimelapseWaterFollowsTheCamera());
+
+TEST(ProfileFly, ReportsWhenTheCameraWasInsideAHill) {
+    Luminumbra::Client::ProfileFlyPath path;
+    path.start(1.0);
+    // 100 frames per second along x at a fixed height of 10 m.
+    for (int frame = 0; frame <= 100; ++frame)
+        path.record(frame * 0.01, static_cast<float>(frame), 10.0f, 0.0f);
+    EXPECT_GT(path.samples(), 10u);
+    EXPECT_LT(path.samples(), 25u);
+    const auto hills = path.underground([](float x, float) {
+        if (x > 85.0f)
+            return 11.0f;
+        return x > 20.0f && x < 50.0f ? 10.0f + (x > 30.0f && x < 40.0f ? 9.0f : 2.0f) : 4.0f;
+    });
+    ASSERT_EQ(hills.size(), 2u);
+    EXPECT_NEAR(hills[0].begin, 0.25, 0.06);
+    EXPECT_NEAR(hills[0].end, 0.45, 0.06);
+    EXPECT_FLOAT_EQ(hills[0].deepest, 9.0f);
+    EXPECT_FLOAT_EQ(hills[1].deepest, 1.0f);
+    EXPECT_TRUE(path.underground([](float, float) { return 10.0f; }).empty());
+}
+
+constexpr bool PresentationStepsReportFarLand() {
+    using Luminumbra::Client::DescribeWorldPresentation;
+    const auto planning = DescribeWorldPresentation(true, 30, 120);
+    return planning.fraction == 0.25f && planning.done == 30 && planning.total == 120 &&
+           DescribeWorldPresentation(true, 0, 0).total == 1 &&
+           DescribeWorldPresentation(false, 30, 120).done == 0;
+}
+static_assert(PresentationStepsReportFarLand());
 
 constexpr bool PresentationFailurePolicy() {
     WorldPresentationGate waiting;
@@ -193,26 +254,6 @@ constexpr bool PresentationViewsShareDeadline() {
     if (view.observe(kPresentationReady, 0s) != WorldPresentationState::Ready) {
         return false;
     }
-    WorldPresentationGate frames;
-    for (unsigned frame = 0; frame < Luminumbra::Client::kWorldPresentationFrameDeadline - 2;
-         ++frame) {
-        frames.observe({}, 0s);
-    }
-    auto exhausted = frames;
-    frames.observe(kPresentationReady, 0s);
-    if (frames.waiting()) {
-        return false;
-    }
-    frames.restart_for_view();
-    if (frames.observe(kPresentationReady, 0s) != WorldPresentationState::TimedOut) {
-        return false;
-    }
-    frames.restart_for_view();
-    exhausted.observe({}, 0s);
-    if (exhausted.observe(kPresentationReady, 0s) != WorldPresentationState::Ready) {
-        return false;
-    }
-    exhausted.restart_for_view();
     WorldPresentationGate wall;
     for (unsigned frame = 0; frame < Luminumbra::Client::kWorldPresentationMinimumFrames; ++frame) {
         wall.observe(kPresentationReady, 0s);
@@ -223,12 +264,310 @@ constexpr bool PresentationViewsShareDeadline() {
         return false;
     }
     wall.restart_for_view();
-    return frames.timed_out() && exhausted.timed_out() && wall.timed_out();
+    return wall.timed_out();
 }
 static_assert(PresentationViewsShareDeadline());
 
 TEST(WorldPresentation, FinalCameraNeedsFreshFramesWithinTheOriginalDeadline) {
     EXPECT_TRUE(PresentationViewsShareDeadline());
+}
+
+TEST(WorldEntry, PendingPreparationOwnsTheSessionAndDoesNotBlockCancellation) {
+    Luminumbra::Client::ActiveSession active;
+    Luminumbra::Client::WorldEntryPreparation preparation(active);
+    EXPECT_FALSE(preparation.session_present());
+    active = std::make_unique<Luminumbra::world::GameSession>();
+    EXPECT_TRUE(preparation.session_present());
+    auto* original = active.get();
+    const auto frame_thread = std::this_thread::get_id();
+    std::stop_source stop;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::atomic<int> calls = 0;
+    const auto work = [&](Luminumbra::world::GameSession& session) {
+        ++calls;
+        EXPECT_EQ(&session, original);
+        EXPECT_NE(std::this_thread::get_id(), frame_thread);
+        EXPECT_EQ(released.wait_for(5s), std::future_status::ready);
+        return !stop.stop_requested();
+    };
+    EXPECT_EQ(preparation.advance(work), WorldEntryResult::Pending);
+    stop.request_stop();
+    for (int frame = 0; frame < 5; ++frame) {
+        EXPECT_EQ(preparation.advance(work), WorldEntryResult::Pending);
+        EXPECT_FALSE(active);
+        EXPECT_TRUE(preparation.session_present());
+    }
+    release.set_value();
+    EXPECT_EQ(preparation.finish(), WorldEntryResult::Failed);
+    EXPECT_EQ(active.get(), original);
+    EXPECT_TRUE(preparation.session_present());
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(preparation.advance([](auto&) -> bool { throw std::runtime_error("refused"); }),
+              WorldEntryResult::Pending);
+    EXPECT_EQ(preparation.finish(), WorldEntryResult::Failed);
+    EXPECT_EQ(active.get(), original);
+    EXPECT_EQ(preparation.failure_message(), "refused");
+    EXPECT_EQ(preparation.advance([](auto&) { return false; }), WorldEntryResult::Pending);
+    EXPECT_EQ(preparation.finish(), WorldEntryResult::Failed);
+    EXPECT_NE(preparation.failure_message(), "refused");
+    active.reset();
+    EXPECT_FALSE(preparation.session_present());
+}
+
+TEST(WorldEntry, CancellationStopsSurfaceBuildBetweenJoinedBatches) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(2);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateTransientWorld("CancelSurface", "1337", "default"));
+    auto* world = session.GetWorldSystem();
+    ASSERT_NE(world, nullptr);
+    const auto spawn = session.GetMetadata().spawnPoint;
+
+    // A pre-stopped token returns before creating any chunks.
+    std::stop_source pre_stopped;
+    pre_stopped.request_stop();
+    EXPECT_FALSE(world->EnsureSurfaceReadyNear(
+        spawn, session.GetPhysicsSystem(), 4, 4, -1, pre_stopped.get_token()));
+    EXPECT_TRUE(world->snapshot_streamed_chunks().empty());
+
+    // Requesting stop after the first joined 64-chunk sub-batch must halt before
+    // remaining batches, skirts, mesh snapshots, collision installation and settling.
+    std::stop_source mid_stop;
+    std::size_t batches_observed = 0;
+    std::size_t first_batch_completed = 0;
+    std::size_t total_jobs = 0;
+    world->debug_set_surface_build_batch_observer([&](std::size_t completed, std::size_t total) {
+        ++batches_observed;
+        first_batch_completed = completed;
+        total_jobs = total;
+        mid_stop.request_stop();
+    });
+    EXPECT_FALSE(session.PrepareInitialSimulation(4, 4, mid_stop.get_token()));
+    world->debug_set_surface_build_batch_observer({});
+
+    EXPECT_EQ(batches_observed, 1u);
+    EXPECT_EQ(first_batch_completed, 64u);
+    EXPECT_GT(total_jobs, 128u);
+    EXPECT_EQ(world->get_streaming_telemetry_stats().frames_observed, 0u);
+
+    const auto chunks = world->snapshot_streamed_chunks();
+    ASSERT_EQ(chunks.size(), total_jobs);
+    std::size_t built_chunks = 0;
+    std::size_t unbuilt_chunks = 0;
+    for (const auto& chunk : chunks) {
+        if (chunk->mesh_version.load(std::memory_order_acquire) > 0u)
+            ++built_chunks;
+        else
+            ++unbuilt_chunks;
+        EXPECT_EQ(chunk->get_state(), Luminumbra::ChunkState::Loading);
+        EXPECT_EQ(chunk->applied_transition_faces.load(std::memory_order_acquire), 0u);
+        EXPECT_EQ(chunk->near_terrain_snapshot.load(std::memory_order_acquire), nullptr);
+        EXPECT_FALSE(chunk->has_collision.load(std::memory_order_acquire));
+    }
+    EXPECT_EQ(built_chunks, 64u);
+    EXPECT_EQ(unbuilt_chunks, total_jobs - 64u);
+
+    // Retrying without cancellation completes the full surface and installs collisions.
+    ASSERT_TRUE(world->EnsureSurfaceReadyNear(spawn, session.GetPhysicsSystem(), 4, 4));
+    std::size_t collided = 0;
+    for (const auto& chunk : world->snapshot_streamed_chunks()) {
+        EXPECT_EQ(chunk->get_state(), Luminumbra::ChunkState::Ready);
+        if (chunk->has_collision.load(std::memory_order_acquire))
+            ++collided;
+    }
+    EXPECT_GT(collided, 0u);
+}
+
+TEST(WorldEntry, ShutdownWhilePreparationPendingStopsRestoresOwnershipBeforeRollbackAndTeardown) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::Client::ActiveSession active;
+    active = std::make_unique<Luminumbra::world::GameSession>();
+    active->SetRootPath(root.root_string());
+    active->SetJobSystem(&jobs);
+    auto* original = active.get();
+
+    CreatedWorldArtifacts artifacts;
+    ASSERT_TRUE(active->CreateWorld("ShutdownPending", "1337", "default", nullptr, artifacts))
+        << active->GetWorldOpenError();
+    const auto save_dir = root.path() / "worlds/saves" / active->GetMetadata().worldId;
+    ASSERT_TRUE(std::filesystem::exists(save_dir));
+
+    WorldEntry<Request> entry;
+    ASSERT_TRUE(entry.request(Request{.identity = "ShutdownPending", .lifetime = {}}));
+    entry.loading_painted();
+
+    std::stop_source stop;
+    std::promise<void> started;
+    std::promise<void> observed_stop;
+    auto observed_stop_future = observed_stop.get_future();
+    bool save_allowed = true;
+    std::vector<std::string> sequence;
+    Luminumbra::Client::WorldEntryPreparation preparation(active);
+
+    const auto run_stage = [&](WorldEntryStage stage, const Request&) {
+        if (stage != WorldEntryStage::PrepareHorizon)
+            return WorldEntryResult::Complete;
+        return preparation.advance([&, token = stop.get_token()](Luminumbra::world::GameSession&) {
+            started.set_value();
+            std::promise<void> woken;
+            auto woken_future = woken.get_future();
+            std::stop_callback on_stop(token, [&] { woken.set_value(); });
+            if (token.stop_requested()) {
+                observed_stop.set_value();
+                return false;
+            }
+            if (woken_future.wait_for(5s) == std::future_status::ready && token.stop_requested()) {
+                observed_stop.set_value();
+                return false;
+            }
+            return true;
+        });
+    };
+    const auto drain_entry = [&]() {
+        save_allowed = false;
+        stop.request_stop();
+        if (preparation.busy() && preparation.poll() == WorldEntryResult::Pending)
+            return WorldEntryResult::Pending;
+        EXPECT_EQ(active.get(), original);
+        if (auto* world = active->GetWorldSystem())
+            world->clear_world(active->GetPhysicsSystem());
+        EXPECT_TRUE(artifacts.rollback().empty());
+        sequence.push_back("rollback");
+        return WorldEntryResult::Complete;
+    };
+
+    while (entry.stage() != WorldEntryStage::PrepareHorizon)
+        entry.advance(run_stage, drain_entry);
+    entry.advance(run_stage, drain_entry);
+    ASSERT_EQ(started.get_future().wait_for(5s), std::future_status::ready);
+    ASSERT_TRUE(entry.active());
+    ASSERT_TRUE(preparation.busy());
+    ASSERT_FALSE(active);
+    ASSERT_TRUE(preparation.session_present());
+    // Polling alone cannot reclaim ownership while preparation is still pending.
+    EXPECT_EQ(preparation.poll(), WorldEntryResult::Pending);
+    EXPECT_FALSE(active);
+
+    // Shutdown with preparation still pending must request stop and join via
+    // finish() before diagnostics, rollback, saving and teardown.
+    save_allowed = false;
+    stop.request_stop();
+    EXPECT_EQ(preparation.finish(), WorldEntryResult::Failed);
+    EXPECT_EQ(observed_stop_future.wait_for(5s), std::future_status::ready);
+    EXPECT_FALSE(preparation.busy());
+    ASSERT_EQ(active.get(), original);
+    sequence.push_back("ownership_restored");
+
+    // Diagnostics see the restored session.
+    EXPECT_NE(active->GetWorldSystem(), nullptr);
+    sequence.push_back("diagnostics");
+
+    // Single shutdown cancel/advance completes rollback because finish() already joined.
+    ASSERT_TRUE(entry.active());
+    entry.cancel();
+    entry.advance(run_stage, drain_entry);
+    EXPECT_EQ(entry.state(), WorldEntryState::Cancelled);
+    EXPECT_FALSE(std::filesystem::exists(save_dir));
+
+    // Incomplete entry suppresses SaveSessionOnExit.
+    EXPECT_FALSE(save_allowed);
+    sequence.push_back("save_checked");
+
+    // Session teardown happens only after ownership, diagnostics, rollback and save check.
+    active.reset();
+    sequence.push_back("teardown");
+    EXPECT_EQ(sequence,
+              (std::vector<std::string>{
+                  "ownership_restored", "diagnostics", "rollback", "save_checked", "teardown"}));
+}
+
+TEST(WorldEntry, BackgroundSettlementMatchesSynchronousBootWithOneJobWorker) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    const auto create = [&] {
+        auto session = std::make_unique<Luminumbra::world::GameSession>();
+        session->SetRootPath(root.root_string());
+        session->SetJobSystem(&jobs);
+        return session;
+    };
+    auto reference = create();
+    ASSERT_TRUE(reference->CreateTransientWorld("Presentation", "1337", "default"));
+    reference->GetWorldSystem()->debug_set_streaming_radius_cap(1);
+    ASSERT_TRUE(reference->PrepareInitialSimulation(0, 0));
+    const auto hash = Luminumbra::TestSupport::SessionWorldHash(*reference);
+    const auto water = reference->GetWorldSystem()->debug_water_state_hash();
+    Luminumbra::Client::ActiveSession active;
+    active = create();
+    ASSERT_TRUE(active->CreateTransientWorld("Presentation", "1337", "default"));
+    active->GetWorldSystem()->debug_set_streaming_radius_cap(1);
+    Luminumbra::Client::WorldEntryPreparation preparation(active);
+    const auto prepare = [](auto& session) {
+        return session.PrepareInitialSimulation(0, 0);
+    };
+    ASSERT_EQ(preparation.advance(prepare), WorldEntryResult::Pending);
+    auto result = WorldEntryResult::Pending;
+    while (result == WorldEntryResult::Pending) {
+        ASSERT_FALSE(active);
+        result = preparation.advance(prepare);
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(result, WorldEntryResult::Complete);
+    ASSERT_TRUE(active);
+    EXPECT_EQ(active->GetWorldClock().tick(), 0u);
+    const auto passes =
+        reference->GetWorldSystem()->get_streaming_telemetry_stats().frames_observed;
+    ASSERT_GT(passes, 0u);
+    EXPECT_EQ(active->GetWorldSystem()->get_streaming_telemetry_stats().frames_observed, passes);
+    EXPECT_EQ(Luminumbra::TestSupport::SessionWorldHash(*active), hash);
+    EXPECT_EQ(active->GetWorldSystem()->debug_water_state_hash().hash, water.hash);
+    for (int tick = 0; tick < 3; ++tick) {
+        ASSERT_EQ(reference->TickSimulation(reference->GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_EQ(active->TickSimulation(active->GetSimulationClock().fixed_dt()), 1u);
+        EXPECT_EQ(Luminumbra::TestSupport::SessionWorldHash(*active),
+                  Luminumbra::TestSupport::SessionWorldHash(*reference));
+    }
+}
+
+TEST(WorldPresentation, WaterMeshesResumeWithinTheFrameAllowance) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    const auto preset = std::filesystem::path("worlds/atlas/presets/archipelago.json");
+    std::filesystem::copy_file(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / preset,
+                               root.path() / preset);
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateTransientWorld("Water", "1337", "archipelago"));
+    const auto spawn = session.GetMetadata().spawnPoint;
+    auto* world = session.GetWorldSystem();
+    ASSERT_TRUE(world->EnsureSurfaceReadyNear(spawn, session.GetPhysicsSystem(), 1, 1));
+    const auto hash = Luminumbra::TestSupport::SessionWorldHash(session);
+    const auto chunks = world->snapshot_streamed_chunks();
+    ASSERT_GT(chunks.size(), 1u);
+    for (const auto& chunk : chunks)
+        chunk->water_mesh_generated.store(false);
+    bool ready = false;
+    std::size_t frames = 0;
+    while (!ready && frames < 2 * chunks.size() + 1) {
+        std::size_t attempts = 0;
+        ready = world->PrepareInitialWaterPresentationNear(
+            spawn, 1, false, [&] { return ++attempts <= 1; });
+        ASSERT_LE(attempts, 2u);
+        ++frames;
+    }
+    ASSERT_TRUE(ready);
+    EXPECT_GE(frames, chunks.size());
+    for (const auto& chunk : chunks)
+        EXPECT_TRUE(chunk->water_mesh_generated.load());
+    EXPECT_EQ(Luminumbra::TestSupport::SessionWorldHash(session), hash);
 }
 
 TEST(WorldPresentation, EmptyPublishedTerrainAndWaterPreparationPreserveAuthority) {
@@ -333,6 +672,42 @@ TEST(WorldPresentation, EmptyPublishedTerrainAndWaterPreparationPreserveAuthorit
     }
 }
 
+TEST(WorldPresentation, CaptureWaterIsJudgedAroundACameraFarFromTheSpawn) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateTransientWorld("Presentation", "1337", "default"));
+    auto* world = session.GetWorldSystem();
+    const auto spawn = session.GetMetadata().spawnPoint;
+    constexpr int kRadius = 1;
+    world->debug_set_streaming_radius_cap(kRadius + 1);
+    ASSERT_TRUE(world->EnsureSurfaceReadyNear(spawn, session.GetPhysicsSystem(), kRadius, kRadius));
+    ASSERT_TRUE(world->PrepareInitialWaterPresentationNear(spawn, kRadius, true));
+
+    const Luminumbra::Vec3 camera(spawn.x + 1200.0f, spawn.y + 60.0f, spawn.z - 800.0f);
+    const auto around_spawn = [&] {
+        return world->PrepareInitialWaterPresentationNear(spawn, kRadius, true);
+    };
+    const auto around_camera = [&] {
+        return world->PrepareInitialWaterPresentationNear(camera, kRadius, true);
+    };
+    Luminumbra::Client::TimelapseWater water;
+    // The spawn band is still loaded here, but the picture shows other land.
+    EXPECT_FALSE(water.prepare(false, around_spawn, around_camera));
+    // The world is held while a capture waits: streaming runs, simulation does not.
+    bool prepared = false;
+    for (int pass = 0; pass < 600 && !prepared; ++pass) {
+        world->update(session.GetRegistry(), camera, session.GetPhysicsSystem(), false);
+        world->wait_for_streaming_jobs();
+        prepared = water.prepare(false, around_spawn, around_camera);
+    }
+    EXPECT_FALSE(around_spawn());
+    EXPECT_TRUE(prepared);
+}
+
 TEST(WorldPresentation, WaterPreparationNeedsTheAdmissionAnchorNotAnotherChunkColumn) {
     const Luminumbra::TestSupport::HeadlessRoot root;
     Luminumbra::JobSystem jobs;
@@ -388,7 +763,7 @@ TEST(WorldPresentation, EveryMissingPartBlocksAndNamesItsFailure) {
     }
 }
 
-TEST(WorldPresentation, MinimumFramesAndBothDeadlineBoundariesAreDeterministic) {
+TEST(WorldPresentation, MinimumFramesAndWallDeadlineBoundaryAreDeterministic) {
     WorldPresentationGate minimum;
     for (unsigned frame = 1; frame < Luminumbra::Client::kWorldPresentationMinimumFrames; ++frame) {
         EXPECT_EQ(minimum.observe(kPresentationReady, 0s), WorldPresentationState::Waiting);
@@ -396,12 +771,16 @@ TEST(WorldPresentation, MinimumFramesAndBothDeadlineBoundariesAreDeterministic) 
     EXPECT_EQ(minimum.observe(kPresentationReady, 0s), WorldPresentationState::Ready);
     EXPECT_FALSE(minimum.timed_out());
     WorldPresentationGate frames;
-    for (unsigned frame = 1; frame < Luminumbra::Client::kWorldPresentationFrameDeadline; ++frame) {
+    for (unsigned frame = 0; frame <= Luminumbra::Client::kWorldPresentationFrameDeadline;
+         ++frame) {
         EXPECT_EQ(frames.observe({}, 0s), WorldPresentationState::Waiting);
     }
-    EXPECT_EQ(frames.observe({}, 0s), WorldPresentationState::TimedOut);
+    EXPECT_EQ(frames.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline),
+              WorldPresentationState::TimedOut);
     EXPECT_FALSE(frames.waiting());
     EXPECT_EQ(frames.missing_parts(), "terrain,horizon,water,foliage,uploads,streaming");
+    EXPECT_EQ(frames.waited_seconds(), 120.0);
+    EXPECT_EQ(frames.frames(), Luminumbra::Client::kWorldPresentationFrameDeadline + 2);
     EXPECT_EQ(frames.observe(kPresentationReady, 0s), WorldPresentationState::TimedOut);
     EXPECT_EQ(frames.missing_parts(), "terrain,horizon,water,foliage,uploads,streaming");
     WorldPresentationGate wall;
@@ -1300,7 +1679,7 @@ TEST_F(WorldEntryFilesystem, CancelRollsBackRealMetadataAndActiveRegionWriters) 
             nlohmann::json metadata = {
                 {"container_version", Luminumbra::Persistence::WorldSaveService::kContainerVersion},
                 {"terrainGenerationRevision", 1},
-                {"authorityRulesRevision", 26},
+                {"authorityRulesRevision", 27},
                 {"spawnPoint", {{"x", 0.0f}, {"y", 100.0f}, {"z", 0.0f}}}};
             clock.write_metadata(metadata);
             std::vector<std::string> errors;
@@ -1520,7 +1899,7 @@ TEST_F(WorldEntryFilesystem, FailedFinalLedgerReservationRollsBackEveryOwnedArti
     ASSERT_TRUE(ledger.try_set_local_anchor(Luminumbra::Vec3(0.0f, 100.0f, 0.0f)));
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 26},
+                               {"authorityRulesRevision", 27},
                                {"spawnPoint", {{"x", 0.0f}, {"y", 100.0f}, {"z", 0.0f}}}};
     clock.write_metadata(metadata);
     EXPECT_FALSE(WorldSaveService::save_metadata_and_active_regions(
@@ -1669,6 +2048,8 @@ std::string ReadSource(const std::filesystem::path& relative) {
 // the scheduling contract above without those services or a wall clock.
 TEST(WorldEntryWiring, PresentationWaitPrecedesBothActivationsAndCapture) {
     const auto source = ReadSource("src/luminumbra_client/main_client.cpp");
+    // The far land needs more baked relief than a server keeps (#2979).
+    EXPECT_NE(source.find("SHIELD_WorldSystem::kClientHydroCacheRegions"), std::string::npos);
     const auto bypass_start = source.find("if (bypass_loading_ui)");
     const auto bypass_end = source.find("// Hide the main menu UI", bypass_start);
     ASSERT_NE(bypass_start, std::string::npos);
@@ -1684,21 +2065,48 @@ TEST(WorldEntryWiring, PresentationWaitPrecedesBothActivationsAndCapture) {
     ASSERT_NE(preload_end, std::string::npos);
     const auto preload = source.substr(preload_start, preload_end - preload_start);
     EXPECT_EQ(preload.find("world->update("), std::string::npos);
-    EXPECT_NE(preload.find("PrepareInitialWaterPresentationNear("), std::string::npos);
-    // Water preparation never streams, so it must use the admission anchor (the spawn
-    // point) at both call sites, never the camera, which may sit outside the admitted band.
+    EXPECT_NE(preload.find("PresentInitialWaterNear("), std::string::npos);
+    {
+        const auto at = preload.find("PresentInitialWaterNear(");
+        const auto call = preload.substr(at, preload.find(';', at) - at);
+        EXPECT_NE(call.find("GetMetadata().spawnPoint"), std::string::npos);
+        EXPECT_EQ(call.find("g_camera->Position"), std::string::npos);
+    }
+    // Water preparation never streams, so world entry must use the admission anchor (the spawn
+    // point), never the camera, which may sit outside the admitted band. Captures start there
+    // too and judge the camera's surroundings only when the camera is outside that band.
+    // The notice for a world that opened early (#2987) may finish that same entry work.
+    const auto notice_start = source.find("if (late_world_notice.pending() && world");
+    const auto notice_end = source.find("late_world_notice.observe(", notice_start);
+    ASSERT_NE(notice_start, std::string::npos);
+    ASSERT_NE(notice_end, std::string::npos);
     std::size_t water_calls = 0;
+    std::size_t notice_calls = 0;
     for (auto at = source.find("PrepareInitialWaterPresentationNear("); at != std::string::npos;
          at = source.find("PrepareInitialWaterPresentationNear(", at + 1)) {
         ++water_calls;
         const auto call = source.substr(at, source.find(';', at) - at);
-        EXPECT_NE(call.find("GetMetadata().spawnPoint"), std::string::npos);
+        const bool notice = at >= notice_start && at < notice_end;
+        notice_calls += notice;
+        const bool entry = notice || (at >= preload_start && at < preload_end);
+        EXPECT_NE(call.find(entry ? "GetMetadata().spawnPoint" : "center"), std::string::npos);
         EXPECT_EQ(call.find("g_camera->Position"), std::string::npos);
     }
+    const auto capture_start = source.find("return timelapse_water.prepare(");
+    ASSERT_NE(capture_start, std::string::npos);
+    const auto capture =
+        source.substr(capture_start, source.find("};", capture_start) - capture_start);
+    const auto band = capture.find("CameraInSpawnBand(");
+    const auto at_spawn = capture.find("prepare_band(spawn)");
+    const auto at_camera = capture.find("prepare_band(g_camera->Position)");
+    EXPECT_LT(band, at_spawn);
+    EXPECT_LT(at_spawn, at_camera);
+    EXPECT_NE(at_camera, std::string::npos);
     EXPECT_EQ(water_calls, 2u);
+    EXPECT_EQ(notice_calls, 1u);
     EXPECT_EQ(preload.find("TickSimulation("), std::string::npos);
     EXPECT_NE(preload.find("ObserveWorldPresentation("), std::string::npos);
-    const auto simulation_gate = source.find("const bool simulate_frame = !timelapse_waiting && "
+    const auto simulation_gate = source.find("const bool simulate_frame = !timelapse_held && "
                                              "!scenario_config.temporal_audit &&");
     ASSERT_NE(simulation_gate, std::string::npos);
     const auto simulation_gate_end = source.find(';', simulation_gate);
@@ -1776,14 +2184,20 @@ TEST(WorldEntryWiring, CleanupDrainsReadersBeforeReleasingWorldAndSuppressesInco
     ASSERT_NE(drain_start, std::string::npos);
     ASSERT_NE(drain_end, std::string::npos);
     const auto drain = source.substr(drain_start, drain_end - drain_start);
+    const auto stop_request = drain.find("entry_stop.request_stop()");
+    const auto prep_poll = drain.find("entry_preparation.poll()");
     const auto worker = drain.find("jobSystem.wait(entry_cpu_job)");
     const auto readers = drain.find("prepare_world_entry()");
     const auto geometry = drain.find("renderPipeline.cancel_waterfall_adoption()");
     const auto world = drain.find("world->clear_world(");
+    ASSERT_NE(stop_request, std::string::npos);
+    ASSERT_NE(prep_poll, std::string::npos);
     ASSERT_NE(worker, std::string::npos);
     ASSERT_NE(readers, std::string::npos);
     ASSERT_NE(geometry, std::string::npos);
     ASSERT_NE(world, std::string::npos);
+    EXPECT_LT(stop_request, prep_poll);
+    EXPECT_LT(prep_poll, worker);
     EXPECT_LT(worker, readers);
     EXPECT_LT(readers, geometry);
     EXPECT_LT(geometry, world);
@@ -1827,14 +2241,57 @@ TEST(WorldEntryWiring, CleanupDrainsReadersBeforeReleasingWorldAndSuppressesInco
     ASSERT_NE(rollback, std::string::npos);
     EXPECT_LT(world, rollback);
     EXPECT_NE(drain.find("world_entry_error += rollback_error"), std::string::npos);
-    const auto shutdown_drain = source.find("world_entry.advance(run_entry_stage, drain_entry)");
+
+    // Background preparation must not clear the preloaded held-item cache.
+    const auto held_preload = source.find("heldDraws.Preload(readItemModels);");
+    const auto held_clear = source.find("heldDraws.Clear();", held_preload);
+    ASSERT_NE(held_preload, std::string::npos);
+    ASSERT_NE(held_clear, std::string::npos);
+    const auto held_block = source.substr(held_preload, held_clear - held_preload);
+    EXPECT_NE(held_block.find("else if (!entry_preparation.session_present())"), std::string::npos);
+    EXPECT_EQ(held_block.find("else if (!gameSession)"), std::string::npos);
+
+    // Shutdown must stop and join pending background preparation before diagnostics,
+    // cancellation/rollback, saving and teardown.
+    const auto shutdown_prep = source.find("if (entry_preparation.busy()) {", held_clear);
+    ASSERT_NE(shutdown_prep, std::string::npos);
+    const auto shutdown_prep_end = source.find('}', shutdown_prep);
+    ASSERT_NE(shutdown_prep_end, std::string::npos);
+    const auto prep_join_body = source.substr(shutdown_prep, shutdown_prep_end - shutdown_prep);
+    const auto prep_no_save = prep_join_body.find("entry_save_allowed = false;");
+    const auto prep_stop = prep_join_body.find("entry_stop.request_stop();");
+    const auto prep_finish = prep_join_body.find("entry_preparation.finish();");
+    ASSERT_NE(prep_no_save, std::string::npos);
+    ASSERT_NE(prep_stop, std::string::npos);
+    ASSERT_NE(prep_finish, std::string::npos);
+    EXPECT_LT(prep_stop, prep_finish);
+
+    const auto profile_diag = source.find("PROFILEFLY end", shutdown_prep_end);
+    const auto scenario_diag = source.find("scenario_runner->onShutdown();", shutdown_prep_end);
+    const auto shutdown_cancel = source.find("world_entry.cancel();", shutdown_prep_end);
+    const auto shutdown_drain =
+        source.find("world_entry.advance(run_entry_stage, drain_entry);", shutdown_cancel);
     const auto save_guard = source.find("if (entry_save_allowed)", shutdown_drain);
     const auto save = source.find("SaveSessionOnExit(", save_guard);
+    const auto world_swap = source.find("renderPipeline.prepare_world_swap();", shutdown_drain);
+    const auto teardown = source.find("startup.teardown_client(", save);
+    ASSERT_NE(profile_diag, std::string::npos);
+    ASSERT_NE(scenario_diag, std::string::npos);
+    ASSERT_NE(shutdown_cancel, std::string::npos);
     ASSERT_NE(shutdown_drain, std::string::npos);
     ASSERT_NE(save_guard, std::string::npos);
     ASSERT_NE(save, std::string::npos);
+    ASSERT_NE(world_swap, std::string::npos);
+    ASSERT_NE(teardown, std::string::npos);
+    EXPECT_LT(shutdown_prep_end, profile_diag);
+    EXPECT_LT(shutdown_prep_end, scenario_diag);
+    EXPECT_LT(profile_diag, shutdown_cancel);
+    EXPECT_LT(scenario_diag, shutdown_cancel);
+    EXPECT_LT(shutdown_cancel, shutdown_drain);
+    EXPECT_LT(shutdown_drain, world_swap);
     EXPECT_LT(shutdown_drain, save_guard);
     EXPECT_LT(save_guard, save);
+    EXPECT_LT(save, teardown);
 }
 
 TEST(WorldEntryWiring, EarlyCancellationAndRefusalKeepTheMenuWorldAndBackdrop) {
@@ -1902,3 +2359,70 @@ TEST(WorldEntryWiring, EarlyCancellationAndRefusalKeepTheMenuWorldAndBackdrop) {
 }
 
 } // namespace
+
+TEST(FrameCpuSteps, ChargesNestedWorkOnceAndNamesTheSlowestStep) {
+    using Steps = Luminumbra::Rendering::FrameCpuSteps;
+    using std::chrono::milliseconds;
+    static constexpr const char* kPrepare = "Prepare";
+    static constexpr const char* kUpload = "TerrainUpload";
+    const Steps::Clock::time_point start{};
+    Steps steps;
+    steps.begin(kPrepare, start);
+    steps.begin(kUpload, start + milliseconds(2));
+    steps.end(start + milliseconds(12));
+    steps.end(start + milliseconds(15));
+    steps.begin(kUpload, start + milliseconds(40));
+    steps.end(start + milliseconds(41));
+    EXPECT_DOUBLE_EQ(steps.sum(), 16.0);
+    const Steps frame = steps.take();
+    EXPECT_EQ(frame.describe(20.0),
+              "slowest=TerrainUpload:11.000ms TerrainUpload=11.000 Prepare=5.000 unnamed=4.000");
+    // Work outside every step must not be blamed on a named one.
+    EXPECT_EQ(frame.describe(116.0),
+              "slowest=unnamed:100.000ms TerrainUpload=11.000 Prepare=5.000 unnamed=100.000");
+    EXPECT_DOUBLE_EQ(steps.sum(), 0.0);
+}
+
+TEST(LateWorldNotice, ATimeoutIsToldUntilEveryMissingPartHasFinished) {
+    auto partial = kPresentationReady;
+    partial.horizon = false;
+    partial.foliage = false;
+    WorldPresentationGate gate;
+    gate.observe(partial, Luminumbra::Client::kWorldPresentationWallDeadline);
+    ASSERT_TRUE(gate.timed_out());
+    LateWorldNotice notice;
+    notice.begin(gate, true);
+    EXPECT_STREQ(notice.text(), LateWorldNotice::kText);
+    notice.observe(partial);
+    EXPECT_TRUE(notice.pending());
+
+    // The horizon finishes; walking on has started new streaming, which does not count.
+    auto later = partial;
+    later.horizon = true;
+    later.streaming = false;
+    notice.observe(later);
+    EXPECT_TRUE(notice.pending());
+    later.foliage = true;
+    notice.observe(later);
+    EXPECT_FALSE(notice.pending());
+    EXPECT_STREQ(notice.text(), "");
+    notice.observe(partial);
+    EXPECT_FALSE(notice.pending()) << "a finished load is not reported again";
+}
+
+TEST(LateWorldNotice, AWorldThatLoadedOrARunWithoutAPlayerSaysNothing) {
+    WorldPresentationGate loaded;
+    for (unsigned frame = 0; frame < Luminumbra::Client::kWorldPresentationMinimumFrames; ++frame)
+        loaded.observe(kPresentationReady, 1s);
+    ASSERT_FALSE(loaded.waiting());
+    LateWorldNotice notice;
+    notice.begin(loaded, true);
+    EXPECT_STREQ(notice.text(), "");
+
+    WorldPresentationGate late;
+    late.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline);
+    notice.begin(late, false); // --no-ui and capture runs
+    EXPECT_STREQ(notice.text(), "");
+    notice.begin(late, true);
+    EXPECT_TRUE(notice.pending());
+}

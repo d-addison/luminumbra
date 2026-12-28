@@ -94,6 +94,9 @@ public:
     const std::vector<Cell>& cells() const {
         return m_cells;
     }
+    bool SameWindow(const FlatFoliageCells& other) const {
+        return m_cells == other.m_cells && m_neighbors == other.m_neighbors;
+    }
     auto begin() const {
         return m_cells.begin();
     }
@@ -320,7 +323,20 @@ public:
     };
     struct Owner {
         FlatFoliageCells soil, moisture;
+        bool soil_ready = false, moisture_ready = false;
     };
+    using Owners = std::map<RegionKey, Owner>;
+    FoliageInteriorReplay() = default;
+    explicit FoliageInteriorReplay(Owners&& retained)
+        : m_owners(std::move(retained)) {}
+    [[nodiscard]] const Owners& owners() const {
+        return m_owners;
+    }
+    // Only the interior follows the private pages. Source handles, birth windows
+    // and ordering belong to a particular sealed registry and cannot follow it.
+    Owners ReleaseOwners() {
+        return std::move(m_owners);
+    }
     void BindPlants(const PlantWindows& windows, std::uint64_t tick) {
         m_plantWindows = &windows;
         m_tick = tick;
@@ -329,21 +345,25 @@ public:
         return m_work;
     }
     Owner& Prepare(const FieldPageState& pages, RegionKey key) {
-        const auto found = m_owners.find(key);
-        if (found != m_owners.end())
-            return found->second;
-        Owner state{FlatFoliageCells(pages.soil(), key), FlatFoliageCells(pages.irrigation(), key)};
-        state.moisture.PrepareIrrigation();
-        const auto prepared_pages = state.soil.prepared_pages() + state.moisture.prepared_pages();
-        const auto probes = state.soil.page_probes() + state.moisture.page_probes();
-        const auto soil_cells = static_cast<std::uint64_t>(state.soil.cells().size());
-        const auto moisture_cells = static_cast<std::uint64_t>(state.moisture.cells().size());
-        auto inserted = m_owners.emplace(key, std::move(state));
-        m_work.preparation_pages += prepared_pages;
-        m_work.page_probes += probes;
-        m_work.preparation_cells += soil_cells + moisture_cells;
-        m_work.neighbor_cells += moisture_cells;
-        return inserted.first->second;
+        auto& state = m_owners[key];
+        const auto count = [&](const FlatFoliageCells& cells) {
+            m_work.preparation_pages += cells.prepared_pages();
+            m_work.page_probes += cells.page_probes();
+            m_work.preparation_cells += cells.cells().size();
+        };
+        if (!state.soil_ready) {
+            state.soil = FlatFoliageCells(pages.soil(), key);
+            count(state.soil);
+            state.soil_ready = true;
+        }
+        if (!state.moisture_ready) {
+            state.moisture = FlatFoliageCells(pages.irrigation(), key);
+            state.moisture.PrepareIrrigation();
+            count(state.moisture);
+            m_work.neighbor_cells += state.moisture.cells().size();
+            state.moisture_ready = true;
+        }
+        return state;
     }
     // An absolute subtick denotes historical work. Cursors without absolute
     // ticks must set replayed too; ordinary live ticks leave both defaults.
@@ -546,7 +566,7 @@ private:
         }
         m_sourcesPrepared = true;
     }
-    std::map<RegionKey, Owner> m_owners;
+    Owners m_owners;
     Work m_work;
 };
 // Only the exclusive materialization register can advance a pending foliage resume.
@@ -622,8 +642,10 @@ public:
     FoliageWindowReplay(const FieldPageState& pages,
                         const std::map<RegionKey, std::uint32_t>& windows,
                         std::optional<std::uint64_t> tick = {},
-                        bool live_tick = false)
-        : m_tick(tick)
+                        bool live_tick = false,
+                        FoliageInteriorReplay::Owners retained = {})
+        : m_replay(std::move(retained))
+        , m_tick(tick)
         , m_liveTick(live_tick) {
         // Validate every window before preparing storage or modifying any state.
         for (const auto& [key, ticks] : windows) {
@@ -669,6 +691,17 @@ public:
     }
     [[nodiscard]] const FoliageInteriorReplay::Work& work() const {
         return m_replay.work();
+    }
+    [[nodiscard]] const FoliageInteriorReplay::Owners& owners() const {
+        return m_replay.owners();
+    }
+    [[nodiscard]] bool SameProgress(const FoliageWindowReplay& other) const {
+        return m_tick == other.m_tick && m_maximum == other.m_maximum && m_step == other.m_step &&
+               m_liveTick == other.m_liveTick && m_liveFinished == other.m_liveFinished &&
+               m_starts == other.m_starts && m_due == other.m_due;
+    }
+    FoliageInteriorReplay::Owners ReleaseOwners() {
+        return m_replay.ReleaseOwners();
     }
     std::map<RegionKey, std::uint64_t> Advance(entt::registry& registry, FieldPageState& pages) {
         std::map<RegionKey, std::uint64_t> completed;

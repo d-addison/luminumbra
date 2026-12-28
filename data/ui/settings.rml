@@ -50,6 +50,7 @@
                             <label>Performance HUD</label>
                             <button class="toggle on" id="perf_hud_toggle"><span class="toggle-knob"></span></button>
                         </div>
+                        <button id="edit_display_btn" class="btn" data-screen="hud_layout.rml">Edit display</button>
                         <button id="developer_help_btn" class="btn">Show resolved shortcuts</button>
                         <pre id="developer_help" class="hidden" style="white-space: pre-wrap; max-height: 160dp; overflow: auto;"></pre>
                         <!-- window mode stepper (drives hidden #setting_window_mode) -->
@@ -70,81 +71,10 @@
                         <div id="fields_controls"></div>
                         <button id="open_developer_console" class="btn">Developer shortcuts</button>
                         <div id="keybind_status"></div>
-                        <!-- Keybind rows bound to real input actions; click a row to rebind
-                        (the next key press is captured). Chips are filled from the current
-                        bindings on load. -->
-                        <div class="keybind-row keybind-rebind" data-action="ToggleFreeCamera">
-                            <span class="keybind-label">free camera</span>
-                            <span class="keybind-chip" id="kb_ToggleFreeCamera">P</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="Screenshot">
-                            <span class="keybind-label">screenshot</span>
-                            <span class="keybind-chip" id="kb_Screenshot">Enter</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="MoveForward">
-                            <span class="keybind-label">move forward</span>
-                            <span class="keybind-chip" id="kb_MoveForward">W</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="MoveBack">
-                            <span class="keybind-label">move back</span>
-                            <span class="keybind-chip" id="kb_MoveBack">S</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="MoveLeft">
-                            <span class="keybind-label">move left</span>
-                            <span class="keybind-chip" id="kb_MoveLeft">A</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="MoveRight">
-                            <span class="keybind-label">move right</span>
-                            <span class="keybind-chip" id="kb_MoveRight">D</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="Jump">
-                            <span class="keybind-label">jump</span>
-                            <span class="keybind-chip" id="kb_Jump">Space</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="Crouch">
-                            <span class="keybind-label">crouch</span>
-                            <span class="keybind-chip" id="kb_Crouch">Ctrl</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="Sprint">
-                            <span class="keybind-label">sprint</span>
-                            <span class="keybind-chip" id="kb_Sprint">Shift</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="NoclipUp">
-                            <span class="keybind-label">fly up (noclip)</span>
-                            <span class="keybind-chip" id="kb_NoclipUp">Space</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="NoclipDown">
-                            <span class="keybind-label">fly down (noclip)</span>
-                            <span class="keybind-chip" id="kb_NoclipDown">Ctrl</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="TerrainDig">
-                            <span class="keybind-label">dig terrain</span>
-                            <span class="keybind-chip" id="kb_TerrainDig">R</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="TerrainFill">
-                            <span class="keybind-label">fill terrain</span>
-                            <span class="keybind-chip" id="kb_TerrainFill">T</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="FarmPlant">
-                            <span class="keybind-label">farm plant</span>
-                            <span class="keybind-chip" id="kb_FarmPlant">F</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="FarmCycleSpecies">
-                            <span class="keybind-label">farm cycle species</span>
-                            <span class="keybind-chip" id="kb_FarmCycleSpecies">V</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="FarmWater">
-                            <span class="keybind-label">farm water</span>
-                            <span class="keybind-chip" id="kb_FarmWater">G</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="FarmFertilize">
-                            <span class="keybind-label">farm fertilize</span>
-                            <span class="keybind-chip" id="kb_FarmFertilize">H</span>
-                        </div>
-                        <div class="keybind-row keybind-rebind" data-action="FarmHarvest">
-                            <span class="keybind-label">farm harvest</span>
-                            <span class="keybind-chip" id="kb_FarmHarvest">J</span>
-                        </div>
+                        <!-- One row for every input action, filled from the action list
+                        (ui/ControlRows.h). Click a row to change its key or mouse button, or
+                        its second value to change the controller button. -->
+                        <div id="keybind_rows"></div>
                     </div>
                     <div id="page_accessibility" class="hidden">
                         <div class="form-group settings-row">

@@ -40,6 +40,9 @@ struct BipedStances {
     SweepShapeSet upper;
     std::int32_t trim_limit_mm = 100;
     std::int32_t stride_um = 0; // absent gait leaves phase to the animation owner
+    // Top speeds (mm/s) for walking, sprinting, crouching and crawling. Zero keeps the
+    // preset's own, so only a body that was composed with its own speeds sets them.
+    std::array<std::int32_t, 4> speeds_mm_s{};
 };
 
 struct PostureRequest {
@@ -47,6 +50,13 @@ struct PostureRequest {
     bool lean_lock = false;
     std::span<const SweepShape> carried;
 };
+
+// The upper volumes follow the torso. The carried volumes after them may sit higher.
+[[nodiscard]] Vec3i
+TorsoOffset(const BipedStances& rig, const SweepShapeSet& shapes, std::size_t carried);
+
+// Low stances tuck the grip up against the torso, clear of the supporting slope.
+[[nodiscard]] Vec3i CarryOffset(std::span<const SweepShape> carried, Vec3i offset);
 
 [[nodiscard]] SweepFault CompileStances(const RigGeometry& rig, BipedStances& out);
 void AdvanceFreeLook(BodyPosture& pose, const TickInput& input, bool allowed);

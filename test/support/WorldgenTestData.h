@@ -13,6 +13,8 @@ inline void CopyWorldgenTestData(const std::filesystem::path& source_root,
     fs::create_directories(common);
     fs::copy_file(source_root / "data/common/biomes.json", common / "biomes.json");
     fs::copy_file(source_root / "data/common/atlas_biomes.json", common / "atlas_biomes.json");
+    fs::copy_file(source_root / "data/common/atlas_biomes_verdant.json",
+                  common / "atlas_biomes_verdant.json");
     fs::copy(
         source_root / "data/common/structures", common / "structures", fs::copy_options::recursive);
 }

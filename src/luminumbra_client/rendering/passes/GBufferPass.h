@@ -84,11 +84,39 @@ public:
         Rhi::TextureHandle static_model_texture_array{};
         const decltype(GBufferPassInput::static_model_tex)& static_model_tex;
         ModelDetailStats* detail = nullptr;
+        // Set for a view of a point light: only casters inside are drawn, the cascade is
+        // not used, and the statistics of the sun's cascades stay as they are.
+        const glm::vec4 (*planes)[6] = nullptr;
     };
     // Prepare once before ShadowPass using this frame's camera, then share both cascades.
     // Bounded cache selection and support checks; resident meshes only, independent of frustum.
-    void prepare_shadow_casters(const RenderContext& ctx, entt::registry& registry, bool impostors);
+    void prepare_shadow_casters(const RenderContext& ctx,
+                                entt::registry& registry,
+                                bool impostors,
+                                const std::shared_ptr<const StaticDrawSnapshot>& authored = {},
+                                const TexturePoolConfig& pool = {});
     void draw_shadow_casters(Shader& caster, const ShadowCasterView& view);
+    static constexpr std::size_t kBushCasterBudget = 512;
+    static constexpr std::size_t kBushCasterCandidateBudget = 8192;
+    static constexpr int kBushCasterLevel = 2;
+    static constexpr std::uint32_t kBushCasterTriangles = 120;
+    struct BushCaster {
+        entt::entity entity;
+        float coverage;
+    };
+    // Call after prepare_shadow_casters, once the two light volumes are known.
+    // Scheduled passes supply the matrices paired with the retained depth.
+    void prepare_bush_casters(const RenderContext& ctx,
+                              const ShadowPassInput& input,
+                              glm::vec2 splits = {15.f, 40.f},
+                              std::span<const glm::mat4> matrices = {});
+    // Account for an offscreen frame attempt that advanced the shared frame counter
+    // (including held upload waits or terrain-isolated previews) without altering live state.
+    void note_offscreen_bush_frame(std::uint64_t frame);
+    std::size_t bush_caster_visits() const;
+    std::span<const BushCaster> bush_casters(std::size_t layer) const;
+    std::uint64_t bush_caster_revision(std::size_t layer) const;
+    bool draw_bush_casters(Shader& caster, const ShadowCasterView& view);
     // Reserve main-view detail before the shadow schedule commits any draws.
     bool prepare_held_items(const RenderContext& ctx, entt::registry& registry);
     bool has_held_items() const {
@@ -108,28 +136,35 @@ public:
     std::uint64_t held_glass_triangles() const {
         return m_heldGlassTriangles;
     }
-    // Explicit per-frame selection. Empty by default, including all live hosts.
+    // The selected owner uses the presented frame in place of its entity pose.
     void
     select_body_view(entt::entity owner, std::shared_ptr<const BodyViewFrame> frame, BodyPass pass);
+    [[nodiscard]] entt::entity selected_body_view() const {
+        return m_bodyFrame ? m_bodyOwner : entt::null;
+    }
     bool aiming_down_sights() const;
     bool has_body_caster() const {
         return m_bodyCaster != nullptr;
     }
     void draw_shadow_casters(const glm::mat4& light_space);
-    // Animated animals share the tree caster range and cascades. Each caster is one
-    // skinned draw per near cascade, so the nearest animals win a small fixed budget.
+    // One draw per actor per light view. The owner gets the first slot, then the
+    // closest players and animals share the remaining slots in the two near cascades.
     static constexpr std::size_t kCreatureCasterBudget = 32;
-    // Replaces last frame's selection. Resident meshes only; an empty selection when
-    // disabled, during replay, or when no animal is near.
-    void prepare_creature_casters(const RenderContext& ctx, entt::registry& registry, bool enabled);
+    // Returns true if the selection was rebuilt. Check for pose changes even on a
+    // hit. Never request meshes from a shadow pass.
+    bool prepare_creature_casters(const RenderContext& ctx, entt::registry& registry, bool enabled);
     bool has_creature_casters() const {
-        return !m_creatureCasters.empty();
+        return creature_caster_count() != 0;
     }
     std::size_t creature_caster_count() const {
-        return m_creatureCasters.size();
+        return m_creatureCastersReady ? m_creatureOrder.size() : 0;
     }
-    // Returns the number of animals submitted to this light view.
-    std::size_t draw_creature_casters(const glm::mat4& light_space, const glm::vec4 (&planes)[6]);
+    std::uint64_t creature_caster_revision() const {
+        return has_creature_casters() ? m_creatureRevision : 0;
+    }
+    TerrainSubmitStats draw_creature_casters(const glm::mat4& light_space,
+                                             const glm::vec4 (&planes)[6],
+                                             const PointLight* light = nullptr);
     const std::unique_ptr<Shader>& skinned_caster_shader() const {
         return m_bodyShader;
     }
@@ -138,9 +173,6 @@ public:
         std::size_t submitted_instances = 0;
     };
     // Last prepared selection in distance/content order; clock-free render diagnostics.
-    // Authored rocks and plants share the tree budget. Trees choose first, so call this after
-    // prepare_shadow_casters().
-    void prepare_authored_casters(const StaticDrawSnapshot* snapshot, const glm::vec3& camera);
     bool has_authored_casters() const noexcept {
         return !m_authoredCasters.empty();
     }
@@ -149,6 +181,10 @@ public:
     }
     std::size_t shadow_caster_prepared_visits() const noexcept {
         return m_shadowCasterPreparedVisits;
+    }
+    // Draws examined by authored selection, separate from tree BVH visits.
+    std::size_t authored_caster_visits() const noexcept {
+        return m_authoredCasterScratch.candidate_visits;
     }
     // Last cascade submission, including empty/refused submissions; no GL queries.
     const ShadowCasterWork& shadow_caster_work() const noexcept {
@@ -369,16 +405,25 @@ private:
     glm::vec4 m_bodyMorphWeights{0.0f};
     std::size_t m_bodyCasterLevel = 0;
     std::unique_ptr<Shader> m_bodyShader;
+    using CreatureRank = std::pair<float, entt::entity>;
+    std::vector<CreatureRank> m_creatureOrder;
     struct CreatureCaster {
+        const Mesh* base = nullptr;
         const Mesh* mesh = nullptr;
         std::size_t level = 0;
         glm::mat4 model{1.0f};
+        glm::vec4 sphere{0.0f};
         glm::vec4 morph{0.0f};
-        // Owned by the animation component; valid for the frame that selected it.
-        std::span<const float> palette;
-        float distance = 0.0f;
+        // Keep the source pose for comparison. Frames and ECS storage can be replaced.
+        std::vector<float> full;
+        std::vector<float> reduced;
+        std::span<const float> palette() const {
+            return level ? reduced : full;
+        }
     };
-    std::vector<CreatureCaster> m_creatureCasters;
+    std::array<CreatureCaster, kCreatureCasterBudget> m_creatureCasters{};
+    bool m_creatureCastersReady = false;
+    std::uint64_t m_creatureRevision = 0;
 
     // Cached static-prop instance data. Model matrix, surface and base-mesh hash
     // are rebuilt on relevant component signals instead of for ALL ~84k instances every frame
@@ -426,6 +471,7 @@ private:
         bool impostorLeaf = false;
         bool leafPart = false;        // a leaf mesh, before one is chosen to represent its tree
         bool terrainAnchored = false; // procedural rocks/shrubs retain their generated support
+        bool bush = false;            // changes its mesh by kBushLodDistance
         // Index into m_anchorChunks for terrain-anchored props, resolved at cache build.
         std::uint32_t anchorSlot = std::numeric_limits<std::uint32_t>::max();
         StaticPropRegionKey region{};
@@ -497,7 +543,8 @@ private:
                                  std::size_t& cached);
     void clear_static_prop_cache();
     void remove_static_prop(std::size_t slot);
-    void index_tree_region(StaticPropRegionKey key);
+    void index_caster_region(StaticPropRegionKey key, bool bushes);
+    const Mesh* bush_caster_mesh(const CachedStaticProp& prop) const;
     std::vector<std::size_t> m_fireProps; // cache slots with live fire
 
     // Reused across frames (avoid per-frame unordered_map / vector reallocation).
@@ -528,14 +575,21 @@ private:
         int albedo_layer = -1;
         bool two_sided = false;
         float wind_strength = 0.0f;
+        bool operator==(const ShadowCasterMaterial&) const = default;
     };
-    static ShadowCasterMaterial classify_shadow_caster(const InstanceBatchCached& batch,
+    static ShadowCasterMaterial classify_shadow_caster(const std::string& basePath,
+                                                       const Mesh& mesh,
+                                                       float windStrength,
                                                        const ShadowCasterView& view);
     // At most 256 batches and 1,024 selected matrices total; query pops are capped at 8,192 nodes.
     std::unique_ptr<TreeShadowCasterIndex> m_treeCasterIndex;
+    struct BushCasters;
+    std::unique_ptr<BushCasters> m_bushCasters;
     std::vector<InstanceBatchCached> m_shadowCasterGroups;
     std::size_t m_shadowCasterPreparedVisits = 0;
     std::vector<StaticCasterGroup> m_authoredCasters;
+    StaticCasterScratch m_authoredCasterScratch;
+    std::vector<glm::mat4> m_litCasters; // Scratch for one group in one view of a light.
     std::vector<glm::vec3> m_shadowCasterPositions;
     bool static_prop_supported(const RenderContext& ctx, const CachedStaticProp& cp);
     void release_anchor_chunks();

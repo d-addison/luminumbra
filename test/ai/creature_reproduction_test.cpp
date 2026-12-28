@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -24,6 +25,7 @@
 #include "components/InstinctComponents.h" // PerceptionComponent
 #include "persistence/PlantPersistence.h"
 #include "replay/ReplayStream.h"
+#include "simulation/SimulationIdentity.h"
 
 namespace {
 
@@ -36,9 +38,17 @@ using luminumbra::ai::kCourtshipTicks;
 using luminumbra::ai::RunMateSeekingOnTick;
 using luminumbra::ai::RunMatingResolveOnTick;
 
+// Give checkpoint fixtures the same shared source for parents and offspring.
+void BindIdentitySource(entt::registry& registry) {
+    auto& ledger = registry.ctx().emplace<Luminumbra::world::ActiveRegionLedger>();
+    registry.ctx().emplace<Luminumbra::simulation::SimulationIdentitySource>(&ledger);
+}
+
 // Spawn a prey with a genome. `ready` => mature, well-fed, healthy, off cooldown.
 entt::entity spawnMate(entt::registry& r, float x, float z, bool female, bool ready = true) {
-    auto e = r.create();
+    const auto e = r.ctx().contains<Luminumbra::simulation::SimulationIdentitySource>()
+                       ? Luminumbra::simulation::CreateSimulationParticipant(r)
+                       : r.create();
     auto& tf = r.emplace<Comp::TransformComponent>(e);
     tf.position = Luminumbra::Vec3(x, 0.0f, z);
     auto& cr = r.emplace<Comp::CreatureComponent>(e);
@@ -65,6 +75,22 @@ TEST(CreatureReproduction, EmptyRosterNoOp) {
     entt::registry r;
     RunMateSeekingOnTick(r);
     EXPECT_EQ(RunMatingResolveOnTick(r, 1).born, 0);
+}
+
+TEST(CreatureReproduction, SessionBirthExhaustionLeavesParentsUnchanged) {
+    entt::registry registry;
+    BindIdentitySource(registry);
+    spawnMate(registry, 0, 0, true);
+    spawnMate(registry, 0, 0, false);
+    using Ledger = Luminumbra::world::ActiveRegionLedger;
+    auto& ledger = registry.ctx().get<Ledger>();
+    ASSERT_TRUE(ledger.reserve_persistent_ids(Ledger::kPersistentIdLimit));
+    const auto before = luminumbra::ai::ComputeEcologySubHash(registry);
+    luminumbra::ai::ReproductionTuning tuning;
+    tuning.courtship_ticks = 1;
+    EXPECT_THROW(RunMatingResolveOnTick(registry, 1, 985, tuning), std::length_error);
+    EXPECT_EQ(creatureCount(registry), 2u);
+    EXPECT_EQ(luminumbra::ai::ComputeEcologySubHash(registry), before);
 }
 
 // A creature without a genome never mates.
@@ -678,8 +704,9 @@ TEST(CreatureReproduction, MissingCensusSpeciesStartsAtZeroAndReservesBirths) {
 
 TEST(CreatureReproduction, NoGenomesPreserveHashAndDoNoCandidateWork) {
     entt::registry registry;
+    BindIdentitySource(registry);
     EXPECT_TRUE(luminumbra::ai::ComputeEcologySubHash(registry).empty());
-    auto entity = registry.create();
+    const auto entity = Luminumbra::simulation::CreateSimulationParticipant(registry);
     registry.emplace<Comp::CreatureComponent>(entity);
     registry.emplace<Comp::TransformComponent>(entity);
     const auto before = luminumbra::ai::ComputeEcologySubHash(registry);
@@ -697,6 +724,7 @@ TEST(CreatureReproduction, NoGenomesPreserveHashAndDoNoCandidateWork) {
 TEST(CreatureReproduction, CleanupPreservesIneligibleEntitiesAndProjectionBytes) {
     namespace AI = luminumbra::ai;
     entt::registry registry;
+    BindIdentitySource(registry);
     EXPECT_EQ(AI::CleanupNewbornCarcasses(registry).visited, 0u);
     const auto historical = spawnMate(registry, 0, 0, false);
     registry.emplace<Comp::MortalComponent>(historical).dead = 1;
@@ -767,6 +795,7 @@ struct RetirementObserver {
 TEST(CreatureReproduction, CleanupReleasesReferencesBeforeOrderedDestructionAndIgnoresWorldSize) {
     namespace AI = luminumbra::ai;
     entt::registry registry;
+    BindIdentitySource(registry);
     // Unrelated entities never enter the cleanup traversal or scratch allocation.
     for (int index = 0; index < 4096; ++index) {
         registry.emplace<Comp::TransformComponent>(registry.create());
@@ -787,6 +816,7 @@ TEST(CreatureReproduction, CleanupReleasesReferencesBeforeOrderedDestructionAndI
     ASSERT_EQ(children.size(), 2u);
     std::sort(children.begin(), children.end());
     const auto watcher = spawnMate(registry, 0, 0, false);
+    registry.get<Comp::CreatureGenomeComponent>(watcher).parent = children.front();
     registry.emplace<Comp::ScavengerComponent>(watcher);
     registry.get<Comp::CreatureComponent>(watcher).hunger = 0.8f;
     auto& senses = registry.emplace<Comp::SensesComponent>(watcher);
@@ -799,7 +829,7 @@ TEST(CreatureReproduction, CleanupReleasesReferencesBeforeOrderedDestructionAndI
     auto& hierarchy = registry.emplace<Comp::HierarchyComponent>(watcher);
     hierarchy.parent = children[0];
     hierarchy.children = children;
-    const auto unaffected = registry.create();
+    const auto unaffected = Luminumbra::simulation::CreateSimulationParticipant(registry);
     auto& other_senses = registry.emplace<Comp::SensesComponent>(unaffected);
     other_senses.nearest_food_source = watcher;
     other_senses.nearest_threat = watcher;
@@ -832,6 +862,8 @@ TEST(CreatureReproduction, CleanupReleasesReferencesBeforeOrderedDestructionAndI
         observer);
     EXPECT_EQ(result.visited, 2u);
     EXPECT_EQ(result.reference_visits, 13u);
+    EXPECT_EQ(result.genome_visits, 5u);
+    EXPECT_TRUE(registry.get<Comp::CreatureGenomeComponent>(watcher).parent == entt::null);
     EXPECT_EQ(result.removed, 2u);
     EXPECT_EQ(admission.owner_visits(), admitted_owners - 2u);
     EXPECT_EQ(observer.order, children);
@@ -864,6 +896,7 @@ TEST(CreatureReproduction, CleanupEcologyHashesMatchTwoRunsAndRecordedInputRepla
     tuning.lifespan_ticks = 5;
     const auto run = [&](bool playback, std::uint64_t seed) {
         entt::registry registry;
+        BindIdentitySource(registry);
         spawnMate(registry, 0, 0, true);
         spawnMate(registry, 0, 0, false);
         std::vector<std::string> hashes;
@@ -919,6 +952,68 @@ TEST(CreatureReproduction, CleanupEcologyHashesMatchTwoRunsAndRecordedInputRepla
         ASSERT_EQ(input.inputs.size(), 1u);
     }
     EXPECT_EQ(first, run(true, replay->header.seed));
+}
+
+TEST(CreatureLifetimes, StageComesFromAgeMaturityAndLifespan) {
+    using luminumbra::ai::kEndlessLifespan;
+    using luminumbra::ai::LifeStage;
+    using luminumbra::ai::LifeStageOf;
+    EXPECT_EQ(LifeStageOf(0, 100, 400), LifeStage::Young);
+    EXPECT_EQ(LifeStageOf(99, 100, 400), LifeStage::Young);
+    EXPECT_EQ(LifeStageOf(100, 100, 400), LifeStage::Adult);
+    EXPECT_EQ(LifeStageOf(299, 100, 400), LifeStage::Adult);
+    EXPECT_EQ(LifeStageOf(300, 100, 400), LifeStage::Old);
+    EXPECT_EQ(LifeStageOf(4000000000u, 100, kEndlessLifespan), LifeStage::Adult);
+    // An animal that would die before it grows up stays young.
+    EXPECT_EQ(LifeStageOf(80, 100, 90), LifeStage::Young);
+
+    entt::registry r;
+    EXPECT_EQ(LifeStageOf(r, r.create(), {}), LifeStage::Adult) << "no age is known";
+}
+
+TEST(CreatureLifetimes, StartingLivesCoverTheirWholeRange) {
+    unsigned young = 0, old = 0;
+    for (std::uint64_t seed = 0; seed < 4000; ++seed) {
+        const auto life = luminumbra::ai::DrawStartingLife(300, 400, 50, seed);
+        ASSERT_GE(life.lifespan_ticks, 300u);
+        ASSERT_LE(life.lifespan_ticks, 400u);
+        ASSERT_LT(life.age_ticks, life.lifespan_ticks);
+        ASSERT_LE(life.cooldown_ticks, 50u);
+        young += life.age_ticks < 100 ? 1 : 0;
+        old += life.age_ticks * 4 >= life.lifespan_ticks * 3 ? 1 : 0;
+    }
+    EXPECT_NEAR(young, 4000 * 100 / 350, 150);
+    EXPECT_NEAR(old, 1000, 150);
+    EXPECT_EQ(luminumbra::ai::DrawLifespan(300, 0, 12345), 300u);
+}
+
+TEST(CreatureLifetimes, OnlyGrownAnimalsBreedAndTheirYoungGetALifespan) {
+    luminumbra::ai::ReproductionTuning lives;
+    lives.maturity_ticks = 1000;
+    lives.lifespan_min_ticks = 3000;
+    lives.lifespan_max_ticks = 4000;
+    entt::registry r;
+    const std::array pair{spawnMate(r, 0, 0, true), spawnMate(r, 1, 0, false)};
+    const auto age = [&](std::uint32_t ticks) {
+        for (const auto e : pair)
+            r.get<Comp::CreatureGenomeComponent>(e).age_ticks = ticks;
+    };
+    std::uint64_t tick = 0;
+    for (; tick < 500; ++tick) {
+        age(900);
+        RunMatingResolveOnTick(r, tick, 7, lives);
+    }
+    EXPECT_EQ(creatureCount(r), 2u);
+    for (; tick < 1000 && creatureCount(r) == 2; ++tick) {
+        age(1000);
+        RunMatingResolveOnTick(r, tick, 7, lives);
+    }
+    ASSERT_EQ(creatureCount(r), 3u);
+    const auto child = *r.view<luminumbra::ai::ReproductionBorn>().begin();
+    EXPECT_EQ(r.get<Comp::CreatureGenomeComponent>(child).age_ticks, 0u);
+    EXPECT_GE(r.get<Comp::MortalComponent>(child).lifespan_ticks, 3000u);
+    EXPECT_LE(r.get<Comp::MortalComponent>(child).lifespan_ticks, 4000u);
+    EXPECT_EQ(luminumbra::ai::LifeStageOf(r, child, lives), luminumbra::ai::LifeStage::Young);
 }
 
 } // namespace

@@ -106,6 +106,10 @@ public:
     [[nodiscard]] Vec2 SampleWind(const Vec3& world_pos) const;
     // Explicit-layer variant: ignores world_pos.y, samples the named layer.
     [[nodiscard]] Vec2 SampleWind(const Vec3& world_pos, WindLayer layer) const;
+    [[nodiscard]] bool CanSampleWindInParallel() const noexcept {
+        const auto* source = m_sessionBinding.session;
+        return !m_regional_sample && (!source || source->CanSampleRegionalWindInParallel());
+    }
 
     // The current base large-scale direction (unit-ish vector) -- what
     // out-of-region samples clamp to. Exposed for cloud scrolling and gate

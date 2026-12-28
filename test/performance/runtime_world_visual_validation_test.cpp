@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -19,10 +21,12 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <semaphore>
 #include <set>
 #include <sstream>
 #include <stop_token>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1130,6 +1134,185 @@ TEST(ClientBootPreparation, MissingSystemsInvalidRadiiAndCancellationRefuseBefor
     EXPECT_EQ(TestSupport::SessionWorldHash(client), before);
     EXPECT_EQ(client.GetSimulationTickCount(), 0u);
     EXPECT_FALSE(fs::exists(client.GetWorldSaveDir() / "desync.lrec1"));
+}
+
+namespace {
+// Holds the only worker while the owner thread does a part. An owner that waited for a job would
+// never return, so the hold gives up after a while and says so.
+class HeldWorker {
+public:
+    explicit HeldWorker(JobSystem& jobs)
+        : jobs_(jobs)
+        , held_(jobs.dispatch_batch({[this] {
+                                        gave_up_ =
+                                            !release_.try_acquire_for(std::chrono::seconds(20));
+                                    }},
+                                    JobPriority::High)) {}
+    ~HeldWorker() {
+        release_.release();
+        jobs_.wait(held_);
+        EXPECT_FALSE(gave_up_) << "the owner thread waited for a job";
+    }
+
+private:
+    JobSystem& jobs_;
+    std::binary_semaphore release_{0};
+    std::atomic<bool> gave_up_{false};
+    JobHandle held_;
+};
+
+struct PumpedParts {
+    std::size_t pumps = 0;
+    std::size_t parts = 0;
+};
+
+// One part per pump, the least that a frame can do.
+PumpedParts PumpToTheEnd(JobSystem& jobs, Core::Steps& steps) {
+    PumpedParts result;
+    while (!steps.finished() && !testing::Test::HasFailure()) {
+        while (steps.waiting())
+            std::this_thread::yield();
+        const HeldWorker held(jobs);
+        const auto parts = steps.pump([] { return true; });
+        EXPECT_EQ(parts, 1u);
+        result.parts += parts;
+        ++result.pumps;
+    }
+    return result;
+}
+} // namespace
+
+TEST(ClientBootPreparation, InPartsItSettlesTheSameWorldAndNeverWaits) {
+    const TestSupport::HeadlessRoot root;
+    std::array<std::string, 2> settled;
+    for (const bool in_parts : {false, true}) {
+        SCOPED_TRACE(in_parts);
+        JobSystem jobs;
+        jobs.startup(1);
+        world::GameSession client;
+        client.SetJobSystem(&jobs);
+        client.SetRootPath(root.root_string());
+        ASSERT_TRUE(client.CreateWorld("Client", "424242", "default"));
+        ASSERT_TRUE(client.LoadWorldState());
+        auto* world = client.GetWorldSystem();
+        world->debug_set_streaming_radius_cap(4);
+        if (in_parts) {
+            auto settle = client.PrepareInitialSimulationSteps(4, 4, {});
+            const auto settling = PumpToTheEnd(jobs, settle);
+            ASSERT_TRUE(settle.finished() && settle.result());
+            // Not one long part: every column of the surface and every pass of the settling is
+            // a place to stop.
+            EXPECT_GT(settling.parts, 9u * 9u + 240u);
+            auto water = world->PresentInitialWaterNear(client.GetMetadata().spawnPoint, 4);
+            const auto presenting = PumpToTheEnd(jobs, water);
+            ASSERT_TRUE(water.finished() && water.result());
+            EXPECT_GT(presenting.parts, 9u * 9u);
+        } else {
+            ASSERT_TRUE(client.PrepareInitialSimulation(4, 4));
+            ASSERT_TRUE(
+                world->PrepareInitialWaterPresentationNear(client.GetMetadata().spawnPoint, 4));
+        }
+        EXPECT_TRUE(world->get_streaming_telemetry_stats().quiescent());
+        EXPECT_EQ(client.GetSimulationTickCount(), 0u);
+        settled[in_parts] = client.ComputeChunkStateHash() + "|" +
+                            TestSupport::SessionWorldSubHashes(client).dump();
+    }
+    EXPECT_EQ(settled[1], settled[0]);
+}
+
+// Leaving the loading screen drops the rest wherever it stands, and the world is cleared next.
+TEST(ClientBootPreparation, PreparationCanBeDroppedOrCancelledAtEveryPause) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(2);
+    world::GameSession client;
+    client.SetJobSystem(&jobs);
+    client.SetRootPath(root.root_string());
+    ASSERT_TRUE(client.CreateWorld("Client", "424242", "default"));
+    ASSERT_TRUE(client.LoadWorldState());
+    auto* world = client.GetWorldSystem();
+    world->debug_set_streaming_radius_cap(0);
+    const auto stop_after = [&](std::size_t parts, bool cancel) {
+        std::stop_source leaving;
+        auto steps = client.PrepareInitialSimulationSteps(0, 0, leaving.get_token());
+        for (std::size_t done = 0; done < parts && !steps.finished();)
+            done += steps.pump([] { return true; });
+        const bool complete = steps.finished();
+        if (cancel) {
+            leaving.request_stop();
+            EXPECT_EQ(steps.run(), complete);
+        }
+        return complete;
+    };
+    // The first pauses are all in different places. After them two loops of 50 and 240 equal
+    // passes let the world come to rest, where a few pauses in each are enough.
+    std::size_t pauses = 0;
+    for (bool complete = false; !complete && !HasFailure(); pauses += pauses < 40 ? 1 : 24) {
+        SCOPED_TRACE(pauses);
+        for (const bool cancel : {false, true}) {
+            complete = stop_after(pauses, cancel);
+            world->clear_world(client.GetPhysicsSystem());
+            EXPECT_TRUE(world->durable_chunk_inventory().empty());
+        }
+    }
+    EXPECT_GT(pauses, 240u);
+    EXPECT_TRUE(client.PrepareInitialSimulation(0, 0));
+}
+
+// The client does neither while it prepares. If something ever does, chunks must stay alive, and a
+// save must not disturb the world that is being settled.
+TEST(ClientBootPreparation, SavingAndStreamingAtEveryPauseLeaveASettledWorld) {
+    const TestSupport::HeadlessRoot root;
+    enum class Between {
+        Nothing,
+        Saving,
+        Streaming
+    };
+    std::string undisturbed;
+    for (const auto between : {Between::Nothing, Between::Saving, Between::Streaming}) {
+        SCOPED_TRACE(static_cast<int>(between));
+        JobSystem jobs;
+        jobs.startup(2);
+        world::GameSession client;
+        client.SetJobSystem(&jobs);
+        client.SetRootPath(root.root_string());
+        ASSERT_TRUE(client.CreateWorld("Client", "424242", "default"));
+        ASSERT_TRUE(client.LoadWorldState());
+        auto* world = client.GetWorldSystem();
+        world->debug_set_streaming_radius_cap(1);
+        const auto spawn = client.GetMetadata().spawnPoint;
+        const auto finish = [&](Core::Steps steps) {
+            while (!steps.finished() && !HasFailure()) {
+                steps.pump([] { return true; });
+                if (between == Between::Saving) {
+                    ASSERT_TRUE(client.SaveWorldStateTo(client.GetWorldSaveDir(), nullptr, true));
+                } else if (between == Between::Streaming) {
+                    // Far enough to unload the whole neighbourhood, and back again.
+                    world->update(client.GetRegistry(), spawn + Vec3{4096.0f, 0.0f, 0.0f}, nullptr);
+                    world->update(client.GetRegistry(), spawn, nullptr);
+                }
+            }
+            if (between != Between::Streaming) { // which may take away what was prepared
+                EXPECT_TRUE(steps.result());
+            }
+        };
+        finish(client.PrepareInitialSimulationSteps(1, 1, {}));
+        finish(world->PresentInitialWaterNear(spawn, 1));
+        const auto settled = client.ComputeChunkStateHash();
+        if (between == Between::Nothing)
+            undisturbed = settled;
+        if (between != Between::Saving)
+            continue;
+        EXPECT_EQ(settled, undisturbed);
+        ASSERT_TRUE(client.SaveWorldStateTo(client.GetWorldSaveDir(), nullptr, true));
+        world::GameSession loaded;
+        loaded.SetJobSystem(&jobs);
+        loaded.SetRootPath(root.root_string());
+        ASSERT_TRUE(loaded.LoadWorld(client.GetMetadata().worldId));
+        loaded.GetWorldSystem()->debug_set_streaming_radius_cap(1);
+        ASSERT_TRUE(loaded.PrepareInitialSimulation(1, 1));
+        EXPECT_EQ(loaded.ComputeChunkStateHash(), undisturbed);
+    }
 }
 
 TEST(ClientBootPreparation, LoadedEntryPreservesWaterAtTickZero) {

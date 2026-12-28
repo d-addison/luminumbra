@@ -1,11 +1,13 @@
 #ifndef LUMINUMBRA_WORLD_SURFACE_WORK_BUDGET_H
 #define LUMINUMBRA_WORLD_SURFACE_WORK_BUDGET_H
 
+#include <algorithm>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <stop_token>
 #include <string_view>
 #include <system_error>
 
@@ -62,6 +64,33 @@ inline bool TryParseSurfaceRadius(std::string_view value, int& radius) {
         return false;
     radius = parsed;
     return true;
+}
+
+// The end of the slice of at most batch_size items that starts at `begin`, or nothing once every
+// item is done or stop was requested. Stop is checked before each slice, so cancellation halts
+// between joined batches. The distance is taken from the remainder, so it cannot wrap.
+[[nodiscard]] inline std::optional<std::size_t> NextStoppableBatchEnd(std::size_t begin,
+                                                                      std::size_t total,
+                                                                      std::size_t batch_size,
+                                                                      const std::stop_token& stop) {
+    if (batch_size == 0 || begin >= total || stop.stop_requested())
+        return std::nullopt;
+    return begin + std::min(batch_size, total - begin);
+}
+
+// Runs [0, total) in fixed-size slices of batch_size, checking stop before each
+// slice so cancellation halts between joined batches. Returns completed items.
+template<typename RunBatch>
+[[nodiscard]] inline std::size_t RunStoppableBatches(std::size_t total,
+                                                     std::size_t batch_size,
+                                                     const std::stop_token& stop,
+                                                     RunBatch&& run_batch) {
+    std::size_t completed = 0;
+    while (const auto end = NextStoppableBatchEnd(completed, total, batch_size, stop)) {
+        run_batch(completed, *end);
+        completed = *end;
+    }
+    return completed;
 }
 
 } // namespace Luminumbra::World

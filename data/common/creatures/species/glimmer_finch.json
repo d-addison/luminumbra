@@ -1,9 +1,55 @@
 {
   "schema": "luminumbra.creature.species.v1",
   "id": "glimmer_finch",
-  "display_name": "Glimmer Finch",
+  "display_name": "Glintwick",
   "predator": false,
+  "health": 15,
   "rarity": 0.8,
   "base_color": [0.86, 0.78, 0.28],
-  "biomes": ["plains", "wetland", "woodland"]
+  "biomes": ["plains", "wetland", "woodland"],
+  "growth": {
+    "lifespan": 900,
+    "maturity_percent": 20,
+    "old_percent": 75,
+    "follow_m": 0,
+    "young": {
+      "size": 650,
+      "head": 1230,
+      "legs": 925,
+      "trunk": 860,
+      "coat": 720,
+      "speed": 740,
+      "gait": 1280,
+      "voice": 630,
+      "eye_mm": 227,
+      "radius_mm": 71,
+      "height_mm": 276
+    },
+    "adult": {
+      "size": 1000,
+      "head": 1000,
+      "legs": 1000,
+      "trunk": 1000,
+      "coat": 1000,
+      "speed": 1000,
+      "gait": 1000,
+      "voice": 1000,
+      "eye_mm": 350,
+      "radius_mm": 110,
+      "height_mm": 425
+    },
+    "old": {
+      "size": 965,
+      "head": 990,
+      "legs": 970,
+      "trunk": 1050,
+      "coat": 770,
+      "speed": 760,
+      "gait": 820,
+      "voice": 860,
+      "eye_mm": 337,
+      "radius_mm": 106,
+      "height_mm": 410
+    }
+  }
 }

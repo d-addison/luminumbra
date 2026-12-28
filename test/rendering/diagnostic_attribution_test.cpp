@@ -361,12 +361,14 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Record consumers and the shared flat record index extend the shader contract.
     // The default path projects both poses into unjittered render pixels.
     // Distant cutout leaves are roughened.
+    // Moving models bring textures of their own size.
+    // Nearby ground includes rotated detail, relief blending and bank wetness.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0xdac22ec2136a6349ull);
+              0xea9c406144a47c59ull);
     // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway
     // in render pixels.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
-              0x75bc6535f9c1e040ull);
+              0x322c846f0ab4c355ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x7e4c569dd296b74full);
     EXPECT_EQ(SourceHash(Read("res/shaders/shadow_map.vert")), 0x4d547f89a90cfd03ull);
     // Instanced leaves sample the seasonal ramp at the world-space root and carry story inputs.
@@ -416,8 +418,7 @@ TEST(DiagnosticAttribution, BothFragmentWritersUseTheExistingDiscardAndDepth) {
         EXPECT_EQ(Count(main, "gDiagnosticIds ="), 1u);
     }
     const auto source = Read("res/shaders/g_buffer.frag");
-    EXPECT_LT(source.rfind("gl_FragDepth ="), source.find("gDiagnosticIds ="));
-    Contains(source, "gl_FragDepth = biasedDepth;");
+    EXPECT_EQ(source.find("gl_FragDepth"), std::string::npos);
     Contains(source, "u_alphaTest == 3 && baseColor.a < 0.5");
 }
 
@@ -850,7 +851,12 @@ TEST(DiagnosticAttribution, LeaseProtectsAttachmentThroughRollbackAndCallerResto
            "glDrawBuffers(state_->buffer_count, state_->buffers.data())",
            "attachment_lease.reset()");
     Before(detach, "static_cast<GLuint>(saved_framebuffer)", "attachment_lease.reset()");
-    EXPECT_EQ(Count(targets, "attachment_lease.reset()"), 1u);
+    // One release for each kind of device.
+    EXPECT_EQ(Count(detach, "attachment_lease.reset()"), 1u);
+    const auto device = Body(targets, "void GBufferDiagnosticCapture::detach_device()");
+    Before(device, "state_->target = {}", "attachment_lease.reset()");
+    EXPECT_EQ(Count(device, "attachment_lease.reset()"), 1u);
+    EXPECT_EQ(Count(targets, "attachment_lease.reset()"), 2u);
 }
 
 TEST(DiagnosticAttribution, RetirementChecksLiveObjectAndAttachmentBeforeRestoringDrawBuffers) {
@@ -3170,8 +3176,10 @@ TEST(DiagnosticAttribution, ForwardAttachmentUsesTheSelectedLeaseAndPreservesDef
     Contains(forward, "if (!state_->forward_targets)");
     Contains(forward, "abort();");
     EXPECT_EQ(forward.find("foliage_forward_contributor_target_unavailable"), std::string::npos);
-    Contains(forward, "attach_target(framebuffer, color_texture, false, extent, true)");
-    Contains(forward, "unsupported(reason, 0, DiagnosticOwnership::Live, DiagnosticPass::Forward)");
+    Contains(forward, "attached(attach_target(framebuffer, color_texture, false, extent, true))");
+    const auto refused = Body(source, "bool GBufferDiagnosticCapture::attached(");
+    Before(refused, "if (!ok)", "abort();");
+    Contains(refused, "unsupported(reason, 0, DiagnosticOwnership::Live, DiagnosticPass::Forward)");
     Contains(Body(source, "bool GBufferDiagnosticCapture::deferred_attached()"),
              "state_->framebuffer != 0 && !state_->forward");
     const auto scope =
@@ -3505,9 +3513,9 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     const auto fragment = Read("res/shaders/static_asset.frag");
     // Includes specular AA roughness widening, finish glow bloom threshold, authored variation
-    // uniform, story state, baked wear path, the brushed finish isotropic fallback at UV poles and
-    // settled snow.
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x3d338a5f395f47a8ull);
+    // uniform, story state, baked wear path, the brushed finish isotropic fallback at UV poles,
+    // settled snow, and TAAU current/previous view-projection motion vectors.
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0xb2f7a5d80a429155ull);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");
@@ -4186,9 +4194,9 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     Contains(draw, ".generated_mesh = mesh_key");
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0xdef33ac40e9d006eull);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(execute + submit)), 0x2a058a91573947c8ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x58dae93fc13828e2ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x7fa282aacf033426ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(execute + submit)), 0xfa9b9ef4bda2a06full);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x38f7d033df1dba16ull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(Body(adapter, "void generate_caustics("))),
               0xca6881c3f24240baull);
 }

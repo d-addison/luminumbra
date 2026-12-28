@@ -34,8 +34,9 @@ namespace Luminumbra::Client::App {
 void UpdateCaveFlourishes(ClientAppContext& app,
                           Luminumbra::JobSystem& jobSystem,
                           Luminumbra::world::GameSession& gameSession,
+                          entt::registry& scene,
                           Luminumbra::Rendering::Camera* camera) {
-    auto& freg = gameSession.GetRegistry();
+    auto& freg = scene;
     auto* fws = gameSession.GetWorldSystem();
     auto& background_scan = GetBackgroundWorldScanState();
     // headless automation skips the  one-time

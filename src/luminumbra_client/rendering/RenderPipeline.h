@@ -5,7 +5,9 @@
 
 #include "BenchmarkGpuQueries.h"
 #include "CaptureManifest.h"
+#include "CoverSurface.h"
 #include "DiagnosticCapture.h"
+#include "DrawPreparation.h"
 #include "luminumbra_client/app/GpuPassTiming.h"
 #include "luminumbra_common/core/SimulationClock.h"
 #include "luminumbra_common/world/BiomeAtmosphere.h"
@@ -16,12 +18,14 @@
 #include "FarWorldReplay.h"
 #include "FarWorldSessionLimits.h"
 #include "FrameBufferObject.h" // FrameBufferObject (extracted)
-#include "GBuffer.h"           // GBuffer (extracted)
+#include "FrameCpuSteps.h"
+#include "GBuffer.h" // GBuffer (extracted)
 #include "GraphicsRuntimeConfig.h"
 #include "GroundPatch.h"
 #include "ImpostorCoverage.h"
 #include "Landmarks.h"
 #include "LightingRuntime.h"
+#include "LocalShadows.h"
 #include "Mesh.h"
 #include "NearTerrainRefinement.h"
 #include "RenderContext.h"    // pass contract (make_ssao_context returns by value)
@@ -48,6 +52,7 @@
 #include "luminumbra_common/components/LightingComponents.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "passes/ChunkGeometryPool.h"
+#include "passes/LocalShadowPass.h"
 #include "passes/SsaoData.h" // SSAOData (extracted; still read here for stats)
 #include "passes/WaterfallPass.h"
 #include "rhi/FrameStages.h"
@@ -209,6 +214,7 @@ public:
     struct RenderPassFrameStats {
         HeldItemStats held_items{};
         ModelDetailFrame model_detail;
+        DrawPreparationStats preparation{};
         size_t snapshot_count = 0;
         size_t culling_hierarchy_rebuilds = 0;
         size_t culling_hierarchy_chunks = 0;
@@ -476,6 +482,10 @@ public:
     // Select the presented body for this view. A null frame clears the selection.
     void
     select_body_view(entt::entity owner, std::shared_ptr<const BodyViewFrame> frame, BodyPass pass);
+    [[nodiscard]] entt::entity selected_body_view() const;
+    [[nodiscard]] std::weak_ptr<const void> lifetime_token() const {
+        return m_lifetime;
+    }
 
     //   (ADDITIVE offscreen render-target redirect for the
     // create-world live preview diorama). When an offscreen target is set, the
@@ -558,6 +568,7 @@ public:
         return m_lod_crossfade_all;
     }
     void set_taau_enabled(bool e);
+    void restart_taau(); // Drops the history and starts the jitter sequence again.
     bool taau_enabled() const {
         return m_taau_enabled;
     }
@@ -744,6 +755,9 @@ public:
     }
     std::span<const glm::vec4> terrain_origins() const {
         return {m_mdi_origin_scratch.data(), m_mdi_origin_scratch.size()};
+    }
+    std::span<const WaterDrawItem> prepared_water_draws() const {
+        return m_water_draw_preparation.input().draw_items;
     }
     std::span<const Landmark> prepared_landmarks() const {
         return m_landmarks;
@@ -1133,6 +1147,19 @@ public:
     // Installed only for a Ladder request. Binding waits for the saved world's
     // publication boundary, and is renewed after each world swap.
     void enable_far_world_session(JobSystem& jobs, const FarSessionHost& host);
+    // Distant land still being built for this world, for the loading screen.
+    // CPU time of every step rendered since the last call, including frames that
+    // only prepare the world and draw nothing.
+    FrameCpuSteps take_frame_cpu_steps() {
+        return m_cpu_steps.take();
+    }
+    struct FarLandPreparation {
+        bool active = false;
+        std::size_t planned = 0, wanted = 0;
+        std::uint64_t capture_work = 0;
+        double wait_ms = 0.0, pump_ms = 0.0; // this frame
+    };
+    FarLandPreparation far_land_preparation() const;
     const FarLadderBindingReport& far_ladder_binding_report() const noexcept {
         return m_far_ladder_binding;
     }
@@ -1240,6 +1267,10 @@ public:
     // Off, issues no GL call, so scenes without decals render byte-identically.
     void SetDecalInstances(std::vector<DecalWorldInstance> instances);
     void SetDecalQuality(Materials::DecalQuality quality);
+    // Null until the pass is built, or when the shipped manifest is refused.
+    const Materials::DecalManifest* decal_manifest() const {
+        return m_decal_manifest.get();
+    }
     // Render-only G-buffer debug visualizer (DebugViewPass::Mode; 0 = off, normal render).
     // Diagnostic only: never touches sim state or world_hash. Default-OFF.
     void set_debug_view(int mode);
@@ -1341,6 +1372,7 @@ private:
         size_t terrain_index_count = 0;
         size_t water_vertex_count = 0;
         size_t water_index_count = 0;
+        bool terrain_metadata_valid = true;
         bool water_metadata_valid = true;
         std::shared_ptr<const World::NearTerrainMeshSnapshot> near_terrain_snapshot;
 
@@ -1370,6 +1402,10 @@ private:
         RenderScratchAllocator<MeshUploadCandidate>(m_preparation_scratch_allocations)};
     u64 m_terrain_resource_frame = 0;
     u64 m_water_resource_frame = 0;
+    u64 m_chunk_order_revision = 0;
+    bool m_snapshots_valid = false;
+    std::optional<u64> m_settled_water_revision;
+    bool m_settled_water_ladder = false;
     TerrainResidencyRevision m_terrain_residency{m_preparation_scratch_allocations};
     NearTerrainRefinementCache m_near_terrain_refinement;
     UploadQueue<MeshUploadCandidate> m_terrain_upload_queue;
@@ -1415,6 +1451,7 @@ private:
     RenderContext make_waterfall_context(const Camera& camera);
     RenderContext make_luminance_meter_context();
 
+    void invalidate_draw_preparation();
     void build_chunk_snapshots(const std::vector<Chunk*>& renderable_chunks);
 
     //   (the  unlock): render_frame is split into prepare_frame (ALL
@@ -1564,6 +1601,7 @@ private:
         std::array<double, kGpuTimerPassCount> last_gpu_ms{};
     };
     GpuPassTimers m_gpu_timers;
+    FrameCpuSteps m_cpu_steps;
     std::unique_ptr<Client::Measurement::GpuPassTimingRing<Rhi::Timestamps>> m_pass_timing;
     std::unique_ptr<Client::Measurement::GpuPassTimingRecorder> m_pass_timing_recorder;
     bool m_pass_timing_csv_failed = false;
@@ -1768,16 +1806,18 @@ private:
     bool m_far_world_full_manifest = false;
     bool m_far_world_submission = true, m_far_world_advanced = false, m_far_world_paired = false;
     std::uint64_t m_far_world_epoch = 1;
+    std::optional<glm::vec3> m_far_world_pair_prev_eye;
     glm::mat4 m_far_world_pair_prev_view_proj{0.0f};
     bool m_far_world_pair_prev_view_proj_valid = false;
     float m_far_world_pair_prev_time = 0;
     bool m_far_world_pair_prev_motion_valid = false;
     std::unique_ptr<GBufferPass> m_gbuffer_pass;
     std::unique_ptr<ShadowPass> m_shadow_pass;
+    LocalShadowPass m_local_shadow_pass;
     std::unique_ptr<SsaoPass> m_ssao_pass;
     std::unique_ptr<LightingPass> m_lighting_pass;
     std::unique_ptr<WaterPass> m_water_pass;
-    WaterPassInput m_frame_water_input;
+    WaterDrawPreparation m_water_draw_preparation;
     bool m_water_visibility_capture_enabled = false;
     std::unique_ptr<SkyboxPass> m_skybox_pass;
     std::unique_ptr<ParticlePass> m_particle_pass;          //
@@ -1905,6 +1945,9 @@ private:
     std::chrono::steady_clock::time_point m_cpu_frame_prep{};
     std::chrono::steady_clock::time_point m_cpu_frame_shadow{};
     std::chrono::steady_clock::time_point m_cpu_frame_gbuf{};
+    // Test-only elapsed-time override for deterministic upload-budget tests.
+    // Unset in shipping runs, which measure steady_clock directly.
+    std::function<double()> m_upload_elapsed_clock;
     // the harness's SECOND dispatch of a frame suppresses GPU timer-query
     // records (the ring slot records once per frame; timers are observability only).
     bool m_gpu_timers_suppressed = false;
@@ -1939,16 +1982,17 @@ public:
     u32 skinned_texture_array() const {
         return m_scene_textures.skinned_texture_array();
     }
+    u32 skinned_normal_array() const {
+        return m_scene_textures.skinned_normal_array();
+    }
     int skinned_albedo_layer() const {
         return m_scene_textures.skinned_albedo_layer();
     }
     int skinned_normal_layer() const {
         return m_scene_textures.skinned_normal_layer();
     }
-    // Generic, data-driven texture-set loader. Uploads the albedo (.ltex) into
-    // layer 0 and the tangent-space normal (.ltex) into layer 1 of the skinned
-    // array, returning the layer indices through albedo_layer_out/normal_layer_out.
-    // A missing/mismatched file keeps that layer's flat fallback. Returns true if
+    // Albedo and tangent-space normal occupy layer zero of their respective arrays.
+    // A missing/mismatched file keeps the previous layer or flat fallback. Returns true if
     // the albedo loaded (the mesh is then UV-textured). Paths are caller-supplied,
     // so the engine carries no creature/asset names.
     bool load_skinned_texture_set(const std::filesystem::path& albedo_path,
@@ -1956,9 +2000,8 @@ public:
                                   int& albedo_layer_out,
                                   int& normal_layer_out);
     using SkinnedTextureFiles = Rhi::SceneTextures::SkinnedTextureFiles;
-    // Loads one pair per model: set i fills layers 2i and 2i + 1, which
-    // SkinnedMeshComponent::textureSet selects. Returns false if any file did not
-    // load; its layer keeps the flat fallback.
+    // SkinnedMeshComponent::textureSet selects a shared layer pair or a private page.
+    // A failed set gets a checker and makes the load return false.
     bool load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets);
 
     // Keep the qualified name used by the mesh and impostor hosts.
@@ -1966,7 +2009,7 @@ public:
 
 private:
     bool m_staticModelContentEnabled = true;
-    std::unordered_map<std::string, StaticModelTex> m_staticModelTextures; // meshPath -> layers
+    StaticModelTexLookup::Table m_staticModelTextures; // meshPath -> layers
 
 public:
     // Far-field tree impostors (default ON, LUMIN_TREE_IMPOSTORS=0 disables).
@@ -1981,6 +2024,8 @@ public:
     // The surfaces of the trees set last, one for each of their roles. Empty keeps the engine's.
     // Every set_canopy call drops them.
     void set_canopy_pages(std::vector<CanopyPage> pages);
+    // The surface a kit gives its ground cover. Empty keeps the drawn blades. Before startup only.
+    void set_cover_surface(CoverSurface surface);
     // The tree that a single-atlas diagnostic shows; null before any tree is set.
     const Canopy* canopy() const {
         return m_canopies.empty() ? nullptr : m_canopies.front().get();
@@ -2013,6 +2058,10 @@ public:
     const std::string& canopy_refusal() const {
         return m_canopyRefusal;
     }
+    // Why startup kept the drawn blades for ground cover instead of a kit's surface.
+    const std::string& cover_refusal() const {
+        return m_coverRefusal;
+    }
 
 private:
     std::vector<std::shared_ptr<const Canopy>> m_canopies;
@@ -2020,6 +2069,11 @@ private:
     bool m_canopiesFromKit = false;
     std::string m_canopyRefusal;
     std::vector<CanopyPage> m_canopyPages;
+    CoverSurface m_coverSurface;
+    std::string m_coverRefusal;
+    // Uploads the cover pages and hands them to the foliage pass. A page that does not fit leaves
+    // the cover as drawn blades and is reported.
+    void install_cover_surface();
     // Uploads the pages over the engine's tree materials, which it returns for a fallback.
     std::vector<std::pair<std::string, StaticModelTex>> install_canopy_pages();
     void refresh_tree_atlases(TexturePoolConfig pool, bool shared);
@@ -2054,12 +2108,17 @@ public:
     u32 static_model_surface_array() const {
         return m_scene_textures.static_model_surface_array();
     }
+    // Albedo, normal and surface, as passes take them.
+    std::array<Rhi::TextureHandle, 3> static_model_images() const {
+        return {m_scene_textures.model_albedo(),
+                m_scene_textures.model_normal(),
+                m_scene_textures.model_surface()};
+    }
     // Dresses a mesh made by GenerateBush in the engine's own leaf sprays, also while a kit
     // supplies the trees. Returns false, and the mesh keeps plain green leaves, without them.
     bool share_leaf_texture(const std::string& mesh_path);
     const StaticModelTex* static_model_tex(const std::string& mesh_path) const {
-        const auto it = m_staticModelTextures.find(mesh_path);
-        return it == m_staticModelTextures.end() ? nullptr : &it->second;
+        return StaticModelTexLookup{m_staticModelTextures}(mesh_path);
     }
 
 private:
@@ -2073,6 +2132,8 @@ private:
         RenderScratchAllocator<PointLightCandidate>(m_preparation_scratch_allocations)};
     std::vector<PointLight> m_point_lights_this_frame;
     std::vector<Landmark> m_landmarks;
+    LocalShadowChooser m_local_shadow_chooser;
+    int m_local_shadow_light = -1; // into m_point_lights_this_frame
 
     std::size_t gather_lights(entt::registry& registry, const glm::vec3& camera_pos);
 
@@ -2158,6 +2219,8 @@ private:
         size_t chunk_count = 0;
         bool valid = false;
     } m_terrainCullingCache;
+
+    std::shared_ptr<int> m_lifetime = std::make_shared<int>(0);
 };
 
 } // namespace Luminumbra::Rendering

@@ -364,6 +364,11 @@ public:
     // The retained runtime result supports rollback even if copying schedule()
     // to a consumer throws. Null before scheduling; valid until the next call.
     [[nodiscard]] const RegionSchedule* last_schedule() const noexcept;
+    // Runtime delta for consumers preparing the next tick before schedule() runs.
+    // Only committed additions appear here. A successful schedule consumes the delta.
+    [[nodiscard]] std::span<const RegionKey> owners_since_schedule() const noexcept {
+        return m_ownersSinceSchedule;
+    }
     // Const diagnostic: cumulative comparisons maintaining runtime priority order.
     // An unchanged rank/proximity/membership adds zero; never persisted or hashed.
     [[nodiscard]] std::uint64_t priority_comparisons() const noexcept;
@@ -399,6 +404,7 @@ public:
 
 private:
     void swap(ActiveRegionLedger& other) noexcept;
+    void reserve_owner_additions(std::size_t count);
     ActiveRegionRecord& activate(RegionKey key, const WorldClock& clock);
     void visit(const Vec3& anchor, const WorldClock& clock, RegionRejections& rejected);
     std::string payload(bool observational) const;
@@ -415,6 +421,7 @@ private:
                                std::optional<std::size_t> foliage_owners = std::nullopt) const;
     struct ScheduleScratch;
     std::shared_ptr<ScheduleScratch> m_scheduleScratch;
+    std::vector<RegionKey> m_ownersSinceSchedule;
     struct EnergyPublication;
     // Derived scratch for sparse transactional energy publication.
     std::shared_ptr<EnergyPublication> m_energyPublication;

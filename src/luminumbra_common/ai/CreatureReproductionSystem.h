@@ -24,13 +24,16 @@
 // REPRODUCTION CLAIMS +16. Recorded here and at the GameSession wire site.
 
 #include "CreatureBehaviours.h"
+#include "CreatureSquare.h"
 #include "CreatureTickAdmission.h"
 #include "DecompositionSystem.h"
 #include "DistantPolicy.h"
+#include "LifeStage.h"
 #include "MateSpatialIndex.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -48,6 +51,7 @@
 #include "../components/MortalComponents.h"
 #include "../core/DeterministicMath.h"
 #include "../core/DeterministicRng.h"
+#include "../simulation/SimulationIdentity.h"
 
 namespace luminumbra::ai {
 
@@ -61,9 +65,14 @@ inline constexpr std::uint64_t kReproSeedOffset = 16ull;
 // Legacy replay recreates it by re-simulating births.
 struct ReproductionBorn {};
 
+// Marks a birth made under the durable regional roster. Only these newborns join it;
+// a session-only newborn keeps its shared-cursor identity and never gains an owner.
+struct RegionalBirth {};
+
 struct NewbornCarcassCleanupStats {
     std::size_t visited = 0;
     std::size_t reference_visits = 0;
+    std::size_t genome_visits = 0;
     std::size_t removed = 0;
 };
 
@@ -109,6 +118,12 @@ inline NewbornCarcassCleanupStats CleanupNewbornCarcasses(entt::registry& reg) {
     };
     // Sweep only reference-bearing component pools, once per nonempty retirement
     // batch. Nested work is bounded by their stored actions/children, with no copies.
+    for (const auto entity : reg.view<Comp::CreatureGenomeComponent>()) {
+        ++stats.genome_visits;
+        auto& genome = reg.get<Comp::CreatureGenomeComponent>(entity);
+        if (genome.parent != entt::null && retiring(genome.parent))
+            genome.parent = entt::null;
+    }
     for (const auto entity : reg.view<Comp::SensesComponent>()) {
         ++stats.reference_visits;
         auto& senses = reg.get<Comp::SensesComponent>(entity);
@@ -192,16 +207,73 @@ struct ReproductionTuning {
     // Fixed shipping defaults, also available to synthetic herds through this tuning API.
     // No additional config/hash slots: 48 is four times the default initial herd of 12.
     std::uint32_t species_capacity = 48;
-    std::uint32_t lifespan_ticks = 108000; // matches the ambient spawn lifespan floor
+    std::uint32_t lifespan_ticks = 108000; // of every newborn without natural lifetimes
+    // Natural lifetimes, on when the minimum is not zero: each animal gets its own lifespan in
+    // this range, founders start at mixed ages, and distant animals age, breed and die by the
+    // same rules as near ones.
+    std::uint32_t lifespan_min_ticks = 0;
+    std::uint32_t lifespan_max_ticks = 0;
+    std::uint32_t old_age_percent = 75; // of its own lifespan
+    [[nodiscard]] bool NaturalLifetimes() const {
+        return lifespan_min_ticks != 0;
+    }
 };
+
+[[nodiscard]] inline ReproductionTuning LivesOf(ReproductionTuning tuning,
+                                                const CreatureSpecies* species,
+                                                const Comp::MortalComponent* life = nullptr) {
+    if (species && species->growth && tuning.NaturalLifetimes()) {
+        const auto& profile = *species->growth;
+        tuning.lifespan_min_ticks = profile.Lifetime(tuning.lifespan_min_ticks);
+        tuning.lifespan_max_ticks = profile.Lifetime(tuning.lifespan_max_ticks);
+        if (life && life->lifespan_ticks != kEndlessLifespan) {
+            tuning.maturity_ticks = profile.Maturity(life->lifespan_ticks);
+            tuning.old_age_percent = profile.old_percent;
+        }
+    }
+    return tuning;
+}
+
+// The life of an animal that a new world starts with.
+[[nodiscard]] inline StartingLife DrawStartingLife(const ReproductionTuning& t,
+                                                   std::uint64_t seed) {
+    if (!t.NaturalLifetimes())
+        return {.lifespan_ticks = t.lifespan_ticks};
+    return DrawStartingLife(t.lifespan_min_ticks, t.lifespan_max_ticks, t.cooldown_ticks, seed);
+}
+
+// The life stage of any creature, near or distant.
+[[nodiscard]] inline LifeStage
+LifeStageOf(const entt::registry& registry, entt::entity entity, const ReproductionTuning& t) {
+    const auto* genome = registry.try_get<Comp::CreatureGenomeComponent>(entity);
+    const auto* mortal = registry.try_get<Comp::MortalComponent>(entity);
+    if (!genome && !mortal)
+        return LifeStage::Adult;
+    return LifeStageOf(mortal ? mortal->age_ticks : genome->age_ticks,
+                       t.maturity_ticks,
+                       mortal ? mortal->lifespan_ticks : kEndlessLifespan,
+                       t.old_age_percent);
+}
 
 // Ready to mate? (prey, alive, mature, off cooldown, well-fed, healthy)
 [[nodiscard]] inline bool IsReadyToMate(const Comp::CreatureComponent& cr,
                                         const Comp::CreatureGenomeComponent& gn,
                                         const ReproductionTuning& t = {}) {
-    return !cr.eaten && !cr.is_predator && gn.age_ticks >= t.maturity_ticks &&
+    return !cr.eaten && !cr.is_predator &&
+           LifeStageOf(gn.age_ticks, t.maturity_ticks) != LifeStage::Young &&
            gn.reproduce_cooldown == 0 && cr.hunger <= gn.hunger_threshold &&
            cr.stamina >= t.healthy_stamina;
+}
+
+inline bool ReadyInWorld(const entt::registry& registry,
+                         entt::entity entity,
+                         const Comp::CreatureGenomeComponent& genome,
+                         const ReproductionTuning& tuning,
+                         const CreatureSpeciesRegistry* species) {
+    const auto& creature = registry.get<Comp::CreatureComponent>(entity);
+    const auto* life = registry.try_get<Comp::MortalComponent>(entity);
+    const auto* kind = species ? species->Find(creature.species_id) : nullptr;
+    return IsReadyToMate(creature, genome, LivesOf(tuning, kind, life));
 }
 
 // PHASE A (run BEFORE the physics bridge): ready creatures steer toward the nearest ready
@@ -213,7 +285,8 @@ inline CreatureReproductionStats
 RunMateSeekingOnTick(entt::registry& reg,
                      const ReproductionTuning& tuning = {},
                      const CreatureTickAdmission* admission = nullptr,
-                     bool stable_identity = false) {
+                     bool stable_identity = false,
+                     const CreatureSpeciesRegistry* species = nullptr) {
     CreatureReproductionStats stats;
     auto view = reg.view<Comp::CreatureComponent,
                          Comp::CreatureGenomeComponent,
@@ -242,7 +315,7 @@ RunMateSeekingOnTick(entt::registry& reg,
                         tf.position.x,
                         tf.position.z,
                         gn.female,
-                        IsReadyToMate(cr, gn, tuning),
+                        ReadyInWorld(reg, e, gn, tuning, species),
                         cr.species_id});
     }
     MateSpatialIndex mates(tuning.mate_seek_radius);
@@ -258,6 +331,9 @@ RunMateSeekingOnTick(entt::registry& reg,
         auto& cr = view.get<Comp::CreatureComponent>(self.e);
         if (cr.last_action == static_cast<int>(CreatureAction::Flee))
             continue; // survival first
+        if (const auto* threat = reg.try_get<Comp::CreatureThreatComponent>(self.e);
+            threat && threat->steers)
+            continue;
         float best = tuning.mate_seek_radius, mx = 0.0f, mz = 0.0f;
         std::size_t best_index = snap.size();
         mates.Visit(self.x, self.z, [&](std::size_t candidate) {
@@ -280,6 +356,7 @@ RunMateSeekingOnTick(entt::registry& reg,
         const float dx = mx - self.x, dz = mz - self.z;
         const float d = dm::Sqrt(dx * dx + dz * dz);
         if (d > tuning.courtship_radius && d > 1.0e-5f) {
+            // Adult velocity: the motion host applies the stage speed once, like every other wish.
             const float inv = cr.move_speed / d;
             cr.wish_x = dx * inv; // steer toward the mate (overrides the brain's wander)
             cr.wish_z = dz * inv;
@@ -309,15 +386,36 @@ struct CreatureBirth {
     bool female;
     std::uint16_t species_id;
     std::uint64_t identity = 0;
+    bool regional = false; // born under the durable regional roster
+    bool dressing = false; // a parent is client-only decoration: no identity, not hashed
+    entt::entity parent = entt::null;
     bool herd = false; // the mother has the herd behaviours
     bool nocturnal = false;
+    bool predator = false;
+    bool body = false;                // walks with collision and drinks, like its mother
+    std::uint32_t lifespan_ticks = 0; // zero takes the tuning's fixed lifespan
 };
+
+// What a newborn gets only under natural lifetimes, where it lives long enough to need it.
+inline void InheritLife(const entt::registry& reg,
+                        entt::entity mother,
+                        const ReproductionTuning& t,
+                        std::uint64_t random,
+                        CreatureBirth& birth) {
+    birth.predator = reg.get<Comp::CreatureComponent>(mother).is_predator;
+    birth.body = reg.all_of<Comp::CreatureControllerComponent>(mother);
+    birth.lifespan_ticks = DrawLifespan(t.lifespan_min_ticks, t.lifespan_max_ticks, random);
+}
 
 inline entt::entity CreateCreatureOffspring(entt::registry& reg,
                                             const CreatureBirth& b,
                                             const ReproductionTuning& tuning) {
     const auto child = reg.create();
     reg.emplace<ReproductionBorn>(child);
+    if (b.regional)
+        reg.emplace<RegionalBirth>(child);
+    if (b.dressing)
+        reg.emplace<Comp::ClientDressingTag>(child);
     if (b.identity)
         reg.emplace<Comp::SimulationIdentityComponent>(child, b.identity);
     auto& tf = reg.emplace<Comp::TransformComponent>(child);
@@ -327,15 +425,21 @@ inline entt::entity CreateCreatureOffspring(entt::registry& reg,
     tf.scale = ::Luminumbra::Vec3(b.genome.size_scale);
 
     auto& cr = reg.emplace<Comp::CreatureComponent>(child);
-    cr.is_predator = false;
+    cr.is_predator = b.predator;
     cr.species_id = b.species_id; // inherit the species from the mother
     cr.hunger = 0.5f;
     cr.stamina = 1.0f;
     cr.move_speed = b.genome.move_speed;
     if (b.herd)
         InstallCreatureBehaviours(reg, child, cr.is_predator, b.nocturnal);
+    if (b.body) {
+        reg.emplace<Comp::ThirstComponent>(child);
+        reg.emplace<Comp::CreatureControllerComponent>(child, true);
+        reg.emplace<Comp::CreatureLocomotionStateComponent>(child);
+    }
 
-    reg.emplace<Comp::MortalComponent>(child).lifespan_ticks = tuning.lifespan_ticks;
+    reg.emplace<Comp::MortalComponent>(child).lifespan_ticks =
+        b.lifespan_ticks ? b.lifespan_ticks : tuning.lifespan_ticks;
     // Reuse the ambient carcass/scavenger/decomposition flow for every newborn.
     reg.emplace<Comp::DecayComponent>(child).decay_duration = 900u;
 
@@ -350,6 +454,7 @@ inline entt::entity CreateCreatureOffspring(entt::registry& reg,
     gn.age_ticks = 0;
     gn.reproduce_cooldown = tuning.cooldown_ticks; // newborn can't immediately breed
     gn.generation = b.generation;
+    gn.parent = b.parent;
     gn.female = b.female;
     gn.courting_ticks = 0;
 
@@ -365,12 +470,17 @@ inline entt::entity CreateCreatureOffspring(entt::registry& reg,
     return child;
 }
 
+// A new animal must be able to stand at the actual place reserved for it.
+using BirthGround = std::function<bool(std::uint16_t, float x, float z, float& y)>;
+
 // PHASE B (run AFTER the physics bridge): advance age/cooldown, accumulate courtship for ready
 // adjacent opposite-sex pairs, and birth one offspring per completed courtship (female-driven
 // so each completion makes exactly one baby; the chosen male is consumed for the tick).
 // A non-null identity_ledger selects the dormant candidate contract and must be the
 // shared allocator that issued the parents' immutable session identities. Exhaustion
 // refuses the whole batch before parent bookkeeping changes. No creature records are saved.
+// A birth that `birth_blocked` refuses for its place waits like one that has no room:
+// nothing is reserved, no cooldown starts and the courtship carries on.
 inline CreatureReproductionStats
 RunMatingResolveOnTick(entt::registry& reg,
                        std::uint64_t tick,
@@ -379,7 +489,9 @@ RunMatingResolveOnTick(entt::registry& reg,
                        const CreatureSpeciesRegistry* species = nullptr,
                        const CreatureTickAdmission* admission = nullptr,
                        ::Luminumbra::world::ActiveRegionLedger* identity_ledger = nullptr,
-                       const DistantPolicy* policy = nullptr) {
+                       const DistantPolicy* policy = nullptr,
+                       const std::function<bool(const glm::vec3&)>& birth_blocked = {},
+                       const BirthGround& ground = {}) {
     CreatureReproductionStats stats;
     auto view = reg.view<Comp::CreatureComponent,
                          Comp::CreatureGenomeComponent,
@@ -434,21 +546,31 @@ RunMatingResolveOnTick(entt::registry& reg,
     };
     PopulationCensus live_counts;
     DistantPopulation durable_counts;
+    RegionHerds herds;
     bool census_taken = false;
-    // Stage only participating parents. Refused birth batches leave even age/cooldown
-    // untouched. The legacy lane continues writing directly to its existing components.
+    // Session-only births use the same cursor without changing how parents are paired.
+    // Stage parent updates whenever the allocator could refuse the birth batch.
+    if (!identity_ledger) {
+        using Source = ::Luminumbra::simulation::SimulationIdentitySource;
+        if (const auto* source = reg.ctx().find<Source>())
+            identity_ledger = source->ledger;
+    }
     std::vector<Comp::CreatureGenomeComponent> staged_genomes;
     if (identity_ledger) {
         staged_genomes.reserve(ents.size());
         for (const auto entity : ents) {
-            if (CreatureSeedIdentity(reg, entity, true) >= identity_ledger->next_persistent_id())
+            // Session-only parents are checked too when they already carry an identity.
+            const auto* held = reg.try_get<Comp::SimulationIdentityComponent>(entity);
+            const auto parent_id = stable_identity ? CreatureSeedIdentity(reg, entity, true)
+                                                   : (held ? held->id : std::uint64_t{0});
+            if (parent_id >= identity_ledger->next_persistent_id())
                 throw std::logic_error(
                     "Creature identity must precede the shared allocator cursor");
             staged_genomes.push_back(view.get<Comp::CreatureGenomeComponent>(entity));
         }
     }
     auto genome_at = [&](std::size_t index) -> Comp::CreatureGenomeComponent& {
-        return stable_identity ? staged_genomes[index]
+        return identity_ledger ? staged_genomes[index]
                                : view.get<Comp::CreatureGenomeComponent>(ents[index]);
     };
 
@@ -472,7 +594,7 @@ RunMatingResolveOnTick(entt::registry& reg,
         const auto e = ents[index];
         const auto& cr = view.get<Comp::CreatureComponent>(e);
         const auto& gn = genome_at(index);
-        if (!gn.female && IsReadyToMate(cr, gn, tuning)) {
+        if (!gn.female && ReadyInWorld(reg, e, gn, tuning, species)) {
             const auto& tf = view.get<Comp::TransformComponent>(e);
             males.push_back({index, tf.position.x, tf.position.z, cr.species_id});
         }
@@ -491,7 +613,7 @@ RunMatingResolveOnTick(entt::registry& reg,
         const auto e = ents[index];
         auto& cr = view.get<Comp::CreatureComponent>(e);
         auto& gn = genome_at(index);
-        if (!gn.female || !IsReadyToMate(cr, gn, tuning)) {
+        if (!gn.female || !ReadyInWorld(reg, e, gn, tuning, species)) {
             continue;
         }
         if (!census_taken) {
@@ -511,6 +633,11 @@ RunMatingResolveOnTick(entt::registry& reg,
                         reg.get<Comp::TransformComponent>(entity).position);
                     if (!policy->TryAdd(durable_counts, creature.species_id, key.x, key.z))
                         throw std::invalid_argument("Invalid durable creature census");
+                    if (!DecompIsDead(reg, entity))
+                        ++herds[{key.x, key.z, creature.species_id}];
+                    if (policy->Bounds() && !DecompIsDead(reg, entity))
+                        policy->Arrive(
+                            durable_counts, CreatureSquare(reg, entity), creature.is_predator);
                 }
                 const auto* mortal = reg.try_get<Comp::MortalComponent>(entity);
                 if ((!admission || admission->Allows(entity)) && !creature.eaten &&
@@ -556,17 +683,32 @@ RunMatingResolveOnTick(entt::registry& reg,
         b.x = (tf.position.x + mtf.position.x) * 0.5f;
         b.y = (tf.position.y + mtf.position.y) * 0.5f;
         b.z = (tf.position.z + mtf.position.z) * 0.5f + tuning.spawn_radius;
+        if (birth_blocked && birth_blocked({b.x, b.y, b.z})) {
+            --gn.courting_ticks;
+            continue;
+        }
         b.generation = (gn.generation > mgn.generation ? gn.generation : mgn.generation) + 1u;
         b.species_id = cr.species_id; // offspring inherit the mother's species identity
+        b.dressing =
+            reg.all_of<Comp::ClientDressingTag>(e) || reg.all_of<Comp::ClientDressingTag>(maleE);
+        b.regional = stable_identity && !b.dressing;
         b.herd = reg.all_of<Comp::AlarmComponent>(e);
         if (const auto* clock = reg.try_get<Comp::CircadianComponent>(e))
             b.nocturnal = clock->nocturnal != 0;
         if (policy) {
             const auto key = ::Luminumbra::world::ActiveRegionLedger::region_at({b.x, b.y, b.z});
-            if (!policy->TryAdd(durable_counts, b.species_id, key.x, key.z)) {
+            const bool predator = tuning.NaturalLifetimes() && cr.is_predator;
+            const auto square = SquareOfPosition(b.x, b.z);
+            if ((tuning.NaturalLifetimes() &&
+                 !policy->RoomToBreed(durable_counts, herds, b.species_id, key.x, key.z)) ||
+                !policy->SquareOpen(durable_counts, square, predator) ||
+                (ground && !ground(b.species_id, b.x, b.z, b.y)) ||
+                !policy->TryAdd(durable_counts, b.species_id, key.x, key.z)) {
                 --gn.courting_ticks;
                 continue;
             }
+            policy->Arrive(durable_counts, square, predator);
+            ++herds[{key.x, key.z, b.species_id}];
         }
         male_used[best] = true;
 
@@ -584,12 +726,16 @@ RunMatingResolveOnTick(entt::registry& reg,
         CreatureGenome childG = BreedOffspring(fG, mG, rng, ranges);
         const bool childFemale = (rng.next_u64() & 1ull) == 0ull;
         // inherit the SENSORY genes from draws taken AFTER the core breed + sex draw, so the
-        // 4-gene core genome and the sex bit are byte-identical to before this slice (the ecology
-        // hash reads only move_speed/generation/age_ticks, so it is unchanged for genome rosters).
+        // 4-gene core genome and the sex bit keep their original random draws.
         childG = BreedSensoryInto(childG, fG, mG, rng, ranges);
 
         b.genome = childG;
         b.female = childFemale;
+        if (tuning.NaturalLifetimes())
+            InheritLife(reg, e, LivesOf(tuning, species_definition), rng.next_u64(), b);
+        if (stable_identity && species_definition && species_definition->growth &&
+            species_definition->growth->follow_m && tuning.NaturalLifetimes())
+            b.parent = e;
         births.push_back(b);
         live_counts.Increment(cr.species_id);
 
@@ -600,17 +746,22 @@ RunMatingResolveOnTick(entt::registry& reg,
 
     if (identity_ledger && !births.empty()) {
         const auto first_id = identity_ledger->next_persistent_id();
+        // Decoration offspring take no identity from the shared cursor.
+        const auto identified = static_cast<std::size_t>(std::count_if(
+            births.begin(), births.end(), [](const auto& birth) { return !birth.dressing; }));
         // Subtract before adding: even a batch at the exhausted cursor cannot wrap.
-        if (births.size() > ::Luminumbra::world::ActiveRegionLedger::kPersistentIdLimit - first_id)
+        if (identified > ::Luminumbra::world::ActiveRegionLedger::kPersistentIdLimit - first_id)
             throw std::length_error("Creature offspring simulation identity allocation refused");
         // Capacity can refuse only the first allocation: the allocator extension has
         // constant size thereafter, and the complete batch fits the admitted ID range.
         for (auto& birth : births) {
+            if (birth.dressing)
+                continue;
             if (!identity_ledger->allocate_persistent_id(birth.identity))
                 throw std::logic_error("Preflighted creature identity allocation failed");
         }
     }
-    if (stable_identity) {
+    if (identity_ledger) {
         for (std::size_t index = 0; index < ents.size(); ++index)
             view.get<Comp::CreatureGenomeComponent>(ents[index]) = staged_genomes[index];
     }

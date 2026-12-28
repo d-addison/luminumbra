@@ -31,30 +31,6 @@ void Fields(Memory& m, Visit field) {
     field(m.impact_mm_s);
 }
 
-bool WriteGround(const BodyProfile& profile, const GroundMemory& memory, BodyState& state) {
-    const auto* feature = Actions(profile);
-    if (!feature)
-        return false;
-    auto& slices = state.modules;
-    auto it = std::lower_bound(
-        slices.begin(), slices.end(), feature->module, [](const ModuleSlice& slice, auto id) {
-            return slice.module_id < id;
-        });
-    if (it == slices.end() || it->module_id != feature->module) {
-        if (slices.size() >= profile.limits.modules)
-            return false;
-        it = slices.insert(it, {feature->module, kGroundSchema, {}});
-    }
-    auto& bytes = it->bytes;
-    bytes.clear();
-    Fields(memory, [&](auto value) {
-        for (std::size_t i = 0; i < sizeof(value); ++i)
-            bytes.push_back(
-                static_cast<std::uint8_t>(static_cast<std::uint32_t>(value) >> (8 * i)));
-    });
-    return bytes.size() == kGroundBytes;
-}
-
 bool IsJump(const BodyEdge& edge) {
     return edge.verb_namespace == verbs::kCore && edge.verb == verbs::kJump;
 }
@@ -207,6 +183,30 @@ bool SetStance(const BodyProfile& profile, BodyState& state, Stance stance) {
 
 } // namespace
 
+bool WriteGround(const BodyProfile& profile, const GroundMemory& memory, BodyState& state) {
+    const auto* feature = Actions(profile);
+    if (!feature)
+        return false;
+    auto& slices = state.modules;
+    auto it = std::lower_bound(
+        slices.begin(), slices.end(), feature->module, [](const ModuleSlice& slice, auto id) {
+            return slice.module_id < id;
+        });
+    if (it == slices.end() || it->module_id != feature->module) {
+        if (slices.size() >= profile.limits.modules)
+            return false;
+        it = slices.insert(it, {feature->module, kGroundSchema, {}});
+    }
+    auto& bytes = it->bytes;
+    bytes.clear();
+    Fields(memory, [&](auto value) {
+        for (std::size_t i = 0; i < sizeof(value); ++i)
+            bytes.push_back(
+                static_cast<std::uint8_t>(static_cast<std::uint32_t>(value) >> (8 * i)));
+    });
+    return bytes.size() == kGroundBytes;
+}
+
 bool ReadGround(const BodyProfile& profile, const BodyState& state, GroundMemory& out) {
     const auto* feature = Actions(profile);
     if (!feature || state.action_id > static_cast<std::uint32_t>(GroundAction::Downed) ||
@@ -278,7 +278,8 @@ LegalityVerdict GroundActions::Legal(const LegalityQuery& query) {
     const auto& edge = query.queued.edge;
     const auto& profile = biped.profile;
     const auto active = ActiveGroundAction(old);
-    if (fault != SweepFault::None || !profile.verbs.Supports(edge))
+    if (fault != SweepFault::None || !profile.verbs.Supports(edge) ||
+        biped.input.load.condition.inactive())
         return refuse(GroundRefusal::Disabled);
     if (!query.started_this_tick.empty())
         return LegalityVerdict::Wait();
@@ -333,7 +334,10 @@ LegalityVerdict GroundActions::Legal(const LegalityQuery& query) {
     return LegalityVerdict::Start();
 }
 
-SweepFault GroundActions::Decide(const DecideInput& in, BodyState& proposed, Decision& out) {
+SweepFault GroundActions::Decide(const DecideInput& raw, BodyState& proposed, Decision& out) {
+    const bool down = biped.input.load.condition.inactive();
+    const ResolvedTick idle;
+    const DecideInput in{raw.key, raw.previous, down ? idle : raw.resolved};
     if (fault != SweepFault::None)
         return fault;
     const auto& profile = biped.profile;
@@ -344,13 +348,20 @@ SweepFault GroundActions::Decide(const DecideInput& in, BodyState& proposed, Dec
     memory.impact_mm_s = 0;
     proposed.medium = static_cast<std::uint8_t>(water.mode);
     const bool swimming = water.mode == SurfaceMode::Swim;
-    if (swimming && proposed.action_id != 0)
+    if ((down || swimming) && proposed.action_id != 0) {
         Finish(proposed, memory);
+        // Knockdown may replace the usual ground posture step.
+        if (down && !WriteGround(profile, memory, proposed))
+            return SweepFault::BadShape;
+    }
 
     bool jump = false;
     std::uint16_t cost = 0;
     for (const auto& start : in.resolved.started) {
         const auto& edge = start.edge;
+        // The hands number their own verbs from one as well.
+        if (edge.verb_namespace == verbs::kModule && edge.module != Actions(profile)->module)
+            continue;
         if (IsJump(edge) || (edge.verb_namespace == verbs::kModule &&
                              edge.verb == static_cast<std::uint8_t>(GroundVerb::Cancel))) {
             Finish(proposed, memory);
@@ -388,6 +399,10 @@ SweepFault GroundActions::Decide(const DecideInput& in, BodyState& proposed, Dec
     const auto result = gait.Decide({in.key, in.previous, control}, proposed, out);
     if (result != SweepFault::None)
         return result;
+    if (down) {
+        out.delta_yaw = 0;
+        out.pitch = in.previous.pitch;
+    }
     if (active != GroundAction::None || jump)
         out.stamina_cost = cost;
     if (swimming) {
@@ -440,6 +455,11 @@ GroundActions::Candidates(const BodyState& proposed, CandidateSet& set, WorkBudg
     return set.fault;
 }
 
+bool GroundActions::Interrupt(BodyState& proposed) {
+    Finish(proposed, memory);
+    return WriteGround(biped.profile, memory, proposed);
+}
+
 SweepFault GroundActions::Posture(const DecideInput& in,
                                   BodyState& proposed,
                                   SweepShapeSet& shapes,
@@ -456,7 +476,11 @@ SweepFault GroundActions::Posture(const DecideInput& in,
 
     const auto active = ActiveGroundAction(proposed);
     if (active == GroundAction::None) {
-        if (auto f = biped.Posture(in, proposed, shapes, candidates, budget); f != SweepFault::None)
+        const ResolvedTick idle;
+        const DecideInput pose{
+            in.key, in.previous, biped.input.load.condition.inactive() ? idle : in.resolved};
+        if (auto f = biped.Posture(pose, proposed, shapes, candidates, budget);
+            f != SweepFault::None)
             return f;
     } else {
         const auto duration = ActionDuration(active);
@@ -506,6 +530,27 @@ SweepFault GroundActions::Posture(const DecideInput& in,
     if (!WriteGround(profile, memory, proposed))
         return SweepFault::BadShape;
     return SweepFault::None;
+}
+
+GroundActions::Snapshot GroundActions::Save() const {
+    const auto& [b, e, f, w, m, wa, mod, tr, flt, inc] = *this;
+    const auto& [p, st, inp] = b;
+    (void)e;
+    (void)f;
+    (void)p;
+    (void)st;
+    return {inp, w, m, wa, mod, tr, flt, inc};
+}
+
+void GroundActions::Restore(const Snapshot& saved) {
+    biped.input = saved.input;
+    work = saved.work;
+    memory = saved.memory;
+    water = saved.water;
+    modifiers = saved.modifiers;
+    travel = saved.travel;
+    fault = saved.fault;
+    incident_y_mm_s = saved.incident_y_mm_s;
 }
 
 } // namespace luminumbra::body

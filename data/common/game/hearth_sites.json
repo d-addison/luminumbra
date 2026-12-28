@@ -1,0 +1,13 @@
+{
+  "schema": "luminumbra.game.hearth_sites.v1",
+  "min_distance_from_start_m": 12,
+  "search_radius_m": 160,
+  "grid_step_m": 4,
+  "max_sites": 2,
+  "min_spacing_m": 48,
+  "water_reach_m": 14,
+  "bank_min_height_cm": 40,
+  "bank_max_height_cm": 300,
+  "max_slope_per_mille": 250,
+  "logs": 6
+}

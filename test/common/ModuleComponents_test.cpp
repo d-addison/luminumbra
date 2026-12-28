@@ -139,6 +139,59 @@ TEST(ComponentRegistryTest, RegistrationIsAllOrNothing) {
     EXPECT_EQ(registry.Schema(), "camp.warmth@1 required\n");
 }
 
+TEST(ComponentRegistryTest, AnEarlierVersionIsConvertedForASavedWorldOnly) {
+    Values values;
+    auto codec = Codec(values, "camp.warmth");
+    codec.version = 2;
+    codec.previous_version = 1;
+    codec.upgrade = [](std::vector<ComponentRecord>& records, std::string& reason) {
+        for (auto& record : records) {
+            if (record.bytes == "torn") {
+                reason = "a torn record";
+                return false;
+            }
+            record.bytes += "+";
+        }
+        return true;
+    };
+    const auto registry = Registry({codec});
+
+    // A conversion and the version that it reads belong together, and come before the current one.
+    auto no_conversion = codec;
+    no_conversion.upgrade = nullptr;
+    auto no_version = codec;
+    no_version.previous_version = 0;
+    auto not_earlier = codec;
+    not_earlier.previous_version = 2;
+    for (const auto& bad : {no_conversion, no_version, not_earlier}) {
+        ComponentRegistry other;
+        const std::vector codecs{bad};
+        EXPECT_EQ(other.Add(codecs), ComponentResult::Invalid);
+    }
+
+    const auto offered = [](std::uint32_t version, std::string bytes) {
+        return std::vector<ComponentBlock>{{"camp.warmth", version, true, {{1, std::move(bytes)}}}};
+    };
+    std::string error;
+    auto live = offered(1, "a");
+    EXPECT_FALSE(registry.Admit(live, error)) << "a running world needs the exact version";
+    EXPECT_NE(error.find("does not match version 2"), std::string::npos) << error;
+    auto saved = offered(1, "a");
+    ASSERT_TRUE(registry.Admit(saved, error, true)) << error;
+    EXPECT_EQ(saved.front().version, 2u);
+    EXPECT_EQ(saved.front().records.front().bytes, "a+");
+    auto current = offered(2, "a");
+    ASSERT_TRUE(registry.Admit(current, error, true)) << error;
+    EXPECT_EQ(current.front().records.front().bytes, "a") << "the current version is not converted";
+    auto torn = offered(1, "torn");
+    EXPECT_FALSE(registry.Admit(torn, error, true));
+    EXPECT_NE(error.find("a torn record"), std::string::npos) << error;
+    auto older = offered(0, "a");
+    EXPECT_FALSE(registry.Admit(older, error, true)) << "only the one earlier version is read";
+    auto newer = offered(3, "a");
+    EXPECT_FALSE(registry.Admit(newer, error, true));
+}
+
 struct Heat {
     std::uint64_t id = 0;
     std::uint8_t degrees = 0;
@@ -588,6 +641,54 @@ struct Peer {
     }
 };
 
+// Red: two machines with other game tables (the race bodies) have the same fingerprint, so a
+// guest joins a host whose eye heights, and so whose action ray, it computes differently; or the
+// refusal says nothing of why. Green: the tables are part of the fingerprint and the refusal
+// names them, with the components when those differ too.
+TEST_F(ModuleComponentTest, PeersWithAnotherGameTableRefuseEachOtherByName) {
+    auto host = Session(false);
+    const auto bare = RuntimeCheckpoint::Fingerprint(*host);
+    host->SetGameTablesDigest(0x1234abcdull);
+    const auto with_table = RuntimeCheckpoint::Fingerprint(*host);
+    EXPECT_NE(with_table, bare);
+
+    auto same = Session(false);
+    same->SetGameTablesDigest(0x1234abcdull);
+    EXPECT_EQ(RuntimeCheckpoint::Fingerprint(*same), with_table);
+    auto other = Session(false);
+    other->SetGameTablesDigest(0xfeedull);
+    EXPECT_NE(RuntimeCheckpoint::Fingerprint(*other), with_table);
+
+    RuntimeCheckpointReport report;
+    std::string bytes;
+    auto frozen = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(frozen) << report.error;
+    ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
+    const std::string differ = "Game data tables differ (the race bodies in "
+                               "data/common/game/races.json): ";
+    EXPECT_FALSE(RuntimeCheckpoint::Restore(bytes, std::move(other), m_root.path(), report));
+    EXPECT_EQ(report.error,
+              differ + "000000001234abcd in the checkpoint and 000000000000feed here");
+    EXPECT_FALSE(RuntimeCheckpoint::Restore(bytes, Session(false), m_root.path(), report));
+    EXPECT_EQ(report.error, differ + "000000001234abcd in the checkpoint and none here");
+
+    // A table on this side only, and the components differing as well.
+    Values warmth{{7, "warm"}};
+    auto bare_host = Session(false);
+    ASSERT_EQ(bare_host->RegisterModule("camp", Module({Codec(warmth, "camp.warmth")})),
+              SessionModuleResult::Ok);
+    auto bare_frozen = RuntimeCheckpoint::Capture(*bare_host, report);
+    ASSERT_TRUE(bare_frozen) << report.error;
+    ASSERT_TRUE(bare_frozen->Encode(bytes, report)) << report.error;
+    auto receiver = Session(false);
+    receiver->SetGameTablesDigest(0xfeedull);
+    EXPECT_FALSE(RuntimeCheckpoint::Restore(bytes, std::move(receiver), m_root.path(), report));
+    EXPECT_EQ(report.error,
+              "Checkpoint components differ: 'camp.warmth' (version 1, required) is not "
+              "registered here; " +
+                  differ + "none in the checkpoint and 000000000000feed here");
+}
+
 TEST(ComponentReplicationTest, ClientsAndLateJoinersReachTheServerState) {
     Values warmth;
     Values notes{{1, "private"}};
@@ -723,6 +824,9 @@ std::vector<std::vector<std::uint8_t>> ComponentFrames(Values& values, std::size
         sender.FrameSent(frame.size());
         frames.push_back(std::move(frame));
     }
+    // The same values on a later tick are not sent again.
+    sender.Update(2, std::make_shared<N::ComponentState>(*state));
+    EXPECT_TRUE(sender.Frame(limit).empty());
     return frames;
 }
 

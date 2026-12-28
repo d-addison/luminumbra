@@ -358,7 +358,9 @@ def _validate_far_authority(row: dict[str, Any], ladder_baseline: bool) -> None:
             counters = ("source_read_bytes", "source_copied_bytes", "source_decode_work",
                         "capture_work", "admission_work", "admission_height_observations")
             if (not isinstance(work, dict) or any(type(work.get(key)) is not int
-                    or not 0 <= work[key] < 2**64 for key in counters)):
+                    or not 0 <= work[key] < 2**64 for key in counters)
+                    or ("admission_records" in work and (type(work["admission_records"]) is not int
+                        or not 0 <= work["admission_records"] < 2**64))):
                 raise ValueError("invalid far-world refresh work")
             duration = work.get("source_ms")
             if (type(duration) not in (int, float) or not 0 <= duration <= sys.float_info.max

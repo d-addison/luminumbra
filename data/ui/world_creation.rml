@@ -34,10 +34,28 @@
                                class="form-control" />
                     </div>
 
+                    <!-- Character, one at a time: the shown race with an arrow to each
+                         neighbour. Only races a new player may begin as are listed (C++ fills
+                         the name and hides the arrows when there is one). Left and Right, the
+                         controller's pad and a click on an arrow all move it. -->
+                    <div class="form-group hidden" id="character_group">
+                        <label>Character</label>
+                        <div class="character-picker" id="character_picker">
+                            <button type="button" id="character_prev" class="character-arrow">&lt;</button>
+                            <div class="character-card">
+                                <div class="character-figure" id="character_figure"></div>
+                                <div class="character-name" id="character_name"></div>
+                            </div>
+                            <button type="button" id="character_next" class="character-arrow">&gt;</button>
+                        </div>
+                    </div>
+
                     <!-- World type: visual preset chips; hidden select keeps C++ read. -->
                     <div class="form-group">
                         <label>Landscape</label>
-                        <div class="preset-row">
+                        <!-- Every shipped preset file gets a chip (ui/WorldTypes.h); these four
+                             stand in when the folder cannot be read. -->
+                        <div class="preset-row" id="world_type_chips">
                             <span class="preset-chip selected" data-preset="default">Hills</span>
                             <span class="preset-chip" data-preset="archipelago">Lake</span>
                             <span class="preset-chip" data-preset="mountains">Mountains</span>
@@ -50,11 +68,45 @@
                             <option value="default">Default Terrain</option>
                             <option value="archipelago">Archipelago</option>
                             <option value="mountains">Mountainous</option>
-                            <option value="flat_lands">Flat Plains</option>
                             <option value="temperate_forest">Temperate Forest</option>
-                            <option value="desert">Desert Wasteland</option>
-                            <option value="frozen">Frozen Tundra</option>
                         </select>
+                    </div>
+
+                    <!-- Rules of the new world, one form-group each. -->
+                    <div id="world_rules_row">
+                        <div class="form-group">
+                            <label for="world_needs">Needs</label>
+                            <select id="world_needs" name="world_needs" class="form-control">
+                                <option value="gentle" selected>Gentle</option>
+                                <option value="survival">Survival</option>
+                            </select>
+                            <p class="text-secondary">Hunger, cold and rain slow you down. In survival they come sooner and slow you more. Nobody dies of them.</p>
+                        </div>
+                        <div class="form-group">
+                            <label for="world_players_hurt">Players hurt each other</label>
+                            <select id="world_players_hurt" name="world_players_hurt" class="form-control">
+                                <option value="on" selected>On</option>
+                                <option value="off">Off</option>
+                            </select>
+                            <p class="text-secondary">When off, a strike still pushes another
+                                player but takes no health. Hard falls still hurt.</p>
+                        </div>
+                        <div class="form-group">
+                            <label for="world_hunters_attack">Hunters attack players</label>
+                            <select id="world_hunters_attack" name="world_hunters_attack" class="form-control">
+                                <option value="on" selected>On</option>
+                                <option value="off">Off</option>
+                            </select>
+                            <p class="text-secondary">When on, a hunting animal may warn you off and then attack, mostly if you are close or hurt. When off, it ignores you.</p>
+                        </div>
+                        <div class="form-group">
+                            <label for="world_wildfire">Wildfire</label>
+                            <select id="world_wildfire" name="world_wildfire" class="form-control">
+                                <option value="off" selected>Off</option>
+                                <option value="on">On</option>
+                            </select>
+                            <p class="text-secondary">When on, lightning can set plants on fire, wind spreads it and sick plants can die. Rain puts fires out.</p>
+                        </div>
                     </div>
 
                     <!-- Curated presets start with neutral knobs. The host applies

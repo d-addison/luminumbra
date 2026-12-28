@@ -1,0 +1,125 @@
+{
+  "name": "Mountainous (Massif)",
+  "description": "Broad massifs split by deep gorges with shallow fords",
+  "schema_rev": 9,
+  "generation_params": {
+    "terrain": {
+      "surface_sampling_revision": 3,
+      "base_frequency": 0.006,
+      "base_amplitude": 10,
+      "octaves": 6,
+      "persistence": 0.5,
+      "lacunarity": 2.0,
+      "height_offset": 10.0,
+      "shaping": {
+        "continentalness_frequency": 0.0005,
+        "erosion_frequency": 0.0004,
+        "peaks_frequency": 0.0008,
+        "peaks_amplitude": 98,
+        "domain_warp_amplitude": 20,
+        "domain_warp_frequency": 0.0015,
+        "continental_spline": [
+          [
+            -1,
+            -30
+          ],
+          [
+            -0.1,
+            0
+          ],
+          [
+            0.2,
+            42
+          ],
+          [
+            0.45,
+            95
+          ],
+          [
+            1,
+            138
+          ]
+        ],
+        "erosion_spline": [
+          [
+            -1,
+            0.5
+          ],
+          [
+            0,
+            0.3
+          ],
+          [
+            1,
+            0.2
+          ]
+        ],
+        "peaks_spline": [
+          [
+            -1,
+            0
+          ],
+          [
+            0.1,
+            0.05
+          ],
+          [
+            0.45,
+            0.55
+          ],
+          [
+            1,
+            1
+          ]
+        ],
+        "ridge_amplitude": 105,
+        "ridge_frequency": 0.00075,
+        "ridge_width": 0.78,
+        "ridge_variation": 0.78,
+        "gorge_depth": 40,
+        "gorge_frequency": 0.00085,
+        "gorge_width": 0.52,
+        "gorge_variation": 0.6,
+        "crease_onset": -0.2
+      },
+      "island_mask_enabled": false,
+      "island_mask_frequency": 0.0004,
+      "hydro": {
+        "enabled": true,
+        "iterations": 9,
+        "cell_size_m": 8.0,
+        "talus_height": 2.8,
+        "thermal_rate": 0.3,
+        "solubility": 0.06,
+        "deposition": 0.15,
+        "sediment_capacity": 0.35,
+        "max_offset": 14.0
+      }
+    },
+    "biomes": {
+      "table": "common/atlas_biomes.json",
+      "temperature_frequency": 0.003,
+      "humidity_frequency": 0.004,
+      "relief_enabled": true,
+      "relief_strength": 0.2
+    },
+    "features": {
+      "caves_enabled": true,
+      "cave_frequency": 0.03,
+      "rivers_enabled": true,
+      "river_frequency": 0.0008,
+      "river_depth": 4.0,
+      "river_pv_min": -1.0,
+      "river_pv_max": -0.82,
+      "river_max_carve": 30.0,
+      "lakes_enabled": true,
+      "cliffs_enabled": false,
+      "structures_enabled": true,
+      "surface_breaks_enabled": true
+    },
+    "start": {
+      "landmark_in_sight": true,
+      "min_relief_m": 170
+    }
+  }
+}

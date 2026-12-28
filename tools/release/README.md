@@ -434,6 +434,12 @@ existing cheap startup mode resolves resources and exits without a window or
 simulation, so this gate uses archive inspection; extracted native startup
 qualification remains pending.
 
+With `--release` the validator also requires every file of each pack marked
+`"release": true` in `config/game-asset-packs.json` (today the `sounds` pack), so a
+release package without the recordings is refused. The release workflow passes it,
+together with `acquire.py --release` and `-DLUMINUMBRA_PACKAGE_RELEASE_PACKS=ON`; the
+other pipelines do not. Audio files are accepted only inside `game-assets/sounds/`.
+
 Use `--source-only` only to inspect a historical source-only release or a manual tag-push
 draft that lacks binaries; no workflow passes it. This explicit mode requires exactly the
 source archive, source SPDX file and `SHA256SUMS`, with the same source checksum,

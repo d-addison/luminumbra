@@ -385,8 +385,9 @@ class PackageTests(unittest.TestCase):
         self.assertIsNotNone(install)
         with tempfile.TemporaryDirectory() as temp:
             source, build, stage = (Path(temp) / name for name in ("source", "build", "stage"))
-            kept = self.SENTINELS + ("data/audio/sfx_main.bank.json", "data/audioX/keep.json",
-                                     "res/audioX/keep.json", "res/captures.json")
+            kept = (self.SENTINELS + validator.wildlife_model_paths() +
+                    ("data/audio/sfx_main.bank.json", "data/audioX/keep.json",
+                     "res/audioX/keep.json", "res/captures.json"))
             omitted = ("res/audio/private.bank", "captures/frame.json", "data/captures/frame.json")
             for name in kept + omitted:
                 destination = source / name
@@ -546,6 +547,123 @@ class PackageTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Unsupported game asset manifest", result.stderr)
 
+    def test_release_packages_must_carry_the_sounds_and_ordinary_ones_need_not(self):
+        root = Path(__file__).resolve().parents[2]
+        packs = json.loads((root / "config/game-asset-packs.json").read_text(encoding="utf-8"))["packs"]
+        # The default install leaves the sounds out; a release package may not.
+        self.assertIs(packs["sounds"]["required"], False)
+        self.assertIs(packs["sounds"]["release"], True)
+        sounds = {"pkg/" + packs["sounds"]["install_dir"] + "/" + item["path"]: b"fixture"
+                  for item in packs["sounds"]["files"]}
+        self.assertGreater(len(sounds), 100)
+        for suffix, extension in ((".tar.gz", ""), (".zip", ".exe")):
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / ("package" + suffix)
+                base = {"pkg/bin/luminumbra_client_app" + extension: b"fixture",
+                        **{"pkg/" + name: b"fixture" for name in self.SENTINELS},
+                        **self.asset_members()}
+                self.make_archive(path, base)
+                self.assertEqual(self.run_main(path)[0], 0)
+                rc, output = self.run_main("--release", path)
+                self.assertEqual(rc, 1, output)
+                self.assertEqual(output.count("missing or non-regular required package member"),
+                                 len(sounds))
+                complete = base | sounds
+                self.make_archive(path, complete)
+                self.assertEqual(self.run_main("--release", path)[0], 0)
+                self.assertEqual(self.run_main(path)[0], 0)
+                self.assert_plant_and_mesh_required(path, complete, packs["foliage-profiles"],
+                                                    "--release")
+                # One missing recording is enough to fail the release check.
+                missing = sorted(sounds)[len(sounds) // 2]
+                self.make_archive(path, base | {name: data for name, data in sounds.items()
+                                                if name != missing})
+                rc, output = self.run_main("--release", path)
+                self.assertEqual(rc, 1, output)
+                self.assertIn(missing, output)
+
+    def test_the_release_marker_must_be_a_boolean(self):
+        manifest = {"schema": "luminumbra.game.asset-packs.v1", "packs": {
+            "a": {"required": True, "install_dir": "game-assets/a", "files": [{"path": "a.bin"}]},
+            "b": {"required": False, "release": "yes", "install_dir": "game-assets/b",
+                  "files": [{"path": "b.bin"}]}}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "package.tar.gz"
+            self.make_archive(path, {"pkg/config/game-asset-packs.json": json.dumps(manifest).encode(),
+                                     "pkg/bin/luminumbra_client_app": b"fixture",
+                                     **{"pkg/" + name: b"fixture" for name in self.SENTINELS}})
+            rc, output = self.run_main("--release", path)
+            self.assertEqual(rc, 1, output)
+            self.assertIn("b must set release", output)
+
+    def test_cmake_ships_release_packs_only_when_asked(self):
+        root = Path(__file__).resolve().parents[2]
+        cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8")
+        verify = re.search(r"\nif\(ENABLE_BINARY_RELEASES\)\n  # Verify.*?\nendif\(\)", cmake, re.DOTALL)[0]
+        self.assertRegex(cmake, r'option\(LUMINUMBRA_PACKAGE_RELEASE_PACKS "[^"]+" OFF\)')
+
+        def pack(directory, release):
+            entry = {"required": release is None, "version": "1.0.0", "install_dir": directory,
+                     "files": [{"path": "a.bin", "size": 7,
+                                "sha256": hashlib.sha256(b"fixture").hexdigest()}]}
+            if release is not None:
+                entry["release"] = release
+            return entry
+
+        def configure(source, *options):
+            return subprocess.run(["cmake", "-S", str(source), "-B", str(source / "build"),
+                                   "-DENABLE_BINARY_RELEASES=ON", *options],
+                                  capture_output=True, text=True)
+
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp)
+            (source / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.20)\nproject(ReleasePacks LANGUAGES NONE)\n"
+                'option(LUMINUMBRA_PACKAGE_RELEASE_PACKS "x" OFF)\n' + verify + "\n",
+                encoding="utf-8")
+            (source / "config").mkdir()
+            (source / "game-assets/core").mkdir(parents=True)
+            (source / "game-assets/core/a.bin").write_bytes(b"fixture")
+
+            def write(extra):
+                manifest = {"schema": "luminumbra.game.asset-packs.v1",
+                            "packs": {"core": pack("game-assets/core", None), **extra}}
+                (source / "config/game-asset-packs.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            # The release pack is absent from disk: ordinary builds do not look for it.
+            write({"extra": dict(pack("game-assets/extra", True), required=False)})
+            result = configure(source)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            result = configure(source, "-DLUMINUMBRA_PACKAGE_RELEASE_PACKS=ON")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Missing game asset: game-assets/extra/a.bin", result.stdout + result.stderr)
+            # A pack that is neither required nor marked release stays out of every package.
+            write({"extra": dict(pack("game-assets/extra", False), required=False)})
+            self.assertEqual(configure(source, "-DLUMINUMBRA_PACKAGE_RELEASE_PACKS=ON").returncode, 0)
+            write({"extra": dict(pack("game-assets/extra", "yes"), required=False)})
+            result = configure(source)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("must set release to true or false", result.stdout + result.stderr)
+            (source / "game-assets/extra").mkdir()
+            (source / "game-assets/extra/a.bin").write_bytes(b"fixture")
+            write({"extra": dict(pack("game-assets/extra", True), required=False)})
+            self.assertEqual(configure(source, "-DLUMINUMBRA_PACKAGE_RELEASE_PACKS=ON").returncode, 0)
+
+    def test_only_the_release_workflow_packs_the_release_packs(self):
+        root = Path(__file__).resolve().parents[2]
+        workflows = root / ".github/workflows"
+        release = (workflows / "release.yml").read_text(encoding="utf-8")
+        for platform in ("linux", "windows"):
+            job = re.search(r"\n  binary-" + platform + r":\n(.*?)(?=\n  [a-z][\w-]*:|\Z)",
+                            release, re.DOTALL)[1]
+            self.assertRegex(job, r"tools/assets/acquire\.py --release\b")
+            self.assertIn("-DLUMINUMBRA_PACKAGE_RELEASE_PACKS=ON", job)
+            self.assertRegex(job, r"tools/release/validate_package\.py --release ")
+        for name in ("ci.yml", "windows-build.yml", "native-smoke.yml", "release-records.yml"):
+            text = (workflows / name).read_text(encoding="utf-8")
+            self.assertNotIn("--release", text.replace("--release-", ""), name)
+            self.assertNotIn("LUMINUMBRA_PACKAGE_RELEASE_PACKS", text, name)
+
     def test_pipeline_registers_and_runs_archive_validation_for_both_platforms(self):
         root = Path(__file__).resolve().parents[2]
         workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -585,6 +703,67 @@ class PackageTests(unittest.TestCase):
                          r'COMMAND "\$\{Python3_EXECUTABLE\}" -I -B '
                          r"\$\{CMAKE_SOURCE_DIR\}/tools/release/test_validate_package.py\)")
 
+    def assert_plant_and_mesh_required(self, path, members, foliage, *flags):
+        species = "pkg/" + foliage["install_dir"] + "/data/common/foliage/species/"
+        for missing in ("pkg/data/models/creatures/grovestrider/grovestrider.lmesh",
+                        species + "oak.json", species + "wheat.json"):
+            with self.subTest(archive=path.name, flags=flags, missing=missing):
+                incomplete = members.copy()
+                del incomplete[missing]
+                self.make_archive(path, incomplete)
+                rc, output = self.run_main(*flags, path)
+                self.assertEqual(rc, 1, output)
+                self.assertIn(missing + ": missing or non-regular required package member", output)
+
+    def test_packaged_file_list_carries_six_plants_and_animal_meshes(self):
+        root = Path(__file__).resolve().parents[2]
+        cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8")
+        install = re.search(r"  install\(DIRECTORY data res worlds\b.*?\)\n", cmake, re.DOTALL)
+        self.assertIsNotNone(install)
+        excludes = [re.compile(pattern)
+                    for pattern in re.findall(r'REGEX "([^"]+)" EXCLUDE', install[0])]
+        self.assertTrue(excludes)
+
+        manifest_bytes = (root / "config/game-asset-packs.json").read_bytes()
+        manifest = json.loads(manifest_bytes)
+        foliage = manifest["packs"]["foliage-profiles"]
+        self.assertIs(foliage["required"], True)
+        plant_files = {foliage["install_dir"] + "/" + item["path"] for item in foliage["files"]}
+        expected_plants = {
+            foliage["install_dir"] + "/data/common/foliage/scatter_set.json",
+            *(f"{foliage['install_dir']}/data/common/foliage/species/{name}.json"
+              for name in ("frostberry", "maize", "moonpetal", "oak", "sungourd", "wheat")),
+        }
+        self.assertEqual(plant_files, expected_plants)
+
+        data_manifest = (root / "cmake/runtime_data_manifest.cmake").read_text(encoding="utf-8")
+        wildlife_files = set(validator.wildlife_model_paths())
+        self.assertIn("data/models/creatures/grovestrider/grovestrider.lmesh", wildlife_files)
+        for relative in sorted(wildlife_files):
+            self.assertTrue((root / relative).is_file(), relative)
+            self.assertIn(f'"{relative.removeprefix("data/")}"', data_manifest)
+            # CMake's DIRECTORY REGEX matches against the full source path.
+            full = "/" + relative
+            self.assertFalse(any(rule.search(full) for rule in excludes),
+                             f"{relative} excluded by CMake install rule")
+
+        packaged = {
+            "pkg/config/game-asset-packs.json": manifest_bytes,
+            "pkg/tools/assets/acquire.py": b"fixture",
+            **{"pkg/" + name: b"fixture" for name in self.SENTINELS},
+            **{"pkg/" + name: b"fixture" for name in plant_files},
+            **{"pkg/" + name: b"fixture" for name in wildlife_files},
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            for suffix, extension in ((".tar.gz", ""), (".zip", ".exe")):
+                path = Path(temp) / ("package" + suffix)
+                members = packaged | {"pkg/bin/luminumbra_client_app" + extension: b"fixture",
+                                      "pkg/bin/luminumbra_server_app" + extension: b"fixture"}
+                self.make_archive(path, members)
+                rc, output = self.run_main(path)
+                self.assertEqual(rc, 0, output)
+                self.assert_plant_and_mesh_required(path, members, foliage)
+
     def test_empty_source_and_truncated_archives(self):
         with tempfile.TemporaryDirectory() as temp:
             for suffix in (".tar.gz", ".zip"):
@@ -611,6 +790,24 @@ class PackageTests(unittest.TestCase):
             for spelling in (name, name.upper(), name.replace("/", "\\"), name.upper().replace("/", "\\")):
                 with self.subTest(name=spelling):
                     self.assertTrue(validator.is_forbidden(spelling))
+
+    def test_recordings_are_allowed_inside_the_sounds_pack_only(self):
+        for name in ("game-assets/sounds/1.0.0/clips/body/breath_01.flac",
+                     "pkg/game-assets/sounds/1.0.0/clips/fire.mp3",
+                     "pkg\\game-assets\\sounds\\1.0.0\\clips\\fire.mp3",
+                     "PKG/Game-Assets/Sounds/2.1.0/a/b.wav"):
+            self.assertFalse(validator.is_forbidden(name), name)
+        for name in ("pkg/game-assets/sounds/1.0.0/clips/fire.wav/../../../../x/y.wav",
+                     "pkg/game-assets/other/1.0.0/fire.flac",
+                     "pkg/game-assets/sounds-extra/1.0.0/fire.flac",
+                     "pkg/game-assets/sounds/fire.flac",
+                     "pkg/data/sounds/1.0.0/fire.flac",
+                     "a/b/game-assets/sounds/1.0.0/fire.flac",
+                     "pkg/res/sounds/fire.ogg",
+                     "pkg/game-assets/sounds/1.0.0/res/audio/fire.flac",
+                     "pkg/game-assets/sounds/1.0.0/assets/audio/fire.mp3",
+                     "pkg/game-assets/sounds/1.0.0/references/x.txt"):
+            self.assertTrue(validator.is_forbidden(name), name)
 
     def test_allowed_lookalikes_and_shader_reference_fixtures(self):
         for name in ("pkg/test/rendering/shader_scenes/references/material.ppm",

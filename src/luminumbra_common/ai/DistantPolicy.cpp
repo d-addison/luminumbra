@@ -1,6 +1,7 @@
 #include "DistantPolicy.h"
 
 #include "DistantContentLimits.h"
+#include "LifeStage.h"
 #include "core/CaptureContentPaths.h"
 #include "core/JsonCompare.h"
 #include "foliage/SpeciesId.h"
@@ -82,10 +83,14 @@ void ValidateSpecies(const Json& value) {
           "predator",
           "nocturnal",
           "rarity",
+          "health",
           "base_color",
           "biomes",
           "brain",
-          "genome_ranges"});
+          "genome_ranges",
+          "growth",
+          "flight",
+          "attack"});
     Require(!value.contains("schema") || value.at("schema") == "luminumbra.creature.species.v1",
             "Unknown creature species schema");
     const auto name = [](const Json& text) {
@@ -100,6 +105,8 @@ void ValidateSpecies(const Json& value) {
         Require(!value.contains(key) || value.at(key).is_boolean(), "Invalid species flag");
     if (value.contains("rarity"))
         Number(value.at("rarity"), 0, 1);
+    if (value.contains("health"))
+        Number(value.at("health"), 1, kMaxCreatureHealthPoints);
     if (value.contains("base_color")) {
         const auto& color = value.at("base_color");
         Require(color.is_array() && color.size() == 3, "Invalid species color");
@@ -129,6 +136,32 @@ void ValidateSpecies(const Json& value) {
               "flee_logistic_c"});
         for (const auto& weight : brain)
             Number(weight, -limit, limit);
+    }
+    if (value.contains("growth")) {
+        GrowthProfile profile;
+        Require(ParseGrowth(value.at("growth"), profile), "Invalid creature growth");
+    }
+    if (value.contains("flight")) {
+        // Names and finiteness only: CreatureSpeciesRegistry owns the exact ranges and
+        // cross-checks.
+        const auto& flight = value.at("flight");
+        Keys(flight,
+             {"cruise_speed_mps",  "flee_speed_mps",     "climb_rate_mps",     "descent_rate_mps",
+              "turn_rate_deg_s",   "max_bank_deg",       "max_pitch_deg",      "cruise_agl_m",
+              "min_clearance_m",   "max_agl_m",          "lookahead_s",        "circle_radius_m",
+              "flight_seconds",    "recover_seconds",    "min_takeoff_energy", "min_flee_energy",
+              "land_energy",       "max_landing_slope",  "water_margin_m",     "landing_search_m",
+              "max_precipitation", "ground_urge_seconds"});
+        for (const auto& item : flight)
+            Number(item, 0, 3600);
+    }
+    if (value.contains("attack")) {
+        // The species registry checks the names and the range of each field.
+        const auto& attack = value.at("attack");
+        Require(attack.is_object(), "Invalid creature attack");
+        for (const auto& item : attack)
+            if (!item.is_string())
+                Number(item, 0, 1'000'000);
     }
     if (value.contains("genome_ranges")) {
         const auto& genes = value.at("genome_ranges");
@@ -197,6 +230,93 @@ bool DistantPolicy::TryAdd(DistantPopulation& counts,
     return true;
 }
 
+bool DistantPolicy::RoomToBreed(const DistantPopulation& counts,
+                                const RegionHerds& herds,
+                                std::uint16_t species,
+                                std::int32_t x,
+                                std::int32_t z) const {
+    if (!m_founders)
+        return true;
+    const auto founded =
+        static_cast<std::size_t>(std::count(m_founders->begin(), m_founders->end(), species));
+    if (founded == 0)
+        return true;
+    const auto living = [](const auto& map, const auto& key) {
+        const auto found = map.find(key);
+        return found == map.end() ? std::size_t{0} : found->second;
+    };
+    if (living(herds, std::tuple{x, z, species}) > founded)
+        return false;
+    const bool rare = living(counts.species, species) < 2 * founded;
+    return rare || living(counts.regions, std::pair{x, z}) <
+                       std::max<std::size_t>(m_founders->size() / 3, 2);
+}
+
+SquareKey DistantPolicy::SquareAt(std::int64_t x_mm, std::int64_t z_mm) {
+    const auto square = [](std::int64_t mm) {
+        const auto quotient = mm / WildlifeBounds::kSquareMm;
+        return quotient - (mm % WildlifeBounds::kSquareMm < 0 ? 1 : 0);
+    };
+    return {square(x_mm), square(z_mm)};
+}
+
+bool DistantPolicy::SquareOpen(const DistantPopulation& counts,
+                               SquareKey square,
+                               bool predator) const {
+    if (!m_bounds)
+        return true;
+    const auto found = counts.squares.find(square);
+    const auto load = found == counts.squares.end() ? SquareLoad{} : found->second;
+    return load.animals < m_bounds->animals_per_square &&
+           (!predator || load.predators < m_bounds->predators_per_square);
+}
+
+void DistantPolicy::Arrive(DistantPopulation& counts, SquareKey square, bool predator) const {
+    if (!m_bounds)
+        return;
+    auto& load = counts.squares[square];
+    ++load.animals;
+    load.predators += predator ? 1 : 0;
+}
+
+void DistantPolicy::Leave(DistantPopulation& counts, SquareKey square, bool predator) const {
+    if (!m_bounds)
+        return;
+    auto& load = counts.squares.at(square);
+    --load.animals;
+    load.predators -= predator ? 1 : 0;
+}
+
+bool DistantPolicy::TryAddAnimal(DistantPopulation& counts,
+                                 std::uint16_t species,
+                                 std::int32_t x,
+                                 std::int32_t z,
+                                 SquareKey square,
+                                 bool predator,
+                                 bool living) const {
+    if (living && !SquareOpen(counts, square, predator))
+        return false;
+    if (!TryAdd(counts, species, x, z))
+        return false;
+    if (living)
+        Arrive(counts, square, predator);
+    return true;
+}
+
+bool DistantPolicy::TryAddExisting(DistantPopulation& counts,
+                                   std::uint16_t species,
+                                   std::int32_t x,
+                                   std::int32_t z,
+                                   SquareKey square,
+                                   bool predator,
+                                   bool living) const {
+    if (!TryAdd(counts, species, x, z))
+        return false;
+    if (living)
+        Arrive(counts, square, predator);
+    return true;
+}
+
 Json DistantPolicy::Document() const {
     Json rows = Json::object();
     for (const auto& [id, entry] : m_entries) {
@@ -219,6 +339,17 @@ Json DistantPolicy::Document() const {
         founders = Json::array();
         for (const auto species : *m_founders)
             founders.push_back(m_entries.at(species).name);
+    }
+    if (m_bounds) {
+        auto& bounds = document["population"]["bounds"];
+        bounds = {{"player_distance_m", m_bounds->player_distance_m},
+                  {"predator_distance_m", m_bounds->predator_distance_m},
+                  {"animals_per_square", m_bounds->animals_per_square},
+                  {"predators_per_square", m_bounds->predators_per_square},
+                  {"active_near_player", m_bounds->active_near_player},
+                  {"generalists", Json::array()}};
+        for (const auto species : m_bounds->generalists)
+            bounds["generalists"].push_back(m_entries.at(species).name);
     }
     // Preserve the canonical bytes of policies without plant overrides.
     for (const auto& [id, entry] : m_plants) {
@@ -269,7 +400,7 @@ DistantPolicy DistantPolicy::Resolve(const Json* document,
             }
         }
         const auto& limits = document->at("population");
-        Keys(limits, {"max_creatures", "max_per_species", "max_per_region", "founders"});
+        Keys(limits, {"max_creatures", "max_per_species", "max_per_region", "founders", "bounds"});
         const auto total = Integer(limits.at("max_creatures"), kMaxCreatures, 1);
         candidate.m_limits = {total,
                               Integer(limits.at("max_per_species"), total, 1),
@@ -286,6 +417,32 @@ DistantPolicy DistantPolicy::Resolve(const Json* document,
                             candidate.TryAdd(empty_region, found->second, 0, 0),
                         "Unknown, excluded or over-limit regional founder");
                 founders.push_back(found->second);
+            }
+        }
+        if (limits.contains("bounds")) {
+            const auto& row = limits.at("bounds");
+            Keys(row,
+                 {"player_distance_m",
+                  "predator_distance_m",
+                  "animals_per_square",
+                  "predators_per_square",
+                  "active_near_player",
+                  "generalists"});
+            const auto animals = Integer(row.at("animals_per_square"), total, 1);
+            auto& bounds = candidate.m_bounds.emplace(
+                WildlifeBounds{Integer(row.at("player_distance_m"), 256),
+                               Integer(row.at("predator_distance_m"), 256),
+                               animals,
+                               Integer(row.at("predators_per_square"), animals),
+                               Integer(row.at("active_near_player"), total, 1),
+                               {}});
+            const auto& names = row.at("generalists");
+            Require(names.is_array() && names.size() <= kMaxSpecies, "Invalid generalist list");
+            for (const auto& name : names) {
+                const auto found = species.find(name.get<std::string>());
+                Require(found != species.end() && candidate.Find(found->second) &&
+                            bounds.generalists.insert(found->second).second,
+                        "Unknown, excluded or repeated generalist");
             }
         }
         candidate.m_authored = true;
@@ -336,24 +493,26 @@ DistantPolicy::LoadSessionPreset(const nlohmann::json& source,
                                  const std::stop_token& stop,
                                  const Luminumbra::world::WorldgenContentRoots& roots) {
     using namespace Luminumbra;
-    if (!active_regions) {
-        policy.reset();
-        return world::LoadTerrainPresetFromJson(source,
-                                                data_root,
-                                                roots,
-                                                "<memory>",
-                                                World::ReadWorldgenSymlinkStatus,
-                                                World::ReadWorldgenFile,
-                                                stop);
-    }
-
-    const auto common = data_root / "common";
-    // The loader reports normalized folders; a trailing separator names the same one.
+    // The loader reports normalized folders. A trailing separator names the same one.
     auto species_folder = Filesystem::LexicallyNormalPath(Filesystem::PathFromUtf8(roots.species));
     if (!species_folder.empty() && !species_folder.has_filename())
         species_folder = species_folder.parent_path();
     const auto species_root = Filesystem::GenericUtf8PathString(species_folder);
     const auto species_dir = data_root / species_folder;
+    if (!active_regions) {
+        policy.reset();
+        // Syntax errors can hide a mandatory behaviour before the species parser
+        // even sees its key. Reject ambiguous files when opening a session. The
+        // standalone preset inspector can still report skipped definitions.
+        const auto read = [&](const fs::path& path, std::string& bytes) {
+            return World::ReadWorldgenFile(path, bytes) &&
+                   (path.parent_path() != species_dir || Json::accept(bytes));
+        };
+        return world::LoadTerrainPresetFromJson(
+            source, data_root, roots, "<memory>", World::ReadWorldgenSymlinkStatus, read, stop);
+    }
+
+    const auto common = data_root / "common";
     const auto& inputs = Filesystem::capture_content_paths();
     std::size_t remaining = kMaxInventoryBytes;
     std::size_t count = 0;

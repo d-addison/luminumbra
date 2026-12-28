@@ -255,6 +255,13 @@ TEST_F(AtlasCaveDressing, RoofEditRetiresBothBedsHumAndLightAndRejectsStaleCompl
     Fit();
     const auto pending = presentation.fitted;
     ASSERT_TRUE(Frame());
+    ASSERT_EQ(presentation.motes.size(), 1u);
+    const auto mote = presentation.motes.front();
+    EXPECT_EQ(mote.source, render::EffectSource::CaveDressing);
+    EXPECT_NEAR(glm::distance(mote.position, anchor), 0, .001);
+    ASSERT_TRUE(Frame(1));
+    ASSERT_EQ(presentation.motes.size(), 1u);
+    EXPECT_TRUE(mote.same_place(presentation.motes.front()));
     ASSERT_EQ(lights.size(), 1u);
     EXPECT_NEAR(glm::distance(lights.front().light.position, anchor), 0, .001);
     EXPECT_EQ(mixer.live.size(), 2u);
@@ -265,6 +272,7 @@ TEST_F(AtlasCaveDressing, RoofEditRetiresBothBedsHumAndLightAndRejectsStaleCompl
     ASSERT_GT(world->EditTerrainVoxel(anchor, 2.f, false, nullptr), 0);
     ASSERT_TRUE(render::TerrainRemovesAnchor(*world, anchor));
     EXPECT_FALSE(Frame());
+    EXPECT_TRUE(presentation.motes.empty());
     EXPECT_TRUE(lights.empty());
     EXPECT_TRUE(mixer.live.empty());
     EXPECT_TRUE(mixer.hum.empty());

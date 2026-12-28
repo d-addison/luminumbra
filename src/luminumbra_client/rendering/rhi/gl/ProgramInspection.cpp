@@ -1,15 +1,30 @@
 #include "../ProgramInspection.h"
+#include "../GraphicsDevice.h"
+#include "../PassResources.h"
+#include "../Program.h"
 #include "../ReadPixels.h"
 #include "LegacyResources.h"
 #include "core/Log.h"
 
+#include <algorithm>
 #include <concepts>
 #include <glad/glad.h>
+#include <glm/gtc/type_ptr.hpp>
 
 namespace Luminumbra::Rendering::Rhi {
 
 std::vector<InspectedUniform> inspect_uniforms(ProgramHandle program) {
     std::vector<InspectedUniform> uniforms;
+    if (const auto* receiver = current_device().uniforms()) {
+        for (const auto& read : receiver->read_uniforms(program))
+            std::visit(
+                [&]<typename T>(const T& value) {
+                    if constexpr (!std::same_as<T, glm::mat4>)
+                        uniforms.push_back(InspectedUniform(program, read.name.c_str(), value));
+                },
+                read.value);
+        return uniforms;
+    }
     const GLuint native = Gl::program_name(program);
     if (!native)
         return uniforms;
@@ -65,6 +80,15 @@ std::vector<InspectedUniform> inspect_uniforms(ProgramHandle program) {
 }
 
 bool InspectedUniform::edit(const UniformValue& replacement) const {
+    if (auto* receiver = current_device().uniforms()) {
+        if (m_value.index() != replacement.index())
+            return false;
+        const auto known = receiver->read_uniforms(m_program);
+        if (std::ranges::find(known, m_name, &UniformRead::name) == known.end())
+            return false;
+        std::visit([&](const auto& value) { set_uniform(m_program, m_name, value); }, replacement);
+        return true;
+    }
     const GLuint native = Gl::program_name(m_program);
     if (!native || m_value.index() != replacement.index())
         return false;
@@ -90,6 +114,23 @@ bool InspectedUniform::edit(const UniformValue& replacement) const {
 }
 
 bool inspect_constant(ProgramHandle program, const char* name, std::span<float> output) {
+    if (const auto* receiver = current_device().uniforms()) {
+        const auto known = receiver->read_uniforms(program);
+        const auto found = std::ranges::find(known, name ? name : "", &UniformRead::name);
+        if (found == known.end())
+            return false;
+        const auto copy = [&](const float* from, std::size_t count) {
+            if (output.size() != count)
+                return false;
+            std::copy_n(from, count, output.begin());
+            return true;
+        };
+        if (const auto* vector = std::get_if<glm::vec3>(&found->value))
+            return copy(glm::value_ptr(*vector), 3);
+        if (const auto* matrix = std::get_if<glm::mat4>(&found->value))
+            return copy(glm::value_ptr(*matrix), 16);
+        return false;
+    }
     const auto native = Gl::program_name(program);
     if (!native || !name || (output.size() != 3 && output.size() != 16))
         return false;
@@ -109,6 +150,9 @@ bool inspect_constant(ProgramHandle program, const char* name, std::span<float> 
 }
 
 bool read_photo_pixels(Extent extent, std::span<unsigned char> destination) {
+    if (without_opengl())
+        return read_pixels(
+            WindowBackBuffer{extent}, {0, 0, extent}, PixelFormat::RGB8, destination);
     unsigned stale_errors = 0;
     for (unsigned query = 0; query < 8; ++query) {
         if (glGetError() == GL_NO_ERROR)

@@ -1,0 +1,97 @@
+{
+  "schema": "luminumbra.vignette.v1",
+  "kit_id": "atlas",
+  "id": "stone_ring",
+  "slots": [
+    {
+      "id": "ring_0",
+      "pool": "ring",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [2.4, 0, 0.0],
+      "position_jitter": [0.2, 0, 0.2],
+      "yaw_jitter": 180,
+      "probability": 0.92
+    },
+    {
+      "id": "ring_1",
+      "pool": "ring",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [1.7, 0, 1.7],
+      "position_jitter": [0.2, 0, 0.2],
+      "yaw_jitter": 180,
+      "probability": 0.92
+    },
+    {
+      "id": "ring_2",
+      "pool": "ring",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [0.0, 0, 2.4],
+      "position_jitter": [0.2, 0, 0.2],
+      "yaw_jitter": 180,
+      "probability": 0.92
+    },
+    {
+      "id": "ring_3",
+      "pool": "ring",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [-1.7, 0, 1.7],
+      "position_jitter": [0.2, 0, 0.2],
+      "yaw_jitter": 180,
+      "probability": 0.92
+    },
+    {
+      "id": "ring_4",
+      "pool": "ring",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [-2.4, 0, 0.0],
+      "position_jitter": [0.2, 0, 0.2],
+      "yaw_jitter": 180,
+      "probability": 0.92
+    },
+    {
+      "id": "ring_5",
+      "pool": "ring",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [-1.7, 0, -1.7],
+      "position_jitter": [0.2, 0, 0.2],
+      "yaw_jitter": 180,
+      "probability": 0.92
+    },
+    {
+      "id": "ring_6",
+      "pool": "ring",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [-0.0, 0, -2.4],
+      "position_jitter": [0.2, 0, 0.2],
+      "yaw_jitter": 180,
+      "probability": 0.92
+    },
+    {
+      "id": "ring_7",
+      "pool": "ring",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [1.7, 0, -1.7],
+      "position_jitter": [0.2, 0, 0.2],
+      "yaw_jitter": 180,
+      "probability": 0.92
+    },
+    {
+      "id": "outside",
+      "pool": "shrub",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [3.6, 0, 1.2],
+      "position_jitter": [0.8, 0, 0.8],
+      "yaw_jitter": 180,
+      "probability": 0.6
+    }
+  ]
+}

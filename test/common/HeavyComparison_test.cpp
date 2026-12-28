@@ -99,11 +99,12 @@ void ExpectFieldArityMatchesTable(const HeavyHashes& hashes, std::size_t table_r
                                   wind,
                                   weather,
                                   aether,
-                                  aether_state] = hashes.sub;
+                                  aether_state,
+                                  contributors] = hashes.sub;
     [[maybe_unused]] const auto& [regions, creatures, items, pages] = hashes.regional;
     constexpr std::size_t kTopLevelFields = 14;
     constexpr std::size_t kRegionalFields = 4;
-    constexpr std::size_t kSubFields = 8;
+    constexpr std::size_t kSubFields = 9;
     // Both sub and regional are containers, with one table row per leaf. saved_entities has no
     // row: only SavedStateEqual reads it, and its own test covers it.
     EXPECT_EQ(table_rows, kTopLevelFields - 3 + kSubFields + kRegionalFields);
@@ -117,7 +118,7 @@ TEST(HeavyComparison, TableCoversEveryHashField) {
         "active_regions", "clock",   "ledger",       "field_pages",    "wind",
         "weather",        "aether",  "aether_state", "mesh",           "scents",
         "scent_grid",     "regions", "creatures",    "items",          "pages",
-        "ecology",        "plants",  "world_hash"};
+        "ecology",        "plants",  "world_hash",   "contributors"};
     std::set<std::string> names;
     for (const auto& row : table) {
         names.insert(row.name);
@@ -204,8 +205,14 @@ TEST(HeavyComparison, InactiveRegionsStillComparesAlwaysRows) {
 }
 
 TEST(HeavyComparison, RegionalCompositeAndNamedSlotsGateBothDirections) {
-    for (const auto* name :
-         {"world_hash", "regions", "creatures", "items", "pages", "ecology", "plants"}) {
+    for (const auto* name : {"world_hash",
+                             "contributors",
+                             "regions",
+                             "creatures",
+                             "items",
+                             "pages",
+                             "ecology",
+                             "plants"}) {
         SCOPED_TRACE(name);
         const auto* row = FindRow(HeavySubsystemTable(), name);
         EXPECT_NE(row, nullptr);
@@ -676,12 +683,19 @@ TEST(HeavyComparison, EveryDurableGroundObjectFieldMutatesAndCompares) {
                                   active_age,
                                   despawn_after,
                                   payload,
-                                  flags] = object;
+                                  flags,
+                                  state] = object;
+    [[maybe_unused]] const auto& [condition, made_tick, tool_serial, cell] = state;
+    [[maybe_unused]] const auto& [cell_serial,
+                                  cell_charge,
+                                  cell_progress,
+                                  cell_damaged,
+                                  cell_last_turn_plus_one] = cell;
     struct Mutation {
         const char* field;
         void (*mutate)(GroundObject&);
     };
-    const std::array<Mutation, 10> mutations{{
+    const auto mutations = std::to_array<Mutation>({
         {"id",
          [](GroundObject& o) {
              ++o.id;
@@ -722,10 +736,48 @@ TEST(HeavyComparison, EveryDurableGroundObjectFieldMutatesAndCompares) {
          [](GroundObject& o) {
              o.flags = 0;
          }},
-    }};
+        {"condition",
+         [](GroundObject& o) {
+             o.state.condition = 37;
+         }},
+        {"made_tick",
+         [](GroundObject& o) {
+             o.state.made_tick = 9;
+         }},
+        {"tool_serial",
+         [](GroundObject& o) {
+             o.state.tool_serial = 11;
+         }},
+        {"cell_serial",
+         [](GroundObject& o) {
+             o.state.cell.serial = 13;
+         }},
+    });
+    const auto cell_mutations = std::to_array<Mutation>({
+        {"cell_charge",
+         [](GroundObject& o) {
+             o.state.cell.charge = 4;
+         }},
+        {"cell_progress",
+         [](GroundObject& o) {
+             o.state.cell.progress = 7;
+         }},
+        {"cell_damaged",
+         [](GroundObject& o) {
+             o.state.cell.damaged = 1;
+         }},
+        {"cell_last_turn_plus_one",
+         [](GroundObject& o) {
+             o.state.cell.last_turn_plus_one = 5;
+         }},
+    });
     // Pure store fixtures: no world boot, terrain generation, persistence IO or resim ticks.
     GroundObjectStore original;
     ASSERT_TRUE(original.insert(object));
+    GroundObject with_cell = object;
+    with_cell.state.cell.serial = 13;
+    GroundObjectStore cell_original;
+    ASSERT_TRUE(cell_original.insert(with_cell));
     for (bool active_regions : {false, true}) {
         SCOPED_TRACE(active_regions);
         HeavyHashes base = MakeBase(active_regions);
@@ -745,6 +797,23 @@ TEST(HeavyComparison, EveryDurableGroundObjectFieldMutatesAndCompares) {
             EXPECT_FALSE(AuthoritativeStateEqual(base, mutated));
             EXPECT_FALSE(AuthoritativeStateEqual(mutated, base));
             EXPECT_EQ(GroundObjectDifference(base, mutated),
+                      std::string("ground_objects[id=7].") + mutation.field);
+        }
+        HeavyHashes cell_base = MakeBase(active_regions);
+        cell_base.ground_objects = CaptureGroundObjects(cell_original);
+        for (const auto& mutation : cell_mutations) {
+            SCOPED_TRACE(mutation.field);
+            GroundObject changed = with_cell;
+            mutation.mutate(changed);
+            GroundObjectStore other;
+            ASSERT_TRUE(other.insert(changed));
+            HeavyHashes mutated = cell_base;
+            mutated.ground_objects = CaptureGroundObjects(other);
+            EXPECT_EQ(cell_base.ledger_bytes, mutated.ledger_bytes);
+            EXPECT_EQ(cell_base.world_hash, mutated.world_hash);
+            EXPECT_FALSE(AuthoritativeStateEqual(cell_base, mutated));
+            EXPECT_FALSE(AuthoritativeStateEqual(mutated, cell_base));
+            EXPECT_EQ(GroundObjectDifference(cell_base, mutated),
                       std::string("ground_objects[id=7].") + mutation.field);
         }
     }

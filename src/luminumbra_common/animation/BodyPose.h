@@ -115,12 +115,14 @@ struct BodyLayerCounts {
 // NlerpRotation; additive rotations apply the normalized reference-relative delta in joint
 // space. Refuses, leaving out untouched, more than kMaxBodyPoseLayers layers, an override after
 // an additive, a missing pose or reference, mismatched joint counts, a mask of the wrong size and
-// any non-finite input.
+// any non-finite input. Optional scratch is a separate reusable pose whose storage
+// is exchanged with out on success. It must not alias an input or out.
 bool EvaluateBodyLayers(const Pose& base,
                         std::span<const BodyPoseLayer> layers,
                         Pose& out,
                         BodyLayerCounts* counts = nullptr,
-                        std::string* error = nullptr);
+                        std::string* error = nullptr,
+                        Pose* scratch = nullptr);
 
 // One joint receiving part of a role's twist.
 struct BodyTwistShare {

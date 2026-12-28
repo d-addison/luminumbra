@@ -16,6 +16,7 @@
 #include "luminumbra_common/systems/PlantGrowthSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/SceneSolids.h"
 #include "rendering/Mesh.h"
 #include "rendering/RenderPipeline.h"
 
@@ -325,62 +326,34 @@ BuildGroundCoverMesh(const glm::vec3& lo, const glm::vec3& hi, bool farthest) {
 
 } // namespace
 
-constexpr int kRockPaletteSize = 8;
+constexpr int kRockPaletteSize = static_cast<int>(Luminumbra::World::kBoulderKinds);
 void BuildProcgenRockPalette(ProcgenPlantState& state, Luminumbra::Rendering::RenderPipeline& rp) {
     if (state.rockPaletteCount > 0)
         return;
     using V = Luminumbra::Rendering::Vertex;
-    const float t = 1.6180339887f;
-    const glm::vec3 ico[12] = {{-1, t, 0},
-                               {1, t, 0},
-                               {-1, -t, 0},
-                               {1, -t, 0},
-                               {0, -1, t},
-                               {0, 1, t},
-                               {0, -1, -t},
-                               {0, 1, -t},
-                               {t, 0, -1},
-                               {t, 0, 1},
-                               {-t, 0, -1},
-                               {-t, 0, 1}};
     const int faces[20][3] = {{0, 11, 5}, {0, 5, 1},  {0, 1, 7},   {0, 7, 10}, {0, 10, 11},
                               {1, 5, 9},  {5, 11, 4}, {11, 10, 2}, {10, 7, 6}, {7, 1, 8},
                               {3, 9, 4},  {3, 4, 2},  {3, 2, 6},   {3, 6, 8},  {3, 8, 9},
                               {4, 9, 5},  {2, 4, 11}, {6, 2, 10},  {8, 6, 7},  {9, 8, 1}};
-    auto h01 = [](int a, int b) {
-        // Unsigned arithmetic throughout: `a * 73856093` as signed int overflows
-        // (a can exceed 29 here) which is UB the -O3/LTO release build miscompiles
-        // (debug wraps, release does not) — the root cause of a release-only hang
-        // (degenerate face -> NaN normal -> stall). Unsigned wraps deterministically.
-        std::uint32_t ua = static_cast<std::uint32_t>(static_cast<std::int64_t>(a)) * 73856093u;
-        std::uint32_t ub = static_cast<std::uint32_t>(static_cast<std::int64_t>(b)) * 19349663u;
-        std::uint64_t z = static_cast<std::uint64_t>(ua ^ ub) + 0x9E3779B97F4A7C15ull;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        z = z ^ (z >> 31);
-        return static_cast<float>((z >> 11) * (1.0 / 9007199254740992.0));
-    };
     // LOD1/LOD2 use eight-face octahedra; LOD3 uses a four-face tetrahedron.
     // All coarse hulls share the deformed boulder's footprint and height bounds.
     int built = 0;
     for (int p = 0; p < kRockPaletteSize; ++p) {
-        const glm::vec3 baseScale(
-            0.7f + 0.7f * h01(p, 1), 0.45f + 0.7f * h01(p, 2), 0.7f + 0.7f * h01(p, 3));
-        glm::vec3 dv[12];
-        glm::vec3 lo(1.0e9f), hi(-1.0e9f);
-        for (int i = 0; i < 12; ++i) {
-            const glm::vec3 n = glm::normalize(ico[i]);
-            const float r = 0.72f + 0.55f * h01(p * 13 + i, 7); // radial roughness
-            dv[i] = n * r * baseScale;
-            lo = glm::min(lo, dv[i]);
-            hi = glm::max(hi, dv[i]);
+        // The solid boulder has the same corners.
+        const auto dv = Luminumbra::World::BoulderPoints(static_cast<std::size_t>(p));
+        glm::vec3 lo = dv.front(), hi = lo;
+        for (const auto& corner : dv) {
+            lo = glm::min(lo, corner);
+            hi = glm::max(hi, corner);
         }
         std::vector<V> verts;
         std::vector<std::uint32_t> idx;
         verts.reserve(60);
         idx.reserve(60);
-        for (int f = 0; f < 20; ++f) {
-            const glm::vec3 a = dv[faces[f][0]], b = dv[faces[f][1]], c = dv[faces[f][2]];
+        for (const auto& face : faces) {
+            const glm::vec3 a = dv[static_cast<std::size_t>(face[0])],
+                            b = dv[static_cast<std::size_t>(face[1])],
+                            c = dv[static_cast<std::size_t>(face[2])];
             const glm::vec3 cr = glm::cross(b - a, c - a);
             const float crLen = glm::length(cr);
             const glm::vec3 nrm = (crLen > 1e-6f)
@@ -432,11 +405,11 @@ void BuildProcgenBushPalette(ProcgenPlantState& state, Luminumbra::Rendering::Re
         const auto mesh = [&](std::size_t level) {
             return MeshLoader::CreateFromArrays(levels[level].vertices, levels[level].indices);
         };
-        // GBufferPass picks the mesh by camera distance.
+        // GBufferPass picks the mesh by kBushLodDistance.
         rp.register_procgen_mesh(base, mesh(0));
         rp.register_procgen_mesh(base + ".lod1", mesh(1));
-        rp.register_procgen_mesh(base + ".lod2", mesh(1));
-        rp.register_procgen_mesh(base + ".lod3", mesh(2));
+        rp.register_procgen_mesh(base + ".lod2", mesh(2));
+        rp.register_procgen_mesh(base + ".lod3", mesh(3));
         rp.share_leaf_texture(base);
         ++built;
     }

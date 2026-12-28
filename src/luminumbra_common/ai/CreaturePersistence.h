@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -10,6 +11,8 @@
 #include <nlohmann/json.hpp>
 
 #include "DistantContentLimits.h"
+#include "DistantPolicy.h"
+#include "LifeStage.h"
 #include "world/ActiveRegionLedger.h"
 #include "world/GroundObjectStore.h"
 
@@ -44,6 +47,8 @@ inline constexpr std::size_t CreatureNodeLimit(std::size_t count, std::size_t co
 inline constexpr int kMaxCreatureEmitterRadius = 31;
 inline constexpr const char* kCreaturePath = "chunks/region/creature-entities.json";
 inline constexpr const char* kCreatureSchema = "luminumbra.creature_entities.v1";
+// Written only when a creature carries a body continuation. Every other world keeps v1.
+inline constexpr const char* kCreatureBodySchema = "luminumbra.creature_entities.v2";
 
 struct CreatureRecord {
     std::uint64_t id = 0;
@@ -53,12 +58,35 @@ struct CreatureRecord {
 struct CreatureSnapshot {
     std::vector<CreatureRecord> entities;
 };
+struct CreatureSnapshotOptions {
+    // Admit body continuations. Off, a body or a v2 document is refused, never dropped.
+    bool bodies = false;
+};
 
 // Throws on unadmitted entities, unsupported references or invalid component payloads.
 CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry);
+CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
+                                       const CreatureSnapshotOptions& options);
 std::string SerializeCreatureSnapshot(const CreatureSnapshot& snapshot);
+// Stable checkpoint bytes include session-only participants without admitting
+// them to the durable creature format. Empty ecology contributes no bytes.
+std::string BuildEcologyProjection(const entt::registry& registry);
+
+// Where a saved animal stands for the wildlife limits, read from its record without building it.
+// Fields are read with the archive's own reader, so a record the loader accepts is read the same
+// way here. A record that lacks a field or holds a bad one throws `std::exception`.
+struct CreatureRecordPlace {
+    SquareKey square;
+    bool living = false; // neither dead nor eaten
+    bool predator = false;
+};
+[[nodiscard]] CreatureRecordPlace CreatureRecordPlaceOf(const CreatureRecord& record);
 // Strict, bounded, transactional decode; out changes only on success.
 bool LoadCreatureSnapshot(std::string_view bytes, CreatureSnapshot& out, std::string& error);
+bool LoadCreatureSnapshot(std::string_view bytes,
+                          CreatureSnapshot& out,
+                          std::string& error,
+                          const CreatureSnapshotOptions& options);
 bool ValidateCreatureSnapshot(const CreatureSnapshot& snapshot,
                               const Luminumbra::world::ActiveRegionLedger& ledger,
                               const Luminumbra::world::GroundObjectStore& ground,
@@ -79,6 +107,8 @@ struct FounderCreature {
     bool predator;
     bool nocturnal;
     bool female;
+    // Set for worlds with natural lifetimes. Others found animals that never die of old age.
+    std::optional<StartingLife> life = std::nullopt;
 };
 // Gives an empty entity the durable components of a region-owned animal. The caller
 // owns the persistent id and destroys the entity if the admission is refused.

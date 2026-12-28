@@ -24,8 +24,12 @@ uniform sampler2D gAlbedo;          // unit 2: base color (sRGB8)
 uniform sampler2D gDepth;           // unit 3: hardware depth texture
 
 #ifdef LUMIN_DIAG_VIEWS
+// LUMIN_DIAG_READ_ONLY leaves out what only the identity snapshot and the pixel inspector
+// use, for a device whose draws cannot write storage buffers.
+#  ifndef LUMIN_DIAG_READ_ONLY
 layout(binding = 4) uniform usampler2D gIdentity;
 layout(binding = 5) uniform usamplerBuffer gDrawMetadata;
+#  endif
 layout(binding = 6) uniform sampler2D gContribution;
 layout(binding = 7) uniform sampler2D gRawMaterial;
 layout(binding = 8) uniform sampler2D gRawMotion;
@@ -34,6 +38,7 @@ uniform int u_rawMaterialReady = 0;
 uniform int u_rawMotionReady = 0;
 uniform int u_rawAuthoredReady = 0;
 uniform int u_contributionReady = 0;
+#  ifndef LUMIN_DIAG_READ_ONLY
 uniform int u_identityReady = 0;
 uniform int u_inspect = 0;
 uniform int u_zoom = 0;
@@ -44,6 +49,7 @@ layout(std430, binding = 7) buffer InspectorResult {
     vec4 inspectorAlbedo;
     vec4 inspectorNormalDepth;
 };
+#  endif
 #endif
 
 uniform int   u_mode;               // 1..5; see DebugViewPass::Mode
@@ -108,6 +114,7 @@ vec3 unsupportedColor() {
     return (int(gl_FragCoord.x + gl_FragCoord.y) / 6) % 2 == 0
         ? vec3(1.0, 0.0, 1.0) : vec3(0.15, 0.0, 0.15);
 }
+#  ifndef LUMIN_DIAG_READ_ONLY
 vec3 identityColor() {
     if (u_identityReady == 0) return unsupportedColor();
     ivec2 extent = textureSize(gIdentity, 0);
@@ -136,6 +143,7 @@ vec3 identityColor() {
     if (metadata.z == 3u) return vec3(0.1, 0.4, 1.0);
     return unsupportedColor();
 }
+#  endif
 
 #endif
 
@@ -152,12 +160,14 @@ void main() {
                 : count < 1.0 ? vec3(0.0)
                 : vec3((count - 1.0) / 14.0, (count - 1.0) / 14.0, (16.0 - count) / 15.0);
         }
+#  ifndef LUMIN_DIAG_READ_ONLY
         if (u_inspect != 0 && all(equal(ivec2(gl_FragCoord.xy), ivec2(0)))) {
             // One invocation, one fixed record, independent of output/render scaling.
             float selected = u_contributionReady != 0
                 ? texelFetch(gContribution, ivec2(u_pixelX, u_pixelY), 0).r : 0.0;
             inspectorNormalDepth = vec4(selected, 0.0, 0.0, float(u_contributionReady));
         }
+#  endif
         FragColor = vec4(value, 1.0);
         return;
     }
@@ -232,6 +242,7 @@ void main() {
         FragColor = vec4(value, 1.0);
         return;
     }
+#  ifndef LUMIN_DIAG_READ_ONLY
     if (u_inspect != 0) {
         ivec2 offset = u_zoom != 0 ? ivec2(gl_FragCoord.xy) - ivec2(4) : ivec2(0);
         ivec2 pixel = clamp(ivec2(u_pixelX, u_pixelY) + offset,
@@ -252,6 +263,12 @@ void main() {
         FragColor = vec4(identityColor(), 1.0);
         return;
     }
+#  else
+    if (u_mode >= 6 && u_mode <= 11) {
+        FragColor = vec4(unsupportedColor(), 1.0);
+        return;
+    }
+#  endif
 #endif
     vec3 viewPos = vec3(0.0);
     bool validPosition = farWorldPosition(gPosition, gDepth, TexCoords, viewPos);

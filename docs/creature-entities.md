@@ -79,7 +79,7 @@ Omitting the key preserves manual admission, existing policy bytes and legacy
 client dressing. Changing the list changes the population part of content identity.
 
 The shipped `data/common/sim/distant_policy.json` founds all ten species. Each
-512 m region offers 21 slots and habitat leaves 4 to 13 of them, so animals stay
+512 m region offers 21 slots and habitat leaves at most 4 to 13 of them, so animals stay
 sparse. Coarse aging and breeding are off. A world binds the policy, the founder
 list and the species files when it is created or first opened with them. It
 refuses to open after any of them changes, so treat them as frozen per release.
@@ -112,6 +112,48 @@ a one-byte pending-wake flag (0 or 1). History is bounded by the ledger's region
 count limit and shares its byte ceiling. Rows survive eviction and extinction.
 The same value follows `|population:v1:` in canonical ledger bytes. Absent
 history contributes no bytes. The creature codec and rules revision stay unchanged.
+
+## Wildlife bounds
+
+An optional `bounds` object in `population` keeps wild animals in their habitat
+and spread out. All six fields are required:
+
+```json
+"bounds": {
+  "player_distance_m": 12,
+  "predator_distance_m": 64,
+  "animals_per_square": 6,
+  "predators_per_square": 1,
+  "active_near_player": 24,
+  "generalists": []
+}
+```
+
+- No founder is placed closer to a player than `player_distance_m`, and no
+  predator closer than `predator_distance_m`. The largest distance is 256 m.
+- `animals_per_square` and `predators_per_square` limit the living animals in
+  each square of a fixed 64 m grid. Founding, births, distant travel and nearby
+  movement all obey the limits. Founders obey them in every 64 m window of
+  their region.
+- At most `active_near_player` animals within 96 m of a player are simulated in
+  full. Animals that are already active keep their place, then the nearest ones
+  go first. The others stay in the distant simulation.
+- A species that names no biome can only be founded if `generalists` lists it.
+- An animal does not wander out of its biomes. Fleeing and walking to water may
+  lead it out, and it may always walk back in.
+- A founder needs dry ground with a walkable way through. Up to eight places
+  are drawn for a founder that finds its place crowded or blocked.
+
+A policy without `bounds` keeps its bytes, its identity and the earlier rules.
+Nocturnal species are founded at any hour and sleep by day. Sounds and drawn
+wildlife outside the simulation do not count towards the limits.
+
+## Drinking
+
+In a world with active regions, thirsty animals find generated water as well as
+placed water holes. The nearest shore is looked up on a fixed grid from the
+terrain alone, so the answer does not depend on loaded chunks or on earlier
+lookups.
 
 ## Creature snapshot
 
@@ -196,9 +238,12 @@ underscores in JSON keys; the float-bit suffix rule above applies afterward.
 | `Creature` | `is_predator`, `species_id`, `hunger`, `stamina`, `energy`, `move_speed`, `last_action`, `wish_x`, `wish_z`, `eaten` |
 | `Genome` | `move_speed`, `vigilance`, `hunger_threshold`, `size_scale`, `vision_cos_half_fov`, `vision_range`, `hearing_range`, `age_ticks`, `reproduce_cooldown`, `generation`, `female`, `courting_ticks` |
 | `Mortal` | `age_ticks`, `lifespan_ticks`, `dead` |
+| `Wound` | `health`, `from_x`, `from_z`, `hit_tick` (present only on a hurt creature; `health` is the share left in millionths at `hit_tick`, and it heals with time from there. The species file's `health`, 1 to 100,000 damage points, says how much a hit takes. See [Damage and death](damage-and-death.md)) |
+| `Threat` | `stage`, `since`, `until`, `seen_tick`, `target`, `target_generation`, `aim_x_mm`, `aim_z_mm`, `chase_tick`, `start_x_mm`, `start_z_mm`, `mark_tick`, `mark_x_mm`, `mark_z_mm`, `strike_tick` (present only on a hunter that deals with a player or just left one alone; a save without it loads calm. See [Hunters that attack players](hunter-attacks.md)) |
 | `Decay` | `decay_ticks`, `decay_duration`, `nutrient_released_milli`, `fully_decomposed` |
 | `Thirst` | `thirst`, `wish_x`, `wish_z`, `drinking`, `water_proximity` |
 | `Circadian` | `nocturnal`, `activity` |
+| `Flight` | `mode`, `agl`, `heading_x`, `heading_z`, `vertical_speed`, `energy`, `mode_ticks`, `anchor_x`, `anchor_z`, `circle_dir`, `site_valid` (present only on creatures of a species with a `flight` block; a save without it loads grounded) |
 | `Alarm` | `level`, `alarmed` |
 | `PackHunter` | `coord_x`, `coord_z`, `in_pack` |
 | `Territory` | `home_x`, `home_z`, `radius`, `established` |
@@ -301,6 +346,77 @@ empty creature projections add nothing. Creature ownership retains ledger
 records. The `ecology:v3:` checksum covers the complete canonical creature file,
 including the final newline. The legacy runtime roster retains its v2 hash.
 
+## Body continuation {#creature-body}
+
+Every physics-controlled persistent creature carries the common body state:
+position in millimetres, velocity, gait, resources, queued actions and support.
+It gets one when it is founded, born or admitted. Creatures from a v1 save get
+one when the world opens, and the next save is v2. Own worlds, hosted worlds,
+checkpoints for visitors and saves all carry it.
+
+`ai/CreatureBodyMirror.h` keeps the body equal to whatever moves the animal: the
+physics avatar in full simulation, the coarse step at a distance. The body does
+not move by itself yet, because the common body step has no creature profiles
+(#2391). So yaw stays zero and a grounded body has a placeholder support.
+
+A document with at least one `Body` member uses
+`luminumbra.creature_entities.v2`. Load and build refuse such a document unless
+the caller passes `CreatureSnapshotOptions{.bodies = true}`. They never drop a
+body. `Body.data` has one key, `blocks`: lowercase hexadecimal text of one
+versioned record that ends in a digest, cut into blocks of 1024 characters.
+
+| Limit | Value |
+| --- | --- |
+| Record | 8,192 bytes, of which the body state is at most 4,096 |
+| Pending impulses | 16 |
+| Linked group | 64 bodies |
+| All `Body` text in one document | 64 MiB |
+
+Every check runs before the destination registry changes:
+
+- `Controller` is true exactly when `Body` is present. A true controller also
+  needs `LocomotionState`. Velocity or a missing member never implies either.
+- The body key is the persistent ID. Position, velocity, support and tier agree
+  with `Transform`, `LocomotionState` and `Coarse`.
+- A parent, impulse source or action target must be a body in the same document,
+  with the same generation. Avatar parents are refused until players have keys.
+- Each record has one spelling, so equal bodies hash alike.
+
+## Body tier transfer {#creature-body-tiers}
+
+`ai/CreatureTierTransfer.h` holds the rules that move a body between full,
+coarse and suspended simulation. The session uses them like this:
+
+- The species' `promote_distance_m` and the wildlife bounds select the animals
+  that are near enough. The plan then ranks them for the owners that players
+  leave free. An animal without an owner stays coarse and asks again next tick.
+- The saved tier is Full, Coarse or Suspended. A frozen region suspends its
+  bodies. Their last simulated tick stays where it was.
+
+The body pool, the 48 m and 64 m distances, and the certified routes below wait
+for the common body step.
+
+| Tier | Owner | Time |
+| --- | --- | --- |
+| Full | The shared body pool, 64 owners | One step each tick |
+| Coarse | Certified route segments, X before Z | Whole visits, each tick once |
+| Suspended | Nobody | None |
+
+The plan sorts its input, so input order has no effect. A creature enters full
+simulation at 48 m. It leaves after 30 eligible ticks beyond 64 m. Bodies that
+cannot leave yet reserve owners first. Then come interactions and linked groups,
+then 8 m distance bins, then the persistent ID. Linked bodies always move
+together, and a group that does not fit is deferred and suspended.
+
+Promotion checks every body of the group against its scene in scratch. An
+overlap or a missing support changes nothing, and the creature needs another
+route. The body then takes its first step on the next tick. A suspended gap is
+skipped: action, queue and impulse ticks move with the clock.
+
+Coarse travel stops at the last millimetre before a frozen, uncertified or
+forbidden segment, or an interaction. It continues once a frozen segment opens.
+The other edges need full simulation. Time spent waiting never becomes distance.
+
 ## Coarse simulation and admission {#creature-coarse}
 
 Under revision 18 the session selects the tier before
@@ -360,6 +476,44 @@ low two bits of draw zero. Reproduction uses the mother's owner and ID with
 the father's ID as draw index. The resulting seed drives genome blending
 and its mixed low bit determines sex. No cursor needs saving. The existing
 `ecology:v3:` projection covers the resulting state across save and reload.
+
+### Natural lifetimes {#creature-lifetimes}
+
+`sim.reproduction` in `data/common/game/systems.json` is the one source for how fast
+animals live. The engine's own defaults keep natural lifetimes off, so a bare engine keeps
+the cadence rules above.
+
+| Setting | Game value | Meaning at 30 ticks per second |
+|---|---|---|
+| `maturity_ticks` | 108,000 | One hour to grow up |
+| `lifespan_min_ticks`, `lifespan_max_ticks` | 324,000 to 432,000 | Three to four hours, drawn for each animal |
+| `old_age_percent` | 75 | Old from this share of its own lifespan |
+| `cooldown_ticks` | 54,000 | Half an hour between young, one at a time |
+| `sim.ecology.predator_hunger_growth_per_second` | 0.0003 | About one hunt in 45 minutes |
+
+`LifeStageOf` in `ai/LifeStage.h` turns age, maturity and lifespan into `Young`, `Adult`
+or `Old`. Breeding uses it. Models, sounds and behaviour must use it too, and must not
+compare ages themselves.
+
+While natural lifetimes are on:
+
+- Each founder starts at an age, lifespan and cooldown drawn from the world seed, its region
+  and its number. A new world has every life stage, and its animals do not die together.
+- Distant animals age by the ticks that passed since their last step, at most one cadence
+  window. A frozen region does not age. They mature, rest and die by the same numbers as
+  near animals. A species rule with its own `lifespan_cadences` or `reproduce_cadences`
+  keeps the cadence rules.
+- A distant pair may meet anywhere in its region. Distant predators breed as well.
+- Births in a region stop once a third of its founder places are filled, which is about what
+  a new region holds. No herd passes its founder share by more than one. A species with fewer
+  living animals in the whole world than twice its founder share may breed in a full region.
+- When a region holds no grown partner for a distant animal, that animal still has young. Its
+  partner counts as one that passed through from outside, so small herds do not die out by
+  chance. The young one takes after its only parent. This never happens beside a player.
+- A dead founder leaves a carcass and then frees its place, as a dead newborn does.
+
+Animals from a save without natural lifetimes load unchanged. Its founders have no end of
+life.
 
 ## Continuation checks
 

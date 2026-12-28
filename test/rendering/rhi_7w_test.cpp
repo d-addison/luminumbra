@@ -232,7 +232,7 @@ struct SheetScene {
             }
         SheetProbe::writes.clear();
         for (unsigned i = 0; i < kSites; i += 16)
-            pass.update_liveness(world, &particles);
+            pass.update_liveness(world, &particles, {8, landing + 4, 8});
         for (unsigned i = 0; i < kSites; ++i)
             EXPECT_EQ(pass.sheet_diagnostic(i).live_factor,
                       !dry && (i == 1 || i == kPage) ? 1.f : 0.f);

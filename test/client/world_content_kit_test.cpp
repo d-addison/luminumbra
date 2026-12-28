@@ -85,9 +85,11 @@ WorldContentKit AdmitSnapshot(const fs::path& directory,
     const auto doc = Json::parse(manifest);
     const auto& parts = doc.at("parts");
     if (doc.at("schema") == "luminumbra.asset_kit.v2" &&
-        std::all_of(
-            parts.begin(), parts.end(), [](const Json& part) { return part.at("kind") == "prop"; }))
+        std::all_of(parts.begin(), parts.end(), [](const Json& part) {
+            return part.at("kind") == "prop" || part.contains("plant_growth");
+        })) {
         return LoadAssetKit(manifest, glbs, expected, options);
+    }
     return LoadWorldContentKit(Read(root / "data/common/atlas_biomes.json"),
                                Read(root / "data/common/atlas_content.json"),
                                manifest,
@@ -326,6 +328,125 @@ Json VariantAtlas(std::size_t count) {
         }
     }
     return doc;
+}
+
+std::string PlantTriangle(bool emptyStart) {
+    const auto doc = Json::parse(R"({
+      "asset":{"version":"2.0"}, "buffers":[{"byteLength":128}],
+      "nodes":[{"mesh":0}], "scenes":[{"nodes":[0]}], "scene":0,
+      "bufferViews":[
+        {"buffer":0,"byteLength":36},
+        {"buffer":0,"byteOffset":36,"byteLength":36},
+        {"buffer":0,"byteOffset":72,"byteLength":24},
+        {"buffer":0,"byteOffset":96,"byteLength":12},
+        {"buffer":0,"byteOffset":108,"byteLength":6},
+        {"buffer":0,"byteOffset":116,"byteLength":12}
+      ],
+      "accessors":[
+        {"bufferView":0,"type":"VEC3","componentType":5126,"count":3,
+         "min":[0,0,0],"max":[1,1,0]},
+        {"bufferView":1,"type":"VEC3","componentType":5126,"count":3},
+        {"bufferView":2,"type":"VEC2","componentType":5126,"count":3},
+        {"bufferView":3,"type":"VEC4","componentType":5121,"count":3,
+         "normalized":true},
+        {"bufferView":4,"type":"SCALAR","componentType":5123,"count":3},
+        {"bufferView":5,"type":"SCALAR","componentType":5126,"count":3}
+      ],
+      "meshes":[{"primitives":[{"indices":4,"attributes":{
+        "POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"_WIND":3,"_GROWTH_ORDER":5
+      }}]}]
+    })");
+    auto text = doc.dump();
+    while (text.size() % 4 != 0) {
+        text += ' ';
+    }
+    std::string bytes = "glTF";
+    const auto word = [&](std::uint32_t value) {
+        for (unsigned shift = 0; shift < 32; shift += 8) {
+            bytes += static_cast<char>((value >> shift) & 255U);
+        }
+    };
+    word(2);
+    word(static_cast<std::uint32_t>(28 + text.size() + 128));
+    word(static_cast<std::uint32_t>(text.size()));
+    bytes += "JSON" + text;
+    word(128);
+    bytes.append("BIN\0", 4);
+    for (const float value : std::to_array<float>({
+             0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1,
+         })) {
+        word(std::bit_cast<std::uint32_t>(value));
+    }
+    bytes.append(12, '\0');
+    bytes.append("\0\0\1\0\2\0\0\0", 8);
+    for (int i = 0; i < 3; ++i) {
+        word(std::bit_cast<std::uint32_t>(emptyStart ? 1.0F : 0.0F));
+    }
+    return bytes;
+}
+
+TEST_F(WorldContentKitTest, PlantGrowthPreservesAdultAndAdvisesAfterMerge) {
+    auto doc = VariantAtlas(3);
+    doc["tree_species"] = Json::array({"fern"});
+    Json growth = {{"schema", "luminumbra.plant_growth.v1"},
+                   {"root", Json::array({0, 0, 0})},
+                   {"up", "+Y"},
+                   {"texture_page", "leaf"},
+                   {"grows", true},
+                   {"stages", Json::array()}};
+    const auto complete = PlantTriangle(false);
+    const auto emptyStart = PlantTriangle(true);
+    const auto stages = std::to_array<std::string>({"sprout", "young", "adult", "old", "dead"});
+    for (const auto& label : stages) {
+        const auto file = label + ".glb";
+        const auto bytes = Bytes(label == "old" ? emptyStart : complete);
+        glbs.emplace(file, bytes);
+        doc["glbs"][file] = Luminumbra::Authoring::Detail::Sha256(bytes);
+        Json lod = {{"level", 0}, {"glb", file}, {"max_deviation_m", 0.125}};
+        Json stage = {{"stage", label}, {"lods", Json::array({lod})}};
+        if (label == "adult") {
+            stage["closeup_triangles"] = 16000;
+            stage["closeup_reason"] = "Visible forks";
+        }
+        growth.at("stages").push_back(stage);
+    }
+    for (auto& row : doc.at("parts")) {
+        if (row.at("id") == "fern") {
+            row["plant_growth"] = growth;
+            row["lods"] = growth.at("stages").at(2).at("lods");
+        }
+    }
+    const auto text = doc.dump();
+    EXPECT_NO_THROW(ValidateAssetKitManifest(text));
+    KitLoadOptions options;
+    options.admission = KitAdmission::FirstParty;
+    options.strictVariants = true;
+    const auto kit = LoadAssetKit(text, glbs, AssetKitDigest(text), options);
+    const auto& part = kit.parts.at("fern");
+    if (!part.plantGrowth)
+        FAIL() << "Expected plant growth data";
+    const auto& plant = *part.plantGrowth;
+    EXPECT_TRUE(plant.grows);
+    EXPECT_EQ(plant.texturePage, "leaf");
+    ASSERT_EQ(plant.stages.size(), 5U);
+    EXPECT_EQ(plant.stages.front().lodGlbs.at(0), "sprout.glb");
+    EXPECT_EQ(plant.stages.back().lodGlbs.at(0), "dead.glb");
+    const auto& adult = plant.stages.at(2);
+    EXPECT_EQ(adult.closeupTriangles, 16000U);
+    EXPECT_EQ(part.TriangleLimit(0), 16000U);
+    EXPECT_EQ(part.TriangleLimit(1), 7200U);
+    EXPECT_TRUE(ValidatePlantMember(text, "old.glb", glbs.at("old.glb")));
+    EXPECT_EQ(adult.closeupReason, "Visible forks");
+    EXPECT_EQ(part.lodGlbs, adult.lodGlbs);
+    EXPECT_EQ(part.maxDeviationM, adult.maxDeviationM);
+    EXPECT_EQ(part.lodGlbs.at(0), "adult.glb");
+    EXPECT_FALSE(kit.parts.at("fern_1").plantGrowth);
+    const std::span<const WorldContentKit> bundles(&kit, 1);
+    EXPECT_NO_THROW(ValidateOfficialModSet(bundles));
+    const auto merged = MergeKitBundles(bundles);
+    ASSERT_EQ(merged.warnings.size(), 1U);
+    EXPECT_EQ(merged.warnings.front(), "plant initial bounds differ by over 25% fern old LOD0");
+    EXPECT_TRUE(merged.parts.at("fern").plantGrowth);
 }
 
 TEST_F(WorldContentKitTest, SpeciesVariantsValidateBeforePinAndResolveAllLods) {
@@ -1302,10 +1423,18 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("part sound digest mismatch");
                 audioBindings =
                     LoadPartSounds(kit, sidecar, Read(root / "data/audio/sfx_main.bank.json"));
+                if (audioBindings.empty()) {
+                    throw std::invalid_argument("prop audio comes from physical materials");
+                }
                 std::cout << "Resolved " << audioBindings.size() << " sound bindings\n";
-                testing::GTEST_FLAG(filter) = "PartAudio.*";
-                if (RUN_ALL_TESTS() != 0)
-                    return 1;
+                // The Atlas mixer fixture requires both contact and foliage bindings.
+                // Standalone plants have only scatter sounds, checked by LoadPartSounds.
+                if (!kit.biomes.empty()) {
+                    testing::GTEST_FLAG(filter) = "PartAudio.*";
+                    if (RUN_ALL_TESTS() != 0) {
+                        return 1;
+                    }
+                }
             }
             std::cout << "Admitted " << kit.kitId << " (" << kit.parts.size() << " parts, "
                       << kit.biomes.size() << " biomes)\n";

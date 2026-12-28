@@ -126,6 +126,7 @@ ActiveRegionLedger& ActiveRegionLedger::operator=(ActiveRegionLedger&& other) no
 void ActiveRegionLedger::swap(ActiveRegionLedger& other) noexcept {
     using std::swap;
     swap(m_scheduleScratch, other.m_scheduleScratch);
+    swap(m_ownersSinceSchedule, other.m_ownersSinceSchedule);
     swap(m_energyPublication, other.m_energyPublication);
     swap(m_completedWork, other.m_completedWork);
     swap(m_foliageCompletions, other.m_foliageCompletions);
@@ -178,17 +179,6 @@ bool ActiveRegionLedger::can_activate(RegionKey key) const {
                                                                      false,
                                                                      m_records.size() + 1)));
 }
-ActiveRegionRecord& ActiveRegionLedger::activate(RegionKey key, const WorldClock& clock) {
-    if (!ValidKey(key) || clock.tick() < m_headerTick)
-        throw std::invalid_argument("Invalid region activation");
-    if (!can_activate(key))
-        throw std::length_error("Active-region ledger capacity reached");
-    auto [it, added] = m_records.try_emplace(key);
-    if (added)
-        it->second.first_active = clock.tick();
-    m_headerTick = std::max(m_headerTick, clock.tick());
-    return it->second;
-}
 void ActiveRegionLedger::activate_owned(RegionKey key, const WorldClock& clock) {
     activate(key, clock).wake_pending = true;
 }
@@ -201,33 +191,6 @@ void ActiveRegionLedger::mark_edited(RegionKey key, const WorldClock& clock) {
         record.last_edit = clock.tick();
     }
     record.wake_pending = true;
-}
-void ActiveRegionLedger::mark_materialized_edit(RegionKey key, const WorldClock& clock) {
-    if (!ValidKey(key) || clock.tick() < m_headerTick)
-        throw std::invalid_argument("Invalid region activation");
-    const auto records = m_records.size() + (m_records.contains(key) ? 0u : 1u);
-    const auto completions =
-        m_foliageCompletions.size() + (m_foliageCompletions.contains(key) ? 0u : 1u);
-    if (!encodable_with_counts(
-            m_energyAges.size(), m_waterDebts.size(), std::nullopt, false, records, completions))
-        throw std::length_error("Active-region ledger file capacity reached");
-    // Prepare the single bounded node before activation can change any live state.
-    std::map<RegionKey, std::uint64_t> prepared;
-    if (!m_foliageCompletions.contains(key))
-        prepared.emplace(key, clock.tick());
-    mark_edited(key, clock);
-    m_foliageCompletions.merge(prepared);
-    m_foliageCompletions.find(key)->second = clock.tick();
-    auto& record = m_records.at(key);
-    record.last_edit = clock.tick();
-    record.last_ticked = clock.tick();
-    if (record.state == RegionState::Frozen) {
-        if (const auto prior = m_populationHistory.find(key); prior != m_populationHistory.end())
-            prior->second = true;
-        record.state = RegionState::Active;
-        record.cadence_shift = 0;
-        record.cadence_phase = 0;
-    }
 }
 void ActiveRegionLedger::wake_frozen(RegionKey key) noexcept {
     const auto record = m_records.find(key);
@@ -400,6 +363,73 @@ bool ActiveRegionLedger::prepare_water_patch(std::span<const WaterPatch> patches
     return true;
 }
 
+void ActiveRegionLedger::reserve_owner_additions(std::size_t count) {
+    // A key can enter the records only once between schedules. Leave publication
+    // allocation-free even when a callback activates an owner during adoption.
+    const auto required = m_ownersSinceSchedule.size() + count;
+    if (required > m_ownersSinceSchedule.capacity()) {
+        const auto growth = std::max(required, m_ownersSinceSchedule.capacity() * 2);
+        m_ownersSinceSchedule.reserve(std::min<std::size_t>(kMaxRegions, growth));
+    }
+}
+
+void ActiveRegionLedger::mark_materialized_edit(RegionKey key, const WorldClock& clock) {
+    if (!ValidKey(key) || clock.tick() < m_headerTick)
+        throw std::invalid_argument("Invalid region activation");
+    const auto records = m_records.size() + (m_records.contains(key) ? 0u : 1u);
+    const auto completions =
+        m_foliageCompletions.size() + (m_foliageCompletions.contains(key) ? 0u : 1u);
+    if (!encodable_with_counts(
+            m_energyAges.size(), m_waterDebts.size(), std::nullopt, false, records, completions))
+        throw std::length_error("Active-region ledger file capacity reached");
+    // Prepare the single bounded node before activation can change any live state.
+    std::map<RegionKey, std::uint64_t> prepared;
+    if (!m_foliageCompletions.contains(key))
+        prepared.emplace(key, clock.tick());
+    // A thaw is a new owner for the next preflight, which reads this list instead of
+    // the schedule. Reserve before any state changes so the push below cannot throw.
+    const auto existing = m_records.find(key);
+    const bool thaws = existing != m_records.end() && existing->second.state == RegionState::Frozen;
+    if (thaws && m_scheduleScratch)
+        reserve_owner_additions(
+            1 + (m_energyPublication ? m_energyPublication->adopted_owners.size() : 0u));
+    mark_edited(key, clock);
+    m_foliageCompletions.merge(prepared);
+    m_foliageCompletions.find(key)->second = clock.tick();
+    auto& record = m_records.at(key);
+    record.last_edit = clock.tick();
+    record.last_ticked = clock.tick();
+    if (record.state == RegionState::Frozen) {
+        if (const auto prior = m_populationHistory.find(key); prior != m_populationHistory.end())
+            prior->second = true;
+        record.state = RegionState::Active;
+        record.cadence_shift = 0;
+        record.cadence_phase = 0;
+        if (m_scheduleScratch)
+            m_ownersSinceSchedule.push_back(key);
+    }
+}
+ActiveRegionRecord& ActiveRegionLedger::activate(RegionKey key, const WorldClock& clock) {
+    if (!ValidKey(key) || clock.tick() < m_headerTick)
+        throw std::invalid_argument("Invalid region activation");
+    auto it = m_records.find(key);
+    if (it == m_records.end()) {
+        if (!can_activate(key))
+            throw std::length_error("Active-region ledger capacity reached");
+        if (m_scheduleScratch) {
+            const auto pending =
+                m_energyPublication ? m_energyPublication->adopted_owners.size() : 0u;
+            reserve_owner_additions(pending + 1);
+        }
+        it = m_records.try_emplace(key).first;
+        it->second.first_active = clock.tick();
+        if (m_scheduleScratch)
+            m_ownersSinceSchedule.push_back(key);
+    }
+    m_headerTick = clock.tick();
+    return it->second;
+}
+
 bool ActiveRegionLedger::prepare_owner_adoption(std::span<const RegionKey> owners) {
     if (owners.size() > kMaxRegions)
         return false;
@@ -428,14 +458,19 @@ bool ActiveRegionLedger::prepare_owner_adoption(std::span<const RegionKey> owner
     }
     if (!m_energyPublication)
         m_energyPublication = std::make_shared<EnergyPublication>();
+    reserve_owner_additions(additions);
     m_energyPublication->adopted_owners.swap(staged);
     return true;
 }
 
 void ActiveRegionLedger::commit_owner_adoption() noexcept {
-    if (m_energyPublication) {
-        m_records.merge(m_energyPublication->adopted_owners);
-        m_energyPublication->adopted_owners.clear();
+    if (!m_energyPublication)
+        return;
+    auto& staged = m_energyPublication->adopted_owners;
+    while (!staged.empty()) {
+        const auto result = m_records.insert(staged.extract(staged.begin()));
+        if (m_scheduleScratch && result.inserted)
+            m_ownersSinceSchedule.push_back(result.position->first);
     }
 }
 
@@ -1080,6 +1115,7 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
     });
     result.evicted.swap(scratch.evictions);
     result.ledger_records = m_records.size();
+    m_ownersSinceSchedule.clear();
     if (!same_visits) {
         scratch.previous_visits.assign(visits.begin(), visits.end());
         scratch.visit_epoch = visit_epoch;

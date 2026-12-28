@@ -6,6 +6,7 @@
 
 #include "../support/GameSessionTestWorld.h"
 #include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/game/BipedRoster.h"
 #include "luminumbra_server/ServerWorldRunner.h"
@@ -52,7 +53,7 @@ server::ServerWorldRunnerConfig Config(const std::string& root,
     plan.spawn.policy_epoch = 1;
     plan.spawn.join_epoch = 5;
     plan.spawn.item_digest = body::Sha256Hex("none");
-    plan.spawn.module_digest = body::Sha256Hex("biped/1");
+    plan.spawn.module_digest = body::Sha256Hex(body::kBipedMovementPolicy);
     plan.biped = std::move(policy);
     return config;
 }
@@ -78,8 +79,14 @@ TEST(BipedRoster, BalancedProfileCompilesWithEveryShippedModule) {
                            "ground.dive",
                            "ground.dolphin",
                            "ground.jump",
-                           "buoyancy"})
+                           "buoyancy",
+                           "hands",
+                           "melee"})
         EXPECT_NE(policy->profile->find(id), nullptr) << id;
+    const auto& arms = policy->arms;
+    if (!arms)
+        FAIL() << "the shipped policy has no arms";
+    EXPECT_FALSE(arms->hurts.empty());
     // Without the view capability no body frame is built and the camera stays behind.
     EXPECT_TRUE(policy->profile->capabilities & body::kCapView);
     // Without a stride the gait phase never advances and no foot ever lands.
@@ -190,6 +197,41 @@ TEST(BipedRoster, ServerRunsGaitAndJumpForPlayerAndNpc) {
     EXPECT_GT(state(kPlayer).velocity_mm_s[1], 4000);
     EXPECT_EQ(state(kPlayer).support.kind, body::SupportKind::None);
     EXPECT_LT(state(kPlayer).stamina, stamina);
+}
+
+// The server registers the needs module, and its slowdown reaches the composed body.
+TEST(BipedRoster, AColdHungryPlayerWalksSlowerButStillWalks) {
+    const auto policy = Policy();
+    ASSERT_NE(policy, nullptr);
+    const auto walk = [&](const char* needs) {
+        using namespace Luminumbra::Commands;
+        Luminumbra::TestSupport::HeadlessRoot root;
+        Runner runner(Config(root.root_string(), policy));
+        EXPECT_TRUE(runner.Boot()) << runner.GetBootError();
+        auto& session = *runner.Session();
+        EXPECT_EQ(runner.RunFixedTicks(90).ticks_executed, 90u);
+        const auto set = session.SubmitCommand(
+            needs, {EntryPoint::Shortcut, Authority::Authoritative, Permission::Modify});
+        EXPECT_EQ(set.status, Status::Queued) << set.message;
+        // The command runs in the first of these ticks and applies before that body step.
+        int peak = 0;
+        for (int i = 0; i < 20; ++i) {
+            auto* entry = session.BodyRoster().Find(kPlayer);
+            auto command = Command(*entry);
+            command.axes[static_cast<std::size_t>(body::BodyAxis::Forward)] = body::kAxisMax;
+            command.pace = 65535;
+            EXPECT_EQ(entry->ledger.Admit(command).status, body::AdmitStatus::Accepted);
+            EXPECT_EQ(runner.RunFixedTicks(1).ticks_executed, 1u);
+            const auto& velocity = session.BodyRoster().Find(kPlayer)->ledger.state().velocity_mm_s;
+            peak = std::max(peak, std::abs(velocity[2]));
+        }
+        return peak;
+    };
+    const int fine = walk("needs.set 91 1 0 1");
+    const int worst = walk("needs.set 91 0 0 0");
+    EXPECT_GT(fine, 1800);
+    EXPECT_LT(worst, fine * 9 / 10);
+    EXPECT_GT(worst, fine * 7 / 10);
 }
 
 TEST(BipedRoster, AMissedTickHoldsTheBodyAndLeavesItSteppable) {

@@ -61,7 +61,10 @@ void ParticlePass::bind_effect_anchors(const std::filesystem::path& particle_dat
     const auto kept = ranked.first(std::min(ranked.size(), room));
     m_anchor_stats.refused_budget = ranked.size() - kept.size();
 
-    // Retire first, so a new anchor can take the emitter this frame.
+    // Retire first, so a new anchor can take the emitter this frame. Their particles go in one
+    // sweep, not one per emitter.
+    std::array<bool, kMaxEmitters> retire{};
+    bool purge = false;
     for (std::size_t i = 0; i < m_active_emitters.size(); ++i) {
         ActiveEmitter& emitter = m_active_emitters[i];
         if (!emitter.anchor_bound || std::ranges::any_of(kept, [&](const EffectAnchor& anchor) {
@@ -72,8 +75,12 @@ void ParticlePass::bind_effect_anchors(const std::filesystem::path& particle_dat
         }
         emitter.anchor_bound = false;
         emitter.spawn_scale = 0.0f;
-        retire_emitter_particles(static_cast<std::uint32_t>(i));
+        retire[i] = true;
+        purge = true;
         ++m_anchor_stats.retired;
+    }
+    if (purge) {
+        retire_emitters_particles(retire);
     }
 
     for (const EffectAnchor& anchor : kept) {

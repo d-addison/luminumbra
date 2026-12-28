@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <set>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -115,6 +116,12 @@ bool ItemTraitsTable::Add(std::string id, ItemTraits traits, std::string& error)
         return false;
     }
     if (traits.max_stack == 0 || traits.max_stack > kMaxStackCount ||
+        ((traits.state_kind == ItemStateKind::Condition ||
+          traits.state_kind == ItemStateKind::Cell ||
+          traits.state_kind == ItemStateKind::SocketTool) &&
+         traits.max_stack != 1) ||
+        (traits.state_kind == ItemStateKind::SocketTool) != !traits.socket_item.empty() ||
+        (traits.state_kind == ItemStateKind::SocketTool && !IsValidId(traits.socket_item)) ||
         traits.tags.size() > kMaxTags) {
         error = "item stack limit or tag count out of range: " + id;
         return false;
@@ -290,16 +297,32 @@ ContainerComponent MakeContainer(const ContainerDefinition& definition) {
 bool ContainerComponent::SameState(const ContainerComponent& other) const {
     return definition_id == other.definition_id && store == other.store && lid == other.lid &&
            settle_remaining == other.settle_remaining && locked == other.locked &&
-           lock_code == other.lock_code;
+           lock_code == other.lock_code && charge_since_tick == other.charge_since_tick;
 }
+
+namespace {
+// Mass or volume of one stack: the units themselves plus the cell installed in a socketed tool.
+template<class Field>
+std::uint64_t StackCost(const ItemStack& stack, const ItemTraitsTable& traits, Field field) {
+    const auto* item = traits.Find(stack.item_id);
+    if (item == nullptr) {
+        return 0;
+    }
+    std::uint64_t total = static_cast<std::uint64_t>(item->*field) * stack.count;
+    if (stack.state.cell.present() && item->state_kind == ItemStateKind::SocketTool) {
+        if (const auto* cell = traits.Find(item->socket_item)) {
+            total += cell->*field;
+        }
+    }
+    return total;
+}
+} // namespace
 
 std::uint64_t StoreMassG(const ItemStore& store, const ItemTraitsTable& traits) {
     std::uint64_t total = 0;
     for (const auto& stack : store.slots) {
-        if (stack.empty())
-            continue;
-        if (const auto* item = traits.Find(stack.item_id))
-            total += static_cast<std::uint64_t>(item->mass_g) * stack.count;
+        if (!stack.empty())
+            total += StackCost(stack, traits, &ItemTraits::mass_g);
     }
     return total;
 }
@@ -307,12 +330,56 @@ std::uint64_t StoreMassG(const ItemStore& store, const ItemTraitsTable& traits) 
 std::uint64_t StoreVolumeMl(const ItemStore& store, const ItemTraitsTable& traits) {
     std::uint64_t total = 0;
     for (const auto& stack : store.slots) {
-        if (stack.empty())
-            continue;
-        if (const auto* item = traits.Find(stack.item_id))
-            total += static_cast<std::uint64_t>(item->volume_ml) * stack.count;
+        if (!stack.empty())
+            total += StackCost(stack, traits, &ItemTraits::volume_ml);
     }
     return total;
+}
+
+bool HasDuplicateSerial(const ItemStore& store) {
+    std::vector<std::uint64_t> serials;
+    for (const auto& stack : store.slots) {
+        for (const std::uint64_t serial : {stack.state.tool_serial, stack.state.cell.serial}) {
+            if (serial != 0)
+                serials.push_back(serial);
+        }
+    }
+    std::ranges::sort(serials);
+    return std::ranges::adjacent_find(serials) != serials.end();
+}
+
+bool SharesSerial(const ItemStore& store, const ItemState& state) {
+    return std::ranges::any_of(store.slots, [&](const ItemStack& stack) {
+        const auto same = [&](std::uint64_t mine) {
+            return mine != 0 &&
+                   (mine == stack.state.tool_serial || mine == stack.state.cell.serial);
+        };
+        return same(state.tool_serial) || same(state.cell.serial);
+    });
+}
+
+bool ClaimSerials(const ItemState& state,
+                  std::uint64_t cursor,
+                  std::uint64_t tick,
+                  std::set<std::uint64_t>& identities) {
+    if (state.cell.last_turn_plus_one > tick + 1) {
+        return false;
+    }
+    for (const std::uint64_t serial : {state.tool_serial, state.cell.serial}) {
+        if (serial != 0 && (serial >= cursor || !identities.insert(serial).second)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ClaimSerials(const ItemStore& store,
+                  std::uint64_t cursor,
+                  std::uint64_t tick,
+                  std::set<std::uint64_t>& identities) {
+    return std::ranges::all_of(store.slots, [&](const ItemStack& stack) {
+        return ClaimSerials(stack.state, cursor, tick, identities);
+    });
 }
 
 } // namespace Luminumbra::Containers

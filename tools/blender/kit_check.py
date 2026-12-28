@@ -44,7 +44,7 @@ import prop_rig
 VERSION = "0.2.0"
 MODULES = ("kit_check.py", "kit_contract.py", "kit_geometry.py", "prop_rig.py", "validate_glb.py",
            "kit_finish.py", "kit_finish.json")
-ASSET_MODULES = ("asset_kit.py", "physical_materials.py", "matlib.py")
+ASSET_MODULES = ("asset_kit.py", "physical_materials.py", "matlib.py", "cover_surface.py")
 MANIFESTS = ("asset_kit.v1", "asset_kit.v2", "prop_rig.v1")
 SIDECARS = ("receipt.json", "materials.json", "variation_sets.json")
 PROFILES = ("auto", *MANIFESTS, "ordinary", "rigid", "skinned", "static_morph")
@@ -206,8 +206,10 @@ def native_load(executable, kind, data):
         raise OSError("invalid engine response") from error
 
 
-def piece(data, profile, native, *, detail=False, library=None, slots=None):
-    doc, binary = preflight(data)
+def piece(data, profile, native, *, detail=False, library=None, slots=None, grows=None):
+    doc, binary = preflight(data, grows)
+    if grows is None:
+        require(not asset_kit.has_growth_order(doc), "plant.order_forbidden")
     morph = profile == "static_morph"
     rows = doc.get("materials", [])
     if matlib.references(rows):
@@ -222,10 +224,10 @@ def piece(data, profile, native, *, detail=False, library=None, slots=None):
         library = None
     if native:
         if library:
-            validate_piece(doc, binary, morph, library)
+            validate_piece(doc, binary, morph, library, grows)
         record = native_load(native, "static_morph" if morph else "ordinary", data)
     else:
-        record = sdk_piece(doc, binary, morph, library)
+        record = sdk_piece(doc, binary, morph, library, grows)
     result = readback(record, profile)
     if detail and doc.get("images"):
         result["texture_edge"] = texture_edge(doc, binary)
@@ -287,7 +289,7 @@ def location(**where):
         ) from None
 
 
-def admit(args, tmp, warnings):
+def admit(args, tmp, warnings, advisories):
     source = args.input
     admission = getattr(args, "admission", "mod")
     if not source.exists() or (args.pins is not None and not args.pins.exists()):
@@ -419,15 +421,30 @@ def admit(args, tmp, warnings):
     assets = {}
     slots = {}
     total = 0
-    for path, profile in sorted(jobs.items()):
+    plants = asset_kit.plant_members(doc["parts"]) if v2 else {}
+
+    def read_member(path):
+        nonlocal total
         with location(path=path):
             data = load_file(files[path], 256 * MIB)
-            total += len(data)
-            require(total <= 4096 * MIB, "set.limit")
+            if path not in assets:
+                total += len(data)
+                require(total <= 4096 * MIB, "set.limit")
             require(digest(data) == hashes[path], "file.digest")
-            slots[path] = []
-            assets[path] = piece(data, profile, args.native, detail=rig or v2,
-                                 library=library if not rig else None, slots=slots[path])
+            if path not in assets:
+                slots[path] = []
+                assets[path] = piece(data, jobs[path], args.native, detail=rig or v2,
+                                     library=library if not rig else None, slots=slots[path],
+                                     grows=plants.get(path))
+            return data
+
+    if plants:
+        try:
+            asset_kit.check_plant_members(doc["parts"], read_member, library, advisories)
+        except asset_kit.KitError as error:
+            raise Refusal(str(error)) from None
+    for path in sorted(jobs.keys() - assets.keys()):
+        read_member(path)
     if v2:
         for part in doc["parts"]:
             for lod in part["lods"]:
@@ -488,15 +505,15 @@ def run(args):
         "findings": [],
     }
     try:
-        warnings = []
+        warnings, advisories = [], []
         with tempfile.TemporaryDirectory() as tmp:
-            normalized, hashes = admit(args, Path(tmp), warnings)
-        if warnings:
-            if getattr(args, "admission", "mod") != "mod":
-                report["findings"] = [{"rule_id": "kit.variety", "location": {"reason": message}}
-                                      for message in warnings]
-                return 1, report
-            report["warnings"] = warnings
+            normalized, hashes = admit(args, Path(tmp), warnings, advisories)
+        if warnings and getattr(args, "admission", "mod") != "mod":
+            report["findings"] = [{"rule_id": "kit.variety", "location": {"reason": message}}
+                                  for message in warnings]
+            return 1, report
+        if warnings or advisories:
+            report["warnings"] = warnings + advisories
         report.update(
             reviewed=args.mode == "release",
             files=hashes,

@@ -4,17 +4,21 @@
 // ContainerComponent.
 //
 // The engine knows no game items. An item is a string id (`^[a-z][a-z0-9_]{0,63}$`), an
-// integer count, and engine-visible physical traits (mass in grams, volume in millilitres, a
-// per-slot stack limit and tags) supplied by an ItemTraitsTable that the game or a fixture
+// integer count, per-stack state and physical traits (mass in grams, volume in millilitres,
+// a per-slot stack limit and tags) supplied by an ItemTraitsTable that the game or a fixture
 // fills. Everything here is integer state so it can feed hashes, saves and replication.
 //
 // OPT-IN: a registry with no ContainerComponent does zero container work and contributes zero
 // bytes to any hash, save or replication message.
 
+#include "ItemState.h"
+
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -48,6 +52,10 @@ struct ItemTraits {
     std::uint32_t volume_ml = 0;   // per unit
     std::uint32_t max_stack = 1;   // units per slot, 1..kMaxStackCount
     std::vector<std::string> tags; // sorted, unique
+    ItemStateKind state_kind = ItemStateKind::None;
+    // Only for SocketTool: the item id whose cell fits the socket. An installed cell adds its own
+    // mass and volume to the tool it sits in.
+    std::string socket_item{};
 };
 
 // Deterministic id -> traits lookup. Owned by the game (or a test fixture).
@@ -67,6 +75,31 @@ private:
 struct ItemStack {
     std::string item_id; // empty when the slot is empty
     std::uint32_t count = 0;
+    ItemState state{};
+
+    // Checks possible without a catalogue, including while reading a replication delta.
+    [[nodiscard]] bool ValidState() const {
+        if (empty()) {
+            return state == ItemState{};
+        }
+        return state.Valid() && count <= kMaxStackCount &&
+               (count == 1 || (state.condition == 100 && !state.Serialized()));
+    }
+
+    // Only after checking kind and room. The oldest batch wins so moving between stores
+    // can never renew food. Unmoved units keep their own date. Tools have no stack room, and an
+    // individually identified item (cell, socketed tool) has a stack limit of one, so it is
+    // never merged.
+    void Merge(std::uint32_t units, ItemState incoming) {
+        count += units;
+        state.made_tick = (std::min)(state.made_tick, incoming.made_tick);
+    }
+    void Remove(std::uint32_t units) {
+        count -= units;
+        if (empty()) {
+            *this = {};
+        }
+    }
     [[nodiscard]] bool empty() const {
         return count == 0;
     }
@@ -153,6 +186,10 @@ struct ContainerComponent {
     std::uint16_t settle_remaining = 0; // ticks left in Opening/Closing
     bool locked = false;
     std::uint64_t lock_code = 0; // 0 while unlocked; never replicated
+    // Tick the loaded cell last had its charge brought up to date (a charger keeps its cell's
+    // charge as whole units counted from this tick). Zero while no charge is being counted.
+    // Persisted and replicated with the container; part of the persisted-state equality.
+    std::uint64_t charge_since_tick = 0;
     // Placement-derived world position of the access frame (integer mm). Not persisted: the
     // placement system re-supplies it when the prop is re-placed.
     std::int64_t access_x_mm = 0, access_y_mm = 0, access_z_mm = 0;
@@ -173,5 +210,24 @@ struct InventoryComponent {
 // before admitting stacks.
 [[nodiscard]] std::uint64_t StoreMassG(const ItemStore& store, const ItemTraitsTable& traits);
 [[nodiscard]] std::uint64_t StoreVolumeMl(const ItemStore& store, const ItemTraitsTable& traits);
+
+// True when one serial (a tool's or a cell's, installed or loose) appears more than once in the
+// store, which would mean one physical item in two places. Stores that carry serialized items
+// must never be admitted, saved or produced in that state.
+[[nodiscard]] bool HasDuplicateSerial(const ItemStore& store);
+// True when any serial of `state` is also carried by a stack of `store`.
+[[nodiscard]] bool SharesSerial(const ItemStore& store, const ItemState& state);
+// Records every serial of `state` in `identities`, the set that also holds the world's persistent
+// identities, so a serial can never equal an entity, a ground object or another item. False when
+// a serial is already there, is not below the allocator `cursor`, or the cell's last-turn stamp
+// lies after `tick`. A refusal may leave some serials added: callers drop the set then.
+[[nodiscard]] bool ClaimSerials(const ItemState& state,
+                                std::uint64_t cursor,
+                                std::uint64_t tick,
+                                std::set<std::uint64_t>& identities);
+[[nodiscard]] bool ClaimSerials(const ItemStore& store,
+                                std::uint64_t cursor,
+                                std::uint64_t tick,
+                                std::set<std::uint64_t>& identities);
 
 } // namespace Luminumbra::Containers

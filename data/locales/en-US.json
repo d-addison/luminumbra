@@ -101,6 +101,7 @@
     "subtitles.category_wildlife": "Wildlife",
     "subtitles.cue_with_speaker": "[{category}] {speaker}: {cue}",
     "subtitles.cue_without_speaker": "[{category}] {cue}",
-    "subtitles.sample_wildlife": "Low call in the canopy"
+    "subtitles.sample_wildlife": "Low call in the canopy",
+    "world_creation.experimental": "Experimental"
   }
 }

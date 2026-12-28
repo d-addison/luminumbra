@@ -175,6 +175,12 @@ public:
     bool world_ready() const {
         return m_world != nullptr;
     }
+    // The world on show and the ground at the middle of its slice, where the character page
+    // stands its figure. Null (and the origin) without a world.
+    [[nodiscard]] Systems::SHIELD_WorldSystem* figure_world() const {
+        return m_world.get();
+    }
+    [[nodiscard]] Luminumbra::Vec3 figure_stand() const;
     // Render-thread readiness for the current request. A retained older world
     // remains drawable while a replacement is debouncing, building or refused.
     bool candidate_ready() const {
@@ -266,6 +272,7 @@ private:
     float m_debounce_remaining = 0.0f;
     static constexpr float kDebounceSeconds = 0.25f;
     unsigned m_rebuild_generation = 0;
+    unsigned m_presented_generation = 0; // last world whose meshes were all uploaded first
     bool m_built_once = false;
 
     // --- Worker thread + its signals. ---

@@ -76,12 +76,14 @@
 #include "rendering/Shader.h"
 #include "rendering/TreeImpostorPolicy.h"
 #include "rendering/kit/KitTexture.h"
+#include "rendering/rhi/EmbeddedShaders.h"
 #include "rendering/rhi/gl/KitTexture.h"
 #include "rendering/rhi/gl/LegacyResources.h"
 #include "rendering/rhi/gl/Resources.h"
 #include "rhi/DrawResources.h"
 #include "rhi/FarDraw.h"
 #include "rhi/ParityTargets.h"
+#include "rhi/PassResources.h"
 #include "rhi/Replay.h"
 #include <GLFW/glfw3.h>
 #include <algorithm>
@@ -114,6 +116,14 @@
 // fresh CMake configure would fail; folding the impl here keeps the build
 // incremental). The.ipp opens its own Luminumbra::Rendering namespace.
 #include "SkyAtmosphereLut.ipp"
+
+std::vector<Luminumbra::Rendering::Rhi::EmbeddedShader>
+Luminumbra::Rendering::Rhi::atmosphere_shaders() {
+    const auto& kernels = kAtmosphereKernels;
+    return {{"sky_transmittance", {}, {}, std::string(kernels.transmittance)},
+            {"sky_multiscatter", {}, {}, std::string(kernels.multiscatter)},
+            {"sky_view", {}, {}, std::string(kernels.sky_view)}};
+}
 
 namespace Luminumbra::Rendering {
 using GlResources = Rhi::Gl::Resources;
@@ -276,6 +286,10 @@ void RenderPipeline::set_taau_enabled(bool enabled) {
     if (m_taau_enabled == enabled)
         return;
     m_taau_enabled = enabled;
+    restart_taau();
+}
+
+void RenderPipeline::restart_taau() {
     m_taau_frame = 0;
     m_taau_jitter_ndc = glm::vec2(0.0f);
     m_taau_pass->invalidate_history();
@@ -376,7 +390,9 @@ std::vector<std::pair<std::string, StaticModelTex>> RenderPipeline::install_cano
     if (m_canopyPages.empty())
         return replaced;
     // Colour keeps its cutout alpha and all three share one block format, so BC7 or nothing.
-    auto support = Rhi::Gl::KitTextureSupport();
+    const auto* device = Rhi::PassResources::current();
+    auto support = device ? Kit::TextureSupport{.bc7 = device->block_compression()}
+                          : Rhi::Gl::KitTextureSupport();
     support.bc1 = support.bc5 = false;
     constexpr auto kinds =
         std::to_array({Kit::MapKind::Color, Kit::MapKind::Normal, Kit::MapKind::Orm});
@@ -409,6 +425,49 @@ std::vector<std::pair<std::string, StaticModelTex>> RenderPipeline::install_cano
         m_staticModelTextures[key] = tex;
     }
     return replaced;
+}
+
+void RenderPipeline::set_cover_surface(CoverSurface surface) {
+    if (m_started)
+        throw std::logic_error("cover surface replacement requires startup");
+    m_coverSurface = std::move(surface);
+}
+
+void RenderPipeline::install_cover_surface() {
+    if (m_coverSurface.pages.empty() || !m_foliage_pass)
+        return;
+    // As for the canopy pages: colour keeps its cut-out alpha, so BC7 or plain RGBA8.
+    const auto* device = Rhi::PassResources::current();
+    auto support = device ? Kit::TextureSupport{.bc7 = device->block_compression()}
+                          : Rhi::Gl::KitTextureSupport();
+    support.bc1 = support.bc5 = false;
+    constexpr auto kinds =
+        std::to_array({Kit::MapKind::Color, Kit::MapKind::Normal, Kit::MapKind::Orm});
+    try {
+        std::vector<std::array<StaticTexture, 3>> pages;
+        std::vector<Vec4> vectors;
+        for (const auto& page : m_coverSurface.pages) {
+            std::array<StaticTexture, 3> maps;
+            for (std::size_t map = 0; map < maps.size(); ++map) {
+                maps[map] = Kit::Transcode(page.maps[map], kinds[map], support);
+                if (maps[map].mips.empty() || maps[map].mips.front().width != m_coverSurface.side)
+                    throw std::runtime_error("cover page " + page.part + " has a bad image");
+            }
+            pages.push_back(std::move(maps));
+            // The three vectors of u_coverPage; the last one's z marks the page as bound.
+            vectors.emplace_back(page.transmittedTint, page.transmittedLight);
+            vectors.emplace_back(page.backTint, page.alphaCutoff);
+            vectors.emplace_back(
+                page.thicknessInAlpha ? 1.0f : 0.0f, page.doubleSided ? 1.0f : 0.0f, 1.0f, 0.0f);
+        }
+        const auto uploaded = m_scene_textures.upload_cover_pages(pages);
+        m_foliage_pass->set_cover_surface(uploaded.maps, std::move(vectors));
+    } catch (const std::exception& e) {
+        m_scene_textures.release_cover_pages();
+        m_foliage_pass->set_cover_surface({}, {});
+        m_coverRefusal = std::string("cover surface refused: ") + e.what();
+        LUMINUMBRA_CORE_WARN("{}", m_coverRefusal);
+    }
 }
 
 std::vector<std::string> RenderPipeline::canopy_parts() const {
@@ -587,6 +646,7 @@ bool RenderPipeline::startup(u32 screen_width,
         if (m_staticModelContentEnabled)
             register_static_model_textures(); // Tree-part bark and leaf textures.
         m_scene_textures.init_material_lut(m_material_texture_lut);
+        install_cover_surface();
         const bool requested =
             TreeImpostorsRequested(Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS"));
         if (m_staticModelContentEnabled) {
@@ -929,10 +989,11 @@ public:
 
     bool
     render_to(const Camera& camera, const Rhi::ParityTargets& targets, Rhi::TargetHandle target) {
-        const auto fbo = targets.framebuffer(target);
-        if (!fbo)
+        const auto output =
+            targets.output(target, {pipeline_.m_screen_width, pipeline_.m_screen_height});
+        if (!output.extent.width || !output.extent.height)
             return false;
-        pipeline_.set_offscreen_target(fbo, pipeline_.m_screen_width, pipeline_.m_screen_height);
+        pipeline_.set_offscreen_target(output);
         pipeline_.dispatch_stages(camera);
         return Rhi::ParityTargets::clean();
     }
@@ -1339,8 +1400,13 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     ctx.registry = &m_render_registry;
     ctx.time_seconds = m_wall_clock_time;
     ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    if (m_far_world_paired)
+        ctx.prev_eye = m_far_world_pair_prev_eye;
+    else if (m_prev_view_proj_valid && m_history_camera)
+        ctx.prev_eye = m_history_camera->position;
     ctx.prev_view_proj = m_prev_view_proj;
     ctx.prev_time = m_prev_time;
+    ctx.cloud_field = m_frame_lighting_ctx.cloud_field;
     ctx.sun = m_sun;
     ctx.sky_ambient_color = SurfaceSkyAmbient(m_skyAmbientColor, m_sunElevationRad);
     ctx.moon_light_dir = m_moonLightDir;
@@ -1401,6 +1467,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.sky_ambient_color = SurfaceSkyAmbient(m_skyAmbientColor, m_sunElevationRad);
     ctx.moon_light_dir = m_moonLightDir;
     ctx.moon_illumination = m_moonIllumination; //  rendering (): lunar phase / two night modes
+    ctx.volumetric_quality = m_volumetric_quality;
     ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor);
     //  rendering: photo-mode manual EV OVERRIDES the auto exposure;
     // the -1 sentinel (photo mode inactive) selects it.: with
@@ -1416,6 +1483,11 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.lighting = m_runtime_lighting;
     ctx.point_lights = &m_point_lights_this_frame;
     ctx.strike_light_count = m_last_render_pass_stats.strike_lights;
+    if (m_local_shadow_pass.ready()) {
+        ctx.local_shadow = m_local_shadow_pass.targets().depth;
+        ctx.local_shadow_matrices = &m_local_shadow_pass.matrices();
+        ctx.local_shadow_light = m_local_shadow_light;
+    }
     ctx.cloud_state = m_cloud_state;
     ctx.lightning_state = &m_lightning_state;
 
@@ -1466,6 +1538,12 @@ RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
     ctx.sun = m_sun;
     ctx.moon_direction = m_moonDirection;
     ctx.moon_illumination = m_moonIllumination;
+    ctx.volumetric_quality = m_volumetric_quality;
+    // Fade from the authored dusk exposure to the same night exposure as
+    // post. Otherwise post brightens a full moon and crushes the starlit sky.
+    ctx.exposure = glm::mix(PostPass::presented_exposure(ctx),
+                            m_frame_lighting_ctx.exposure,
+                            glm::smoothstep(.12f, .309017f, m_sun.direction.y));
     ctx.sky_day_factor = m_skyDayFactor;
     ctx.biome_tint = biome_tint();
     ctx.sky_lut_ready = m_sky_lut.ready();
@@ -1511,9 +1589,15 @@ RenderContext RenderPipeline::make_water_context(const Camera& camera) {
     m_scene.populate_fullscreen(ctx);
     ctx.time_seconds = m_wall_clock_time;
     ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    if (m_far_world_paired)
+        ctx.prev_eye = m_far_world_pair_prev_eye;
+    else if (m_prev_view_proj_valid && m_history_camera)
+        ctx.prev_eye = m_history_camera->position;
     ctx.prev_view_proj = m_prev_view_proj;
     ctx.prev_time = m_prev_time;
     ctx.motion_history_valid = m_prev_motion_valid;
+    ctx.cloud_field = m_frame_lighting_ctx.cloud_field;
+    ctx.cloud_state = m_cloud_state;
     ctx.sun = m_sun;
     ctx.motion_vectors = m_gbuffer_pass->gbuffer().motion();
     return ctx;
@@ -1628,8 +1712,14 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
     ctx.time_seconds = m_wall_clock_time;
     ctx.world_tick = m_celestialTick;
     ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    if (m_far_world_paired)
+        ctx.prev_eye = m_far_world_pair_prev_eye;
+    else if (m_prev_view_proj_valid && m_history_camera)
+        ctx.prev_eye = m_history_camera->position;
     ctx.prev_view_proj = m_prev_view_proj;
     ctx.prev_time = m_prev_time;
+    if (!ctx.frozen_replay)
+        m_scene_textures.skinned_pages().update();
     m_scene_textures.populate_gbuffer(ctx);
     ctx.frustum_planes = frustum_planes;
     ctx.isolation = &m_isolation_config;
@@ -1753,6 +1843,7 @@ void RenderPipeline::resume_far_world_readers() {
 void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& world_system,
                                                const Camera& camera,
                                                UploadPresentation presentation) {
+    const FrameCpuSteps::Scope step(m_cpu_steps, "FarSession");
     if (!m_far_session || m_far_world_preview || m_offscreen_target_active || m_far_world_paired ||
         !m_far_world_submission ||
         m_far_world->Selection(FarWorldPurpose::World).requested != FarWorldMode::Ladder)
@@ -1853,16 +1944,30 @@ void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& worl
         state.previous = state.wanted;
     const bool warmup = presentation == UploadPresentation::Loading || benchmark_warmup;
     const auto pump_begin = std::chrono::steady_clock::now();
-    state.controller->Pump(m_far_world_frame + 1, warmup, [&] {
+    const auto before_copy = [&] {
         if (copy_only)
             drain();
-    });
+    };
+    const bool loading = presentation == UploadPresentation::Loading;
+    state.controller->Pump(m_far_world_frame + 1, warmup, before_copy, loading);
     // Keep the benchmark's wait and pump intervals disjoint.
     state.pump_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pump_begin)
             .count() -
         (copy_only ? state.wait_ms : 0.0);
     state.pumped_while_settling = presentation == UploadPresentation::Settled;
+}
+
+RenderPipeline::FarLandPreparation RenderPipeline::far_land_preparation() const {
+    if (!m_far_session || !m_far_session->controller)
+        return {};
+    const auto planning = m_far_session->controller->planning();
+    return {m_far_session->awaiting_authority(),
+            planning.done,
+            planning.total,
+            m_far_session->controller->work().capture_work,
+            m_far_session->wait_ms,
+            m_far_session->pump_ms};
 }
 
 void RenderPipeline::attach_farlod_job_system(JobSystem* job_system) {
@@ -1925,7 +2030,7 @@ void RenderPipeline::prepare_world_swap() {
     m_capture_waterfall_geometry = false;
     m_particle_pass->clear_waterfall_spray();
     ++m_far_world_epoch;
-    m_frame_prepared.valid = false;
+    invalidate_draw_preparation();
     reset_view_history(HistoryReset::WorldSwap);
     // The drain retains resident meshes; keep their inventory until rebind or shutdown.
 }
@@ -2155,6 +2260,7 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     stats.framebuffers += count(m_lighting_pass->lighting_fbo().scene.target);
     stats.framebuffers += count(m_gbuffer_pass->gbuffer().target);
     stats.framebuffers += count(m_shadow_pass->shadow_map().targets.depth_target);
+    stats.framebuffers += count(m_local_shadow_pass.targets().target);
     stats.framebuffers += count(m_ssao_pass->ssao().targets.raw_target);
     stats.framebuffers += count(m_ssao_pass->ssao().targets.blur_target);
     stats.framebuffers += count(m_water_pass->caustics_fbo());
@@ -2167,6 +2273,7 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     stats.textures += count(m_gbuffer_pass->gbuffer().material());
     stats.textures += count(m_gbuffer_pass->gbuffer().depth());
     stats.textures += count(m_shadow_pass->shadow_map().targets.depth);
+    stats.textures += count(m_local_shadow_pass.targets().depth);
     stats.textures += count(m_ssao_pass->ssao().targets.raw);
     stats.textures += count(m_ssao_pass->ssao().targets.blur);
     stats.textures += count(m_ssao_pass->ssao().noise);
@@ -2565,7 +2672,8 @@ void RenderPipeline::draw_chunks_mdi(const std::vector<const ChunkCullEntry*>& v
     }
     out_draws = running;
 
-    static_assert(TerrainStreamRing::kSubmissionsPerFrame == ShadowMap::CASCADE_COUNT + 1);
+    static_assert(TerrainStreamRing::kSubmissionsPerFrame ==
+                  ShadowMap::CASCADE_COUNT + Rhi::kLocalShadowFaces + 1);
     m_mdi_stream.submit(m_chunk_geometry_pool,
                         {.commands = m_mdi_command_scratch,
                          .origins = m_mdi_origin_scratch,
@@ -2745,6 +2853,7 @@ void RenderPipeline::refresh_scatter_gpu_timers() {
 
 void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
     PassGl::push_debug_group(kGpuTimerPassNames[static_cast<size_t>(pass)]);
+    m_cpu_steps.begin(kGpuTimerPassNames[static_cast<size_t>(pass)], FrameCpuSteps::Clock::now());
     // Paired far-world redispatch suppresses queries, not command-stream annotations.
     // Every execution pushes here and pops before any end-helper early return.
     const auto index = static_cast<std::size_t>(pass);
@@ -2769,6 +2878,7 @@ void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
 
 void RenderPipeline::end_gpu_pass_timer(GpuTimerPass pass) {
     PassGl::pop_debug_group();
+    m_cpu_steps.end(FrameCpuSteps::Clock::now());
     const auto index = static_cast<std::size_t>(pass);
     const bool stage_timers =
         index < Client::Measurement::kLegacyPassCount || m_gpu_stage_attribution;
@@ -2957,7 +3067,8 @@ void RenderPipeline::finish_gpu_pass_timer_frame() {
 RendererLightingState RenderPipeline::lighting_state() const {
     return {.bloom = m_bloom_quality > 0,
             .volumetric_lighting = m_volumetric_quality > 0,
-            .bloom_intensity = PostPass::kBloomGain};
+            .bloom_intensity = PostPass::kBloomGain,
+            .local_shadows = true};
 }
 
 ResolvedRuntimeLighting RenderPipeline::resolve_lighting() const {
@@ -2979,8 +3090,12 @@ void RenderPipeline::refresh_runtime_lighting() {
 
 std::size_t RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& camera_pos) {
     m_landmarks.clear();
-    if (m_authored_draws)
-        OfferAuthoredLights(m_landmarks, *m_authored_draws, camera_pos);
+    if (m_authored_draws) {
+        // Same dusk fade as the masked emission in lighting_pass.frag.
+        const float plant_gain =
+            m_bloom_quality >= 2 ? glm::smoothstep(.05f, .30f, m_sun.direction.y) : 0.f;
+        OfferAuthoredLights(m_landmarks, *m_authored_draws, camera_pos, plant_gain);
+    }
     auto view =
         registry
             .view<const Components::TransformComponent, const Components::PointLightComponent>();
@@ -3020,37 +3135,86 @@ std::size_t RenderPipeline::gather_lights(entt::registry& registry, const glm::v
         cands, enabled ? m_lightning_state : quiet, m_point_lights_this_frame);
 }
 
+void RenderPipeline::invalidate_draw_preparation() {
+    m_frame_prepared.valid = false;
+    m_frame_prepared.renderable_chunk_snapshots.clear();
+    m_snapshots_valid = false;
+    m_settled_water_revision.reset();
+    m_water_draw_preparation.reset();
+}
+
 void RenderPipeline::build_chunk_snapshots(const std::vector<Chunk*>& renderable_chunks) {
     auto& snapshots = m_frame_prepared.renderable_chunk_snapshots;
-    snapshots.clear();
+    auto& stats = m_last_render_pass_stats.preparation;
+    const bool reuse =
+        m_snapshots_valid && PerformanceLevers().Enabled(PerfLever::DrawPreparationReuse);
+    m_snapshots_valid = false;
     if (snapshots.capacity() < renderable_chunks.size()) {
         snapshots.reserve(renderable_chunks.size());
         ++m_preparation_scratch_allocations;
     }
-    m_terrain_residency.begin_frame();
-
+    // Match by slot to preserve the producer's exact order without a second index.
+    // A changed view can reorder equal-sized populations. Never follow old pointers.
+    const auto old_size = snapshots.size();
+    bool order_changed = !reuse;
+    bool terrain_changed = false;
+    bool water_changed = false;
+    std::size_t count = 0;
     for (const auto* chunk : renderable_chunks) {
         if (!chunk) {
             continue;
         }
 
-        ChunkMeshSnapshot snapshot;
-        snapshot.id = chunk->get_id();
-        snapshot.coords = chunk->get_coords();
-        snapshot.source_chunk = chunk;
-        snapshot.mesh_version = chunk->mesh_version.load(std::memory_order_acquire);
-        snapshot.near_terrain_snapshot =
-            chunk->near_terrain_snapshot.load(std::memory_order_acquire);
-        snapshot.water_mesh_version = chunk->water_mesh_version.load(std::memory_order_acquire);
-        snapshot.terrain_vertex_count = chunk->mesh_vertices.size();
-        snapshot.terrain_index_count = chunk->mesh_indices.size();
-        snapshot.water_vertex_count = chunk->water_mesh_vertices.size();
-        snapshot.water_index_count = chunk->water_mesh_indices.size();
-
+        // Mesh publication is fenced by renderable_chunks_view(). Evidence can
+        // be withdrawn by an edit independently of either version. Check counts
+        // as well because pruning can release the arrays before republication.
+        const auto version = chunk->mesh_version.load(std::memory_order_acquire);
+        auto evidence = chunk->near_terrain_snapshot.load(std::memory_order_acquire);
+        const auto water_version = chunk->water_mesh_version.load(std::memory_order_acquire);
+        const auto vertices = chunk->mesh_vertices.size();
+        const auto indices = chunk->mesh_indices.size();
+        const auto water_vertices = chunk->water_mesh_vertices.size();
+        const auto water_indices = chunk->water_mesh_indices.size();
         const u32 version_after_metadata = chunk->mesh_version.load(std::memory_order_acquire);
         const u32 water_version_after_metadata =
             chunk->water_mesh_version.load(std::memory_order_acquire);
+
+        auto& snapshot = count < old_size ? snapshots[count] : snapshots.emplace_back();
+        ++count;
+        const bool same_owner = reuse && snapshot.source_chunk == chunk &&
+                                snapshot.id == chunk->get_id() &&
+                                snapshot.coords == chunk->get_coords();
+        const bool same_water = reuse && snapshot.water_metadata_valid &&
+                                snapshot.water_mesh_version == water_version &&
+                                water_version_after_metadata == water_version &&
+                                snapshot.water_vertex_count == water_vertices &&
+                                snapshot.water_index_count == water_indices;
+        if (same_owner && same_water && snapshot.terrain_metadata_valid &&
+            snapshot.mesh_version == version && version_after_metadata == version &&
+            snapshot.terrain_vertex_count == vertices && snapshot.terrain_index_count == indices &&
+            snapshot.near_terrain_snapshot == evidence) {
+            ++stats.snapshots_reused;
+            continue;
+        }
+
+        ++stats.snapshots_rebuilt;
+        order_changed = order_changed || !same_owner;
+        water_changed = water_changed || !same_water;
+        const bool had_terrain = snapshot.has_terrain_mesh();
+        snapshot.id = chunk->get_id();
+        snapshot.coords = chunk->get_coords();
+        snapshot.source_chunk = chunk;
+        snapshot.mesh_version = version;
+        snapshot.near_terrain_snapshot = std::move(evidence);
+        snapshot.water_mesh_version = water_version;
+        snapshot.terrain_vertex_count = vertices;
+        snapshot.terrain_index_count = indices;
+        snapshot.water_vertex_count = water_vertices;
+        snapshot.water_index_count = water_indices;
+        snapshot.terrain_metadata_valid = true;
+        snapshot.water_metadata_valid = true;
         if (version_after_metadata != snapshot.mesh_version) {
+            snapshot.terrain_metadata_valid = false;
             snapshot.near_terrain_snapshot.reset();
             snapshot.mesh_version = version_after_metadata;
             snapshot.terrain_vertex_count = 0;
@@ -3063,12 +3227,26 @@ void RenderPipeline::build_chunk_snapshots(const std::vector<Chunk*>& renderable
             snapshot.water_index_count = 0;
         }
 
-        snapshots.push_back(snapshot);
-        if (snapshot.has_terrain_mesh()) {
-            m_terrain_residency.mark(snapshot.id);
-        }
+        terrain_changed = terrain_changed || had_terrain != snapshot.has_terrain_mesh();
     }
-    m_terrain_residency.end_frame();
+    snapshots.resize(count);
+    order_changed = order_changed || count != old_size;
+    if (order_changed) {
+        ++m_chunk_order_revision;
+    }
+    if (order_changed || water_changed) {
+        m_settled_water_revision.reset();
+    }
+    if (order_changed || terrain_changed) {
+        m_terrain_residency.begin_frame();
+        for (const auto& snapshot : snapshots) {
+            if (snapshot.has_terrain_mesh()) {
+                m_terrain_residency.mark(snapshot.id);
+            }
+        }
+        m_terrain_residency.end_frame();
+    }
+    m_snapshots_valid = true;
 }
 
 void RenderPipeline::ensure_terrain_culling_hierarchy(
@@ -3150,6 +3328,9 @@ void RenderPipeline::render_frame(entt::registry& registry,
     }
     m_far_world_advanced = false;
     ++m_far_world_frame;
+    if (m_offscreen_target_active && m_gbuffer_pass) {
+        m_gbuffer_pass->note_offscreen_bush_frame(m_far_world_frame);
+    }
     prepare_frame(
         registry, world_system, camera, deltaTime, wireframe, presentation, sky_publication);
     // prepare_frame resets the counters, including on a held upload frame.
@@ -3164,6 +3345,9 @@ void RenderPipeline::render_frame(entt::registry& registry,
     if (m_far_session && purpose == FarWorldPurpose::World)
         m_far_session->pumped_while_settling = false;
     // Retain the exact ON temporal inputs before the frame epilogue updates them.
+    m_far_world_pair_prev_eye = m_prev_view_proj_valid && m_history_camera
+                                    ? std::optional{m_history_camera->position}
+                                    : std::nullopt;
     m_far_world_pair_prev_view_proj = m_prev_view_proj;
     m_far_world_pair_prev_view_proj_valid = m_prev_view_proj_valid;
     m_far_world_pair_prev_time = m_prev_time;
@@ -3244,7 +3428,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
     //  TAAU: also remember this frame's wind wall-clock so next frame's instanced vertex shader
     // can reconstruct where each wind-swayed vertex WAS (camera-only reprojection ghosts
     // tree-tops).
-    m_prev_time = static_cast<float>(Client::presentation_clock().now(glfwGetTime));
+    m_prev_time = m_wall_clock_time;
     m_prev_motion_valid = m_prev_view_proj_valid;
     // Scatter preparation happens before render_frame. Open admission for the
     // next rendered frame here, so nested sweeps/previews need no outer loop.
@@ -3426,6 +3610,7 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     m_mdi_stream.begin_frame();
     m_frame_stage_trace.clear();
     m_cpu_frame_t0 = std::chrono::steady_clock::now(); // CPU per-phase submit cost
+    const FrameCpuSteps::Scope prepare_step(m_cpu_steps, "Prepare");
 
     // One presentation snapshot per frame, shared by every pass
     // via RenderContext.time_seconds so converted passes are deterministic w.r.t.
@@ -3457,6 +3642,14 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
         }
     }
     const auto strike_lights = gather_lights(registry, camera.Position);
+    static_assert(kLocalShadowRangeM == GBufferPass::kTreeCasterMaxDistance);
+    if (m_runtime_lighting.local_shadows) {
+        m_local_shadow_light =
+            m_local_shadow_chooser.Choose(m_point_lights_this_frame, camera.Position, camera.Front);
+    } else {
+        m_local_shadow_chooser.Reset();
+        m_local_shadow_light = -1;
+    }
     // Underwater is a water-volume membership query, not a global height cutoff.
     // Dry caves below sea/lake level retain their air lighting.
     m_underwater_factor = world_system.IsUnderwater(camera.Position) ? 1.0f : 0.0f;
@@ -3466,10 +3659,10 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     m_last_mesh_upload_stats.asset_uploads_deferred = assets.pending;
     const auto snapshot_start = std::chrono::steady_clock::now();
     const auto& renderable_chunks = world_system.renderable_chunks_view();
+    m_last_render_pass_stats = {};
     build_chunk_snapshots(renderable_chunks);
     const auto& renderable_chunk_snapshots = m_frame_prepared.renderable_chunk_snapshots;
     m_last_mesh_upload_stats.snapshot_count = renderable_chunk_snapshots.size();
-    m_last_render_pass_stats = {};
     m_last_render_pass_stats.point_lights = m_point_lights_this_frame.size();
     m_last_render_pass_stats.strike_lights = strike_lights;
     m_last_render_pass_stats.snapshot_count = renderable_chunk_snapshots.size();
@@ -3485,8 +3678,14 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     const double snapshot_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - snapshot_start)
             .count();
-    manage_chunk_gpu_resources(renderable_chunk_snapshots, camera, snapshot_ms, presentation);
-    manage_water_gpu_resources(renderable_chunk_snapshots, camera, presentation);
+    {
+        const FrameCpuSteps::Scope step(m_cpu_steps, "TerrainUpload");
+        manage_chunk_gpu_resources(renderable_chunk_snapshots, camera, snapshot_ms, presentation);
+    }
+    {
+        const FrameCpuSteps::Scope step(m_cpu_steps, "WaterUpload");
+        manage_water_gpu_resources(renderable_chunk_snapshots, camera, presentation);
+    }
     // Keep draining near uploads while the first immutable source is being
     // prepared. A terminal refusal or deferred benchmark entry still advances
     // and draws the fallback.
@@ -3650,6 +3849,37 @@ void RenderPipeline::dispatch_stages(const Camera& camera, bool deferred_only_ca
 
     Rhi::FrameStages::begin_frame();
 
+    m_authored_view.reset();
+    if (m_authored_draws && !m_authored_draws->draws.empty()) {
+        RenderViewDescription description;
+        const glm::mat4 view = camera.GetViewMatrix();
+        const glm::mat4 projection =
+            m_frame_far_selection.effective == FarWorldMode::Ladder
+                ? m_frame_prepared.projection
+                : camera.GetProjectionMatrix(static_cast<int>(m_screen_width),
+                                             static_cast<int>(m_screen_height));
+        for (size_t i = 0; i < 16; ++i) {
+            description.view[i] = glm::value_ptr(view)[i];
+            description.projection[i] = glm::value_ptr(projection)[i];
+        }
+        // The validated view culls and measures without jitter. The raster projection
+        // used later matches the other G-buffer writers.
+        description.projection[8] = 0;
+        description.projection[9] = 0;
+        description.width = m_internal_width ? m_internal_width : m_screen_width;
+        description.height = m_internal_height ? m_internal_height : m_screen_height;
+        // Render scale rounds each axis, so match the validated aspect to that extent.
+        const bool own_raster = m_taau_enabled || m_render_scale != 1.0f;
+        if (own_raster)
+            description.projection[0] =
+                description.projection[5] * description.height / description.width;
+        description.near_plane = camera.GetNearPlane();
+        description.far_plane = camera.GetFarPlane();
+        description.revision =
+            1; // Per-frame value; external capture host owns revision publication.
+        m_authored_view = std::make_unique<RenderView>(RenderView::Validate(description));
+    }
+
     // reset the frame-graph stage trace, then record each stage id as it
     // dispatches. This is render_frame's REAL dispatch order -- the golden the declarative
     // RenderGraph (BuildLuminumbraFrameGraph) is gated against (schedule == this trace), so the
@@ -3768,34 +3998,54 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         shadow_ctx.world_system = m_frame_prepared.world_system;
         if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired &&
             m_frame_prepared.registry) {
-            m_gbuffer_pass->prepare_shadow_casters(
-                shadow_ctx, *m_frame_prepared.registry, tree_impostor_enabled());
-            m_gbuffer_pass->prepare_authored_casters(
-                shadow_ctx.frozen_replay ? nullptr : m_authored_draws.get(), camera.Position);
+            // The authored world renders under the Terrain layer only. Without it nothing
+            // would publish the residency of what the casters upload.
+            const auto authored =
+                m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain)
+                    ? m_authored_draws
+                    : nullptr;
+            if (authored && authored->equipment_count)
+                m_gbuffer_pass->prewarm_world_draws(m_root_path);
+            shadow_ctx.render_view = m_authored_view.get();
+            m_gbuffer_pass->prepare_shadow_casters(shadow_ctx,
+                                                   *m_frame_prepared.registry,
+                                                   tree_impostor_enabled(),
+                                                   authored,
+                                                   texture_pool_meter().config);
         }
         m_shadow_pass->set_tree_caster_frame(camera.Position,
                                              m_wall_clock_time,
                                              !m_gbuffer_pass->shadow_caster_positions().empty() ||
                                                  m_gbuffer_pass->has_authored_casters());
         ShadowPassInput shadow_input;
-        if (!m_far_world_paired && m_frame_prepared.registry &&
-            m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain) &&
+        const bool staticProps =
+            !m_far_world_paired && m_frame_prepared.registry &&
+            m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain);
+        if (staticProps && m_shadow_pass->tree_casters_enabled() &&
+            m_runtime_lighting.cascaded_shadows &&
+            PerformanceLevers().Enabled(PerfLever::BushShadows)) {
+            shadow_input.bush_casters = m_gbuffer_pass.get();
+        }
+        if (staticProps &&
             m_gbuffer_pass->prepare_held_items(shadow_ctx, *m_frame_prepared.registry)) {
             shadow_input.held_items = m_gbuffer_pass.get();
+        }
+        if (shadow_input.held_items || shadow_input.bush_casters) {
             shadow_input.cascade_detail = m_last_render_pass_stats.model_detail.shadow_cascades;
             shadow_input.static_model_texture_array = m_scene_textures.model_albedo();
-            shadow_input.static_model_tex = [this](const std::string& path) {
-                return static_model_tex(path);
-            };
+            shadow_input.static_model_tex = StaticModelTexLookup{m_staticModelTextures};
         }
         if (m_frame_prepared.registry) {
-            // The preset gate and range match the tree casters.
+            // Prepare once, including when only the selected fire needs shadows.
             m_gbuffer_pass->prepare_creature_casters(
                 shadow_ctx,
                 *m_frame_prepared.registry,
                 m_shadow_pass->tree_casters_enabled() &&
+                    (m_runtime_lighting.cascaded_shadows || m_local_shadow_light >= 0) &&
                     m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Skinned));
-            shadow_input.creature_casters = m_gbuffer_pass.get();
+            if (m_gbuffer_pass->has_creature_casters()) {
+                shadow_input.creature_casters = m_gbuffer_pass.get();
+            }
         }
         shadow_input.light_space_matrices = get_light_space_matrices(camera);
         shadow_input.submit_terrain = make_terrain_submitter();
@@ -3842,15 +4092,54 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
                                           .forward = camera.Front,
                                           .cascades = shadow_input.light_space_matrices});
         }
-        const Rhi::TerrainStream::PrimitiveScope primitives(m_mdi_stream);
-        const auto shadow_stats = m_shadow_pass->execute(shadow_ctx, shadow_input, caller);
-        for (std::size_t i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
-            m_last_render_pass_stats.shadow_cascade_visible_chunks[i] =
-                shadow_stats[i].visible_chunks;
-            m_last_render_pass_stats.shadow_cascade_draws[i] += shadow_stats[i].draws;
-            m_last_render_pass_stats.shadow_draws += shadow_stats[i].draws;
-            m_last_render_pass_stats.shadow_indices_drawn += shadow_stats[i].indices;
+        {
+            const Rhi::TerrainStream::PrimitiveScope primitives(m_mdi_stream);
+            const auto shadow_stats = m_shadow_pass->execute(shadow_ctx, shadow_input, caller);
+            for (std::size_t i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
+                m_last_render_pass_stats.shadow_cascade_visible_chunks[i] =
+                    shadow_stats[i].visible_chunks;
+                m_last_render_pass_stats.shadow_cascade_draws[i] += shadow_stats[i].draws;
+                m_last_render_pass_stats.shadow_draws += shadow_stats[i].draws;
+                m_last_render_pass_stats.shadow_indices_drawn += shadow_stats[i].indices;
+            }
         }
+
+        // The campfire. Its views see the casters that the sun's near cascades use.
+        if (!m_runtime_lighting.local_shadows && m_local_shadow_pass.targets().depth)
+            m_local_shadow_pass.destroy(m_render_registry);
+        LocalShadowInput local;
+        if (m_local_shadow_light >= 0)
+            local.light =
+                &m_point_lights_this_frame[static_cast<std::size_t>(m_local_shadow_light)];
+        local.submit_terrain = make_terrain_submitter();
+        if (local.light && shadow_input.creature_casters) {
+            local.submit_skinned = [this, light = local.light](const glm::mat4& view,
+                                                               const glm::vec4(&planes)[6]) {
+                return m_gbuffer_pass->draw_creature_casters(view, planes, light);
+            };
+        }
+        const bool props = m_shadow_pass->tree_casters_enabled() && !m_far_world_paired &&
+                           m_frame_prepared.registry;
+        const decltype(GBufferPassInput::static_model_tex) lookup =
+            StaticModelTexLookup{m_staticModelTextures};
+        if (props || shadow_input.held_items)
+            local.submit_casters = [&](Shader& caster, const glm::vec4(&planes)[6]) {
+                const GBufferPass::ShadowCasterView view{.camera_position = camera.Position,
+                                                         .time_seconds = m_wall_clock_time,
+                                                         .static_model_texture_array =
+                                                             m_scene_textures.model_albedo(),
+                                                         .static_model_tex = lookup,
+                                                         .planes = &planes};
+                if (props)
+                    m_gbuffer_pass->draw_shadow_casters(caster, view);
+                if (shadow_input.held_items)
+                    m_gbuffer_pass->draw_held_casters(caster, view);
+            };
+        const Rhi::TerrainStream::WithoutOcclusion all_chunks(m_mdi_stream);
+        const auto local_stats =
+            m_local_shadow_pass.execute(m_render_registry, *m_shadow_pass, local, caller);
+        m_last_render_pass_stats.shadow_draws += local_stats.draws;
+        m_last_render_pass_stats.shadow_indices_drawn += local_stats.indices;
     }
     end_gpu_pass_timer(GpuTimerPass::Shadow);
     m_cpu_frame_shadow = std::chrono::steady_clock::now(); //
@@ -3893,25 +4182,36 @@ void RenderPipeline::prepare_ground_contact(const Camera& camera) {
         m_ground_patch.Invalidate();
         m_ground_patch_world = world;
     }
+    const bool detailed = m_near_terrain_refinement.enabled();
+    // The patch is metre-spaced but a water cell can span 0.5 to 4 metres.
+    const int resolution = detailed ? world->debug_water_sim_resolution() : 0;
+    const auto grid = resolution > 0 ? glm::vec2(static_cast<float>(resolution))
+                                     : glm::vec2(WATER_SIM_RESOLUTION_X, WATER_SIM_RESOLUTION_Z);
+    const glm::vec2 water_cell = glm::vec2(CHUNK_SIZE_X, CHUNK_SIZE_Z) / grid;
+    const auto sample = [&](float x, float z) {
+        const float height = world->GetTerrainHeightAt(x, z);
+        const auto id = static_cast<std::size_t>(
+            World::MarchingCubes::TerrainSurfaceMaterialAt(*world, x, z, height));
+        const auto& lut = m_material_texture_lut;
+        const int layer = id < lut.texture_layer.size() ? lut.texture_layer[id] : -1;
+        if (layer < 0 || static_cast<std::size_t>(layer) >= layer_means.size())
+            return glm::vec4(0, 0, 0, GroundPatch::unknown);
+        const glm::vec3 mean(layer_means[static_cast<std::size_t>(layer)]);
+        const float level = detailed ? GroundPatch::BankLevel(*world, {x, z}, height, water_cell)
+                                     : GroundPatch::unknown;
+        return glm::vec4(mean * lut.albedo_scale[id] * lut.albedo_tint[id],
+                         GroundPatch::BankHeight(height, level));
+    };
     // A paired replay must see exactly the ground of the frame it repeats.
     const bool changed =
         !m_far_world_paired &&
-        m_ground_patch.Follow({camera.Position.x, camera.Position.z}, [&](float x, float z) {
-            const float height = world->GetTerrainHeightAt(x, z);
-            const auto id = static_cast<std::size_t>(
-                World::MarchingCubes::TerrainSurfaceMaterialAt(*world, x, z, height));
-            const auto& lut = m_material_texture_lut;
-            const int layer = id < lut.texture_layer.size() ? lut.texture_layer[id] : -1;
-            if (layer < 0 || static_cast<std::size_t>(layer) >= layer_means.size())
-                return glm::vec4(0, 0, 0, GroundPatch::unknown);
-            const glm::vec3 mean(layer_means[static_cast<std::size_t>(layer)]);
-            return glm::vec4(mean * lut.albedo_scale[id] * lut.albedo_tint[id], height);
-        });
+        m_ground_patch.Follow({camera.Position.x, camera.Position.z}, sample, detailed);
     if ((changed || !m_scene_textures.has_ground_patch()) &&
         !m_scene_textures.upload_ground_patch(m_ground_patch.Texels(), GroundPatch::side))
         return;
     m_scene_textures.bind_ground_patch();
-    contact = {camera.Position.x, camera.Position.z, GroundPatch::reach, 1.0f};
+    const float reach = detailed ? GroundPatch::reach : GroundPatch::basic_reach;
+    contact = {camera.Position.x, camera.Position.z, reach, 1.0f};
 }
 
 void RenderPipeline::prepare_surface_weather(const Camera& camera) {
@@ -3971,6 +4271,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         GBufferPassInput gbuffer_input;
         if (m_gpu_timers_suppressed || m_far_world_paired) {
             gbuffer_input.motion = GBufferPassInput::MotionPublication::Replay;
+            gbuffer_ctx.prev_eye = m_far_world_pair_prev_eye;
             gbuffer_ctx.prev_view_proj = m_far_world_pair_prev_view_proj;
             gbuffer_ctx.prev_time = m_far_world_pair_prev_time;
         } else {
@@ -3983,50 +4284,24 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             gbuffer_input.submitted_live_terrain = &live;
             gbuffer_input.resident_live_terrain = &m_farlod->resident_live_terrain();
         }
-        m_authored_view.reset();
-        if (m_authored_draws && !m_authored_draws->draws.empty()) {
-            RenderViewDescription description;
-            const glm::mat4 view = camera.GetViewMatrix();
-            const glm::mat4 projection =
-                gbuffer_ctx.far_world_ladder
-                    ? gbuffer_ctx.gbuffer_projection
-                    : camera.GetProjectionMatrix(static_cast<int>(m_screen_width),
-                                                 static_cast<int>(m_screen_height));
-            for (size_t i = 0; i < 16; ++i) {
-                description.view[i] = glm::value_ptr(view)[i];
-                description.projection[i] = glm::value_ptr(projection)[i];
-            }
-            // The validated view culls and measures without jitter. The raster projection
-            // below is the one every other G-buffer writer uses.
-            description.projection[8] = 0;
-            description.projection[9] = 0;
-            description.width = gbuffer_ctx.internal_w();
-            description.height = gbuffer_ctx.internal_h();
-            // Render scale rounds each axis, so match the validated aspect to that extent.
+        if (m_authored_view) {
             const bool own_raster = m_taau_enabled || m_render_scale != 1.0f;
-            if (own_raster)
-                description.projection[0] =
-                    description.projection[5] * description.height / description.width;
-            description.near_plane = camera.GetNearPlane();
-            description.far_plane = camera.GetFarPlane();
-            description.revision =
-                1; // Per-frame value; external capture host owns revision publication.
-            m_authored_view = std::make_unique<RenderView>(RenderView::Validate(description));
             gbuffer_input.authored_draws = m_authored_draws;
             gbuffer_input.authored_view = m_authored_view.get();
             gbuffer_input.authored_frustum_cull = true;
             if (own_raster) {
                 const auto jitter = gbuffer_ctx.taau_jitter_ndc;
-                auto raster = projection;
+                auto raster = gbuffer_ctx.gbuffer_projection;
                 if (!gbuffer_ctx.far_world_ladder) {
+                    raster = camera.GetProjectionMatrix(static_cast<int>(m_screen_width),
+                                                        static_cast<int>(m_screen_height));
                     raster[2][0] += jitter.x;
                     raster[2][1] += jitter.y;
                 }
-                // The ladder adds its jitter with the opposite raster sign. See g_buffer.frag.
+                // Both projections add jitter to column two. In RH perspective the
+                // rasterized NDC offset has the opposite sign because clip.w is -view.z.
                 gbuffer_input.authored_temporal =
-                    StaticTemporalView{raster,
-                                       gbuffer_ctx.prev_view_proj,
-                                       gbuffer_ctx.far_world_ladder ? -jitter : jitter};
+                    StaticTemporalView{raster, gbuffer_ctx.prev_view_proj, -jitter};
             }
         }
         // G-buffer submission also records the successful live draws supporting props.
@@ -4246,6 +4521,11 @@ void RenderPipeline::execute_stage_lighting(const Camera& camera) {
     record_frame_stage("lighting");
     m_frame_lighting_ctx = make_lighting_context(camera);
     begin_gpu_pass_timer(GpuTimerPass::Lighting);
+    if (-m_frame_lighting_ctx.cloud_state.sun_travel_dir.y >= 0.05f ||
+        m_frame_lighting_ctx.strike_light_count != 0) {
+        m_frame_lighting_ctx.cloud_field = m_lighting_pass->prepare_cloud_shadows(
+            m_frame_lighting_ctx.cloud_state, camera.Position, m_far_world_paired);
+    }
     // G-buffer establishes depth testing; plant/decal stages retain or restore it,
     // SSAO only changes bindings, and diagnostic replay restores its entry state.
     LightingPass::CallerState caller{.depth_test_enabled = true};
@@ -4331,7 +4611,7 @@ void RenderPipeline::execute_stage_skybox(const Camera& camera) {
 Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
     const auto& schedule = frame_schedule(static_cast<bool>(m_gbuffer_pass->gbuffer().authored()));
     Rendering::FrameGraphFacts facts;
-    facts.water_has_draws = !m_frame_water_input.draw_items.empty();
+    facts.water_has_draws = !m_water_draw_preparation.input().draw_items.empty();
     facts.glass_has_work =
         (!m_glass_pane_items.empty() && m_scene.glass()) || m_gbuffer_pass->static_glass();
     // The resolve stage needs the fullscreen quad and a usable shader. A resolve shader that
@@ -4358,24 +4638,17 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     const auto& renderable_chunk_snapshots = m_frame_prepared.renderable_chunk_snapshots;
     // The timing fixture needs a dry input even if a distant streamed chunk
     // contains water. Keep the graph, water pass and both skip decisions live.
-    m_frame_water_input.draw_items.clear();
-    if (!PerfLeverProbe::current &&
-        m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)) {
-        for (const auto& chunk : renderable_chunk_snapshots) {
-            auto it = m_scene.water.find(chunk.id);
-            if (it != m_scene.water.end() &&
-                WaterPreparationDrawConsumes(it->second.element_count) &&
-                (m_frame_far_selection.effective != FarWorldMode::Ladder ||
-                 it->second.PresentedLadderWaterEligible(m_water_pass->shader() &&
-                                                         m_water_pass->shader()->IsValid()))) {
-                glm::mat4 model = glm::translate(
-                    glm::mat4(1.0f),
-                    glm::vec3(chunk.coords * IVec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z)));
-                m_frame_water_input.draw_items.push_back(
-                    {model, it->second.geometry, it->second.element_count});
-            }
-        }
-    }
+    const WaterDrawPreparation::Inputs inputs{
+        .chunk_order = m_chunk_order_revision,
+        .enabled = (!PerfLeverProbe::current || !PerfLeverProbe::current->dry_water) &&
+                   m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water),
+        .ladder = m_frame_far_selection.effective == FarWorldMode::Ladder,
+        .shader_ready = m_water_pass->shader() && m_water_pass->shader()->IsValid()};
+    m_water_draw_preparation.prepare(renderable_chunk_snapshots,
+                                     m_scene,
+                                     inputs,
+                                     PerformanceLevers().Enabled(PerfLever::DrawPreparationReuse),
+                                     m_last_render_pass_stats.preparation);
     // 7. SNAPSHOT THE LIT OPAQUE+SKY SCENE, THEN WATER PASS BLENDS OVER IT.
     // Water keeps depth writes off for transparency. Drawing the sky first prevents
     // cloud/aurora sky pixels from overwriting water over far-depth/background
@@ -4414,7 +4687,7 @@ void RenderPipeline::execute_stage_water(const Camera& camera) {
     if (m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)) {
         // Consume the chunk-ordered list prepared before the opaque snapshot.
         RenderContext water_ctx = make_water_context(camera);
-        const auto& water_input = m_frame_water_input;
+        const auto& water_input = m_water_draw_preparation.input();
         begin_gpu_pass_timer(GpuTimerPass::Water);
         const WaterDrawStats water_stats = m_water_pass->execute(
             water_ctx, water_input, camera, m_water_visibility_capture_enabled);
@@ -5034,6 +5307,10 @@ void RenderPipeline::select_body_view(entt::entity owner,
     m_gbuffer_pass->select_body_view(owner, std::move(frame), pass);
 }
 
+entt::entity RenderPipeline::selected_body_view() const {
+    return m_gbuffer_pass ? m_gbuffer_pass->selected_body_view() : entt::null;
+}
+
 LodView RenderPipeline::lod_view(const Camera& camera) const {
     const auto projection = camera.GetProjectionMatrix(static_cast<int>(m_screen_width),
                                                        static_cast<int>(m_screen_height));
@@ -5075,8 +5352,7 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
         return false;
     // Preserve historical selections and any explicit non-default interval table.
     auto intervals = resolved.values.shadow_cascade_update_interval_frames;
-    if (resolved.preset_revision == luminumbra::core::kGraphicsPresetRevision &&
-        intervals == ShadowCascadeSchedule::kEveryFrame) {
+    if (resolved.preset_revision >= 5 && intervals == ShadowCascadeSchedule::kEveryFrame) {
         if (resolved.base_preset == luminumbra::core::GraphicsPreset::Low)
             intervals = {1, 2, 4, 4};
         else if (resolved.base_preset == luminumbra::core::GraphicsPreset::Medium)
@@ -5099,7 +5375,12 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     const auto policy = legacy ? LodPolicy{} : LodPolicy::ForPreset(resolved.base_preset);
     const bool lodChanged = m_lod_policy.bias != policy.bias;
     m_lod_policy = policy;
-    m_foliage_pass->set_fade_distances(config.grass_fade_start_m, config.grass_fade_end_m, policy);
+    // Ultra now stores the final grass distances. Keep the historical 1.25x
+    // range for earlier selections and the usual mesh bias for every tier.
+    const bool final_range = resolved.preset_revision >= 6 &&
+                             resolved.base_preset == luminumbra::core::GraphicsPreset::Ultra;
+    m_foliage_pass->set_fade_distances(
+        config.grass_fade_start_m, config.grass_fade_end_m, final_range ? LodPolicy{} : policy);
     m_farlod->set_horizon(config.far_radius_m, config.far_outer_clip_m);
     set_volumetric_quality(config.volumetric_quality);
     m_bloom_quality = config.bloom_quality;
@@ -5112,12 +5393,16 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     // Reserve space for the three model arrays and skins alongside terrain.
     // Only reload on crossing the threshold, never during per-frame sampling.
     const auto skins = m_scene_textures.skinned_set_count();
-    const auto full = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, 0, skins) +
-                      m_scene_textures.model_page_bytes();
+    auto& skin_pages = m_scene_textures.skinned_pages();
+    skin_pages.configure(SkinnedPageLimitFor(resolved.base_preset, pool.budget));
+    const auto pages = m_scene_textures.model_page_bytes() + m_scene_textures.cover_page_bytes() +
+                       skin_pages.reserve();
+    const auto full =
+        Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, 0, skins) + pages;
     const unsigned first = full >= pool.budget * 9 / 10 ? 1u : 0u;
     if (m_started && (m_treeImpostorsEnabled || m_treeAtlasPlan.first)) {
-        pool.pinned = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, first, skins) +
-                      m_scene_textures.model_page_bytes();
+        pool.pinned =
+            Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, first, skins) + pages;
         try {
             refresh_tree_atlases(pool, config.shared_tree_impostors);
         } catch (const std::exception& e) {
@@ -5200,7 +5485,7 @@ void RenderPipeline::clear_all_chunk_data() {
     m_near_terrain_upload_queue.clear();
     m_near_terrain_refinement.clear();
     m_water_upload_queue.clear();
-    m_frame_water_input.draw_items.clear();
+    invalidate_draw_preparation();
     m_scene.clear();
     ++m_shadow_terrain_revision;
     LUMINUMBRA_CORE_INFO("Cleared chunk render data cache");
@@ -5442,7 +5727,7 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_near_terrain_upload_queue.clear();
     m_near_terrain_refinement.clear();
     m_water_upload_queue.clear();
-    m_frame_water_input.draw_items.clear();
+    invalidate_draw_preparation();
     m_mdi_stream.destroy_mdi_buffers();
     m_mdi_command_scratch.clear();
     m_mdi_command_scratch.shrink_to_fit();
@@ -5455,6 +5740,7 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_lighting_pass->destroy_lighting_fbo(m_render_registry);
     m_gbuffer_pass->destroy_gbuffer(m_render_registry);
     m_shadow_pass->destroy_shadow_map(m_render_registry);
+    m_local_shadow_pass.destroy(m_render_registry);
     m_ssao_pass->destroy_ssao(m_render_registry);
     m_taau_pass->destroy(m_render_registry); // registry-owned output-res history and replay
     destroy_halfres_cloud();                 // render-optimization: reduced-res sky-dome target
@@ -5609,6 +5895,8 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
                   preparation_ms,
                   limits.milliseconds};
     const auto elapsed = [&] {
+        if (m_upload_elapsed_clock)
+            return m_upload_elapsed_clock();
         return preparation_ms +
                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
                    .count();
@@ -5622,6 +5910,21 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
             return m_scene.chunks;
     }();
     constexpr u32 inactive_ttl = Water ? 30 : 15;
+    // Water distance affects queue priority only. A scan with no candidates,
+    // failures or inactive records has no work until one of its inputs changes.
+    // Keep the measurement above live, including on the fast path.
+    const bool current_inventory =
+        m_snapshots_valid && &chunks == &m_frame_prepared.renderable_chunk_snapshots;
+    const bool ladder = m_frame_far_selection.effective == FarWorldMode::Ladder;
+    if constexpr (Water) {
+        if (current_inventory && m_settled_water_revision == m_scene.water_revision() &&
+            m_settled_water_ladder == ladder &&
+            PerformanceLevers().Enabled(PerfLever::DrawPreparationReuse)) {
+            ++m_last_render_pass_stats.preparation.water_scans_skipped;
+            return;
+        }
+        m_settled_water_revision.reset();
+    }
     auto& resource_frame = Water ? m_water_resource_frame : m_terrain_resource_frame;
     resource_frame = NextRenderFrameStamp(resource_frame, records);
     auto& candidates = m_upload_candidate_scratch;
@@ -5727,10 +6030,12 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
 
     auto& expired = m_expired_scratch;
     expired.clear();
+    bool all_active = true;
     for (auto& [id, data] : records) {
-        if (data.last_seen_frame == resource_frame)
+        if (data.last_seen_frame == resource_frame) {
             data.frames_since_inactive = 0;
-        else {
+        } else {
+            all_active = false;
             if constexpr (!Water) {
                 m_near_terrain_refinement.forget(id);
             }
@@ -5875,6 +6180,11 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
     if (queue.size() || (!Water && m_near_terrain_upload_queue.size()))
         (Water ? stats.water_nearest_deferred_distance_sq
                : stats.terrain_nearest_deferred_distance_sq) = nearest_deferred;
+    if (Water && current_inventory && all_active && stats.water_upload_candidates == 0 &&
+        queue.size() == 0) {
+        m_settled_water_revision = m_scene.water_revision();
+        m_settled_water_ladder = ladder;
+    }
     // Release snapshot owners at the same boundary as the local candidate lists.
     candidates.clear();
     refinement_candidates.clear();
@@ -6108,7 +6418,8 @@ bool RenderPipeline::share_leaf_texture(const std::string& mesh_path) {
     const auto* leaves = static_model_tex(kLeafSprayKey);
     if (!leaves)
         return false;
-    const StaticModelTex shared = *leaves; // Inserting may move the source.
+    StaticModelTex shared = *leaves; // Inserting may move the source.
+    shared.flipBackNormals = false;
     m_staticModelTextures.insert_or_assign(mesh_path, shared);
     return true;
 }

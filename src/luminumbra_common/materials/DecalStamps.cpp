@@ -274,6 +274,10 @@ std::string_view StampKindName(StampKind value) {
             return "scorch";
         case StampKind::Splatter:
             return "splatter";
+        case StampKind::Bootprint:
+            return "bootprint";
+        case StampKind::Pawprint:
+            return "pawprint";
         case StampKind::Count:
             break;
     }
@@ -755,6 +759,35 @@ Texel Splatter(std::int32_t x, std::int32_t y, std::uint32_t seed) {
     return t;
 }
 
+std::int32_t
+EllipseCoverage(std::int32_t x, std::int32_t y, std::int32_t cy, std::int32_t rx, std::int32_t ry) {
+    const std::int64_t u = static_cast<std::int64_t>(x) * kUnit / rx;
+    const std::int64_t v = static_cast<std::int64_t>(y - cy) * kUnit / ry;
+    return Coverage((kUnit - ISqrt(u * u + v * v)) * std::min(rx, ry) / kUnit);
+}
+
+// Both prints point along +Y, the way the walker was going.
+Texel Bootprint(std::int32_t x, std::int32_t y, std::uint32_t seed) {
+    const std::int32_t sole = EllipseCoverage(x, y, 150, 170, 290);
+    const std::int32_t heel = EllipseCoverage(x, y, -320, 135, 140);
+    const bool tread = ((y % 110) + 110) % 110 < 36;
+    Texel t;
+    t.alpha = std::max(sole, heel) * (200 + ValueNoise(x, y, 8, seed) * 55 / 255) / 255;
+    t.gray = (tread ? 120 : 70) + ValueNoise(x, y, 14, seed) / 8;
+    return t;
+}
+
+Texel Pawprint(std::int32_t x, std::int32_t y, std::uint32_t seed) {
+    std::int32_t coverage = EllipseCoverage(x, y, -130, 210, 170);
+    constexpr std::int32_t kToes[4][2] = {{-270, 90}, {-105, 240}, {105, 240}, {270, 90}};
+    for (const auto& toe : kToes)
+        coverage = std::max(coverage, DiscCoverage(x, y, toe[0], toe[1], 92));
+    Texel t;
+    t.alpha = coverage * (200 + ValueNoise(x, y, 8, seed) * 55 / 255) / 255;
+    t.gray = 70 + ValueNoise(x, y, 12, seed) / 8;
+    return t;
+}
+
 Texel Generate(StampKind kind, std::int32_t x, std::int32_t y, std::uint32_t seed) {
     switch (kind) {
         case StampKind::MakerMark:
@@ -769,6 +802,10 @@ Texel Generate(StampKind kind, std::int32_t x, std::int32_t y, std::uint32_t see
             return Scorch(x, y, seed);
         case StampKind::Splatter:
             return Splatter(x, y, seed);
+        case StampKind::Bootprint:
+            return Bootprint(x, y, seed);
+        case StampKind::Pawprint:
+            return Pawprint(x, y, seed);
         case StampKind::Count:
             break;
     }

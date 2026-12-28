@@ -46,6 +46,12 @@ bool ResolveResources(const BodyProfile& profile,
             out.speed_ppm = static_cast<std::int32_t>(RoundDiv(out.speed_ppm * 65LL, 100));
         }
     }
+    const auto condition = [](std::int64_t value, std::int32_t ppm) {
+        return RoundDiv(value * std::clamp(ppm, 0, kRigUnit), kRigUnit);
+    };
+    out.speed_ppm = static_cast<std::int32_t>(condition(out.speed_ppm, load.condition.speed_ppm));
+    out.recovery_gain =
+        static_cast<std::uint16_t>(condition(out.recovery_gain, load.condition.recovery_ppm));
     out.stamina_enabled = enabled("stamina");
     if (out.stamina_enabled) {
         if (state.fatigue > 4000 || state.stamina > 10000 - state.fatigue)
@@ -60,6 +66,15 @@ bool ResolveResources(const BodyProfile& profile,
 
 std::uint16_t
 AdvanceResources(bool enabled, bool sprint, bool idle, BodyResources& clocks, BodyState& proposed) {
+    return AdvanceResources(enabled, sprint, idle, BodyModifiers{}.recovery_gain, clocks, proposed);
+}
+
+std::uint16_t AdvanceResources(bool enabled,
+                               bool sprint,
+                               bool idle,
+                               std::uint16_t recovery_gain,
+                               BodyResources& clocks,
+                               BodyState& proposed) {
     if (!enabled)
         return 0;
     auto& fatigue = proposed.fatigue;
@@ -79,7 +94,7 @@ AdvanceResources(bool enabled, bool sprint, bool idle, BodyResources& clocks, Bo
         clocks.rest = 150; // already rested, do not reapply the initial delay
     }
     if (clocks.rest > 15)
-        stamina = static_cast<std::uint16_t>(std::min(10000 - fatigue, stamina + 30));
+        stamina = static_cast<std::uint16_t>(std::min(10000 - fatigue, stamina + recovery_gain));
     return 0;
 }
 

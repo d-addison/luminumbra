@@ -423,12 +423,14 @@ class RuntimeConfigSourceContract(unittest.TestCase):
     def test_moon_override_diagnostics_stay_in_one_time_initializers(self):
         for filename, initializer, variable, fallback in (
                 ("rendering/passes/LightingPass.cpp", "staticconstfloats_moon_wrap_floor=",
-                 "wrap_floor", "0.25f"),
+                 "wrap_floor", "kMoonWrapFloor"),
                 ("rendering/RenderPipeline.cpp", "staticconstfloats_moon_env=",
                  "illumination", "-1.0f")):
             with self.subTest(filename=filename):
                 source = compact_cpp((ROOT / "src/luminumbra_client" / filename)
                                      .read_text(encoding="utf-8"))
+                if variable == "wrap_floor":
+                    self.assertIn("constexprfloatkMoonWrapFloor=0.09f;", source)
                 body = cpp_block(source, initializer)
                 self.assertIn(f"float{variable}={fallback};", body)
                 checked_return = f"if(Core::ParseNumber(*value,{variable}))return{variable};"
@@ -472,11 +474,11 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                 "want_chunk?(regional_digests?HashAuthorityRegions(*regional_digests,cursor):streamed):std::string()",
                 "sub=ComputeWorldStreamingStateSubHashes(state,cursor,requested,work);",
                 "sub.entities=StableChecksum(entity_snapshot_json);",
-                "ComposeCompositeWorldHash(chunk,runtime)"):
+                "ComposeCompositeWorldHash(chunk,runtime,want_sub?&sub.contributors:nullptr)"):
             self.assertIn(expression, capture)
         # The composite keeps the seven legacy slots; container state rides the contributor suffix.
         self.assertIn("ComposeWorldHash(chunk,runtime.wind,runtime.weather,runtime.aether,"
-                      "runtime.scent,runtime.ecology,runtime.plant,contributors)", service)
+                      "runtime.scent,runtime.ecology,runtime.plant,contributors,named)", service)
         self.assertIn("parts==AuthorityCaptureParts::StreamedAndSubHashes", capture)
         fold = cpp_block(service, "std::stringHashAuthorityRegions(")
         self.assertEqual(service.count('"authoritative_chunks:v2:"'), 1)
@@ -764,9 +766,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertNotIn("if(exit_code==0)exit_code=1;", final)
 
     def test_all_initialization_refusals_share_normal_teardown(self):
-        self.assertIn("startup.start(Rhi::Backend::Gl);", self.client)
-        self.assertNotIn("SelectedBackendFromEnv(", self.client)
-        self.assertIn("returnfailure.exit_code;", cpp_block(self.client, "if(!boot.effective)"))
+        # LUMIN_RHI and the saved setting choose; an unset request stays on OpenGL.
+        self.assertIn('ReadEnvironment("LUMIN_RHI")', self.client)
+        self.assertIn("startup.start(backend_request.backend);", self.client)
+        self.assertIn("returnRhi::BackendRefusal(adapter).empty();", self.client)
+        self.assertIn("factory.refusal=Rhi::BackendRefusal;", self.client)
+        self.assertIn("returnboot.failures.back().exit_code;",
+                      cpp_block(self.client, "if(!boot.effective)"))
         attempt = cpp_block(self.startup, "voidStartup::attempt(")
         for hook in ("select(adapter)", "initialize()", "create_window()", "load_graphics()",
                      "create_imgui()", "start_platform()", "start_imgui_renderer()", "start_ui()"):
@@ -789,7 +795,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertEqual(self.client.count("window_host.shutdown();"), 1)
         self.assertEqual(self.host.count("glfwDestroyWindow(m_window);"), 1)
         self.assertEqual(self.host.count("glfwTerminate();"), 1)
-        self.assertEqual(self.client.count("startup.teardown_client("), 2)
+        self.assertIn("startup.teardown_client();returnplayed?0:2;", self.client)
+        self.assertEqual(self.client.count("startup.teardown_client("), 3)
 
     def test_client_loads_runtime_defaults_before_explicit_override(self):
         load = ("g_systemConfig=luminumbra::core::SystemConfig::LoadFromRuntimeRoot("
@@ -1693,9 +1700,21 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("chunk=m_durable_chunk_loader(coords);", worker)
         self.assertLess(worker.index("chunk->get_coords()!=coords"),
                         worker.index("if(prepare_water)"))
-        self.assertIn("ComputeHighWaterSeedInputs(*inputs,coords,*this);", worker)
+        self.assertIn("ComputeHighWaterSeedColumn(*inputs,coords,WaterSeedSite::DurableLoad);", worker)
         self.assertLess(read.index("RunWorkerBoundary("),
-                        read.index("m_durable_chunk_fault(error.what())"))
+                        read.index("record_durable_read_failure(error.what());returnnullptr;"))
+        fault = cpp_block(world, "SHIELD_WorldSystem::record_durable_read_failure(")
+        self.assertLess(fault.index("m_durable_read_failed=true;"),
+                        fault.index("m_durable_chunk_fault(message)"))
+        # A worker loads the column itself: its pool may be waiting for this read.
+        inspect = cpp_block(world, "SHIELD_WorldSystem::inspect_water_column(")
+        self.assertIn("if(!JobSystem::is_worker_thread()){"
+                      "committed=read_committed_chunk(coords);}elseif(m_durable_chunks.contains(id))",
+                      inspect)
+        own_read = cpp_block(inspect, "elseif(m_durable_chunks.contains(id))")
+        self.assertIn("committed=m_durable_chunk_loader(coords);", own_read)
+        self.assertNotIn("RunWorkerBoundary(", own_read)
+        self.assertIn("record_durable_read_failure(error.what());returnnullptr;", own_read)
         helper = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorkerBoundary.h")
                              .read_text(encoding="utf-8"))
         self.assertIn("jobs->io_executor().dispatch(&Task::Execute,task,operation)", helper)
@@ -2206,7 +2225,7 @@ class StreamingLifecycleSourceContract(unittest.TestCase):
         self.assertIn("std::memory_order_acq_rel,std::memory_order_acquire));"
                       "notify_lifecycle_change();returntrue;", transition)
         self.assertIn("m_lifecycle_changes->take(m_pending_lifecycle)", self.index)
-        ready = cpp_block(self.world, "boolSHIELD_WorldSystem::EnsureSurfaceReadyNear(")
+        ready = cpp_block(self.world, "Core::StepsSHIELD_WorldSystem::PrepareSurfaceNear(")
         self.assertIn("set_renderable_chunk_state(*chunk,ChunkState::Meshing)", ready)
         self.assertIn("set_renderable_chunk_state(*chunk,ChunkState::Ready)", ready)
         worker = cpp_block(ready, "build_jobs.emplace_back([this,build_chunk,seed_inputs]()")
@@ -2214,7 +2233,8 @@ class StreamingLifecycleSourceContract(unittest.TestCase):
         # Collision publication refreshes the candidate index on the host thread,
         # after the workers finish; workers must still only enqueue state changes.
         self.assertEqual(ready.count("m_activation_index.observe_collision(*chunk);"), 1)
-        self.assertLess(ready.index("for(auto&job:build_jobs){job();}"),
+        self.assertLess(ready.index("for(auto&job:build_jobs){co_yieldCore::Steps::Pause{};"
+                                   "if(stop.stop_requested())break;job();++completed_builds;}"),
                         ready.index("m_activation_index.observe_collision(*chunk);"))
         collision = ready[ready.index("std::size_tcollision_count=0;"):]
         self.assertIn("m_activation_index.observe_collision(*chunk);", collision)

@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "tools/assets"))
 sys.path.insert(0, str(ROOT / "tools/blender"))
 sys.path.insert(0, str(ROOT / "tools/blender/authoring/service"))
 import acquire
+import kit_basis
 import kit_lods
 import asset_kit
 from luminumbra_author.contracts import file_digest, parse_json
@@ -114,8 +115,9 @@ def catalog(library=LIBRARY):
                 ROOT / "data/common/physical_materials.json"))
             morphs = frozenset(lod["glb"] for part in document["parts"]
                                if part.get("prop", {}).get("morph") for lod in part["lods"])
-            if any(lod["glb"] in morphs for part in document["parts"]
-                   if not part.get("prop", {}).get("morph") for lod in part["lods"]):
+            if any(path in morphs for part in document["parts"]
+                   if not part.get("prop", {}).get("morph")
+                   for path, _ in asset_kit.part_files(part)):
                 raise ValueError(f"{name}: GLB shared between mesh and morph profiles")
         expected = {path: item["sha256"] for path, item in members.items() if path != MANIFEST}
         assets = {**document["glbs"], **document.get("fracture_sidecars", {})}
@@ -216,7 +218,21 @@ def download(url, target, identity):
         raise ValueError(f"bundle {target.name}: {error}") from error
 
 
-def fetch(kit, root, cache, *, offline=False, archive=None, processor=None):
+def load_library(library_args):
+    if library_args:
+        import matlib
+        root, pin, registry = library_args
+        return pin, matlib.load(root, pin, registry)[1]
+    return None
+
+
+def fetch(kit, root, cache, *, offline=False, archive=None, processor=None, library=None,
+          library_args=None):
+    # Only staged deliveries need the library during fetch. Defer opening a
+    # command-line pack until the pinned manifest has established that need.
+    def plant_library():
+        return library if library is not None else load_library(library_args)
+
     key = kit.archive["sha256"]
     destination = acquire.checked_path(root, f"{kit.name}/{key}")
     cached = acquire.checked_path(cache, key + ".zip")
@@ -236,7 +252,7 @@ def fetch(kit, root, cache, *, offline=False, archive=None, processor=None):
             raise ValueError(f"corrupt cached bundle {source}")
         if source is not None and destination.exists():
             acquire.verify_install(destination, kit.members)
-            validate_parts(kit, destination, processor)
+            validate_parts(kit, destination, processor, plant_library=plant_library)
             return destination
 
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -244,7 +260,7 @@ def fetch(kit, root, cache, *, offline=False, archive=None, processor=None):
         stage = Path(work) / "kit"
         if source is not None:
             extract(source, stage, kit.members)
-            validate_parts(kit, stage, processor)
+            validate_parts(kit, stage, processor, plant_library=plant_library)
         else:
             if archive is None and kit.name == FIXTURE:
                 archive = fixture_archive(Path(work))
@@ -254,7 +270,7 @@ def fetch(kit, root, cache, *, offline=False, archive=None, processor=None):
                 candidate = Path(pending) / cached.name
                 download(url, candidate, kit.archive)
                 extract(candidate, stage, kit.members)
-                validate_parts(kit, stage, processor)
+                validate_parts(kit, stage, processor, plant_library=plant_library)
                 os.replace(candidate, cached)
         if destination.exists():
             acquire.verify_install(destination, kit.members)
@@ -314,14 +330,39 @@ def texture_counts(output, direct=()):
     return totals
 
 
-def validate_parts(kit, directory, processor, library=None):
+def plant_files(manifest, directory, library=None, *, processor=None):
+    """Validate all authored stages with the same profile as the kit reader."""
+    def read(name):
+        return acquire.checked_path(directory, name).read_bytes()
+
+    return set(asset_kit.check_plant_members(manifest["parts"], read, library, [],
+                                             processor=processor))
+
+
+def validate_parts(kit, directory, processor, library=None, *, plant_library=None):
+    # Plant stages pass the kit reader and the per-file report; each image decodes once.
+    with kit_basis.shared_decodes() as decodes:
+        return _validate_parts(kit, directory, processor, library, plant_library, decodes)
+
+
+def _validate_parts(kit, directory, processor, library, plant_library, decodes):
+    manifest = parse_json((directory / MANIFEST).read_bytes())
+    parts = manifest.get("parts", [])
+    plants = asset_kit.plant_members(parts)
+    if plants and plant_library is not None:
+        library = plant_library()
+    if plants:
+        # Budgets and the explicit processor go through the same reader the kit uses.
+        plant_files(manifest, directory, library, processor=processor)
+        decodes.next_pass()
     profiles = {}
     wind_glbs = set()
     for name in kit.members:
         if name == MANIFEST or name.endswith(".fracture.json"):
             continue
         profile = "morph" if name in kit.morphs else "kit"
-        report, status = report_for_path(directory / name, profile=profile, matlib=library, processor=processor)
+        report, status = report_for_path(directory / name, profile=profile, matlib=library,
+                                         processor=processor, grows=plants.get(name))
         if status:
             raise ValueError(f"{name}: {report['findings']}")
         if report.get("wind"):
@@ -330,15 +371,25 @@ def validate_parts(kit, directory, processor, library=None):
         profiles[name] = (detected, report.get("finishes"), report.get("direct_textures"),
                           report.get("body"))
     if wind_glbs:
-        validate_wind_lods(parse_json((directory / MANIFEST).read_bytes())["parts"], wind_glbs)
+        validate_wind_lods(parts, wind_glbs)
     return profiles
 
 
-def compile_static_lods(kit, directory, manifest, processor, work):
+def compile_static_lods(kit, directory, manifest, processor, work, options=()):
     """Read back every authored and generated mesh against the reviewed canonical pin."""
     subprocess.run([processor, directory, work, "--kit-manifest", kit.world_content_sha256,
-                    ROOT / "data/common/physical_materials.json"], check=True)
+                    ROOT / "data/common/physical_materials.json", *options], check=True)
     return kit_lods.readback(Path(work), manifest, kit.world_content_sha256)
+
+
+def standalone_kit(manifest):
+    return (manifest["schema"] == asset_kit.SCHEMA_V2
+            and all(part["kind"] == "prop" or "plant_growth" in part
+                    for part in manifest["parts"]))
+
+
+def static_parts(manifest):
+    return all(not part.get("prop", {}).get("morph") for part in manifest["parts"])
 
 
 def admit(kit, directory, checker, processor, library_args=None, *, strict=False,
@@ -351,17 +402,13 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         if manifest["schema"] == asset_kit.SCHEMA_V2:
             materials = asset_kit.material_ids(ROOT / "data/common/physical_materials.json")
         asset_kit.load_manifest(manifest, strict=True, materials=materials)
-    library = None
-    options = []
-    if library_args:
-        import matlib
-        root, pin, registry = library_args
-        library = pin, matlib.load(root, pin, registry)[1]
-        options = ["--matlib", *library_args]
-    if "fracture_sidecars" in manifest:
+    library = load_library(library_args)
+    options = ["--matlib", *library_args] if library_args else []
+    plants = asset_kit.plant_members(manifest.get("parts", []))
+    if "fracture_sidecars" in manifest or plants:
         asset_kit.load_manifest(manifest, asset_kit.read_glbs(manifest, directory),
                                 asset_kit.material_ids(ROOT / "data/common/physical_materials.json"),
-                                library=library)
+                                library=library, processor=processor)
     profiles = validate_parts(kit, directory, processor, library)
 
     compiled = None
@@ -371,29 +418,43 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         for key, count in texture_counts(output, direct).items():
             totals[key] += count
 
-    if (manifest["schema"] == asset_kit.SCHEMA_V2
-            and all(part["kind"] == "prop" for part in manifest["parts"])):
-        # Standalone prop bundles use LoadAssetKit and its canonical manifest
-        # pin. The processor compiles all render levels in one clean directory.
+    standalone = standalone_kit(manifest)
+    if standalone and not plants and kit.part_sound is not None:
+        raise ValueError("prop audio comes from physical materials")
+    if not standalone or kit.part_sound is not None:
+        if checker is None:
+            if not standalone:
+                raise ValueError("Atlas admission requires --checker world_content_kit_test")
+            raise ValueError("Part sounds require --checker world_content_kit_test")
+        command = [checker, "--admit", directory, kit.world_content_sha256]
         if kit.part_sound is not None:
-            raise ValueError("prop audio comes from physical materials")
+            command.extend(kit.part_sound)
+        subprocess.run(command, check=True)
+    if standalone:
+        # Compile the prop and adult chains together against the canonical pin.
         # LOD generation needs static geometry. Morph props keep their single
         # level and go through individual compilation and readback below.
-        if all(not part["prop"].get("morph", False) for part in manifest["parts"]):
+        if static_parts(manifest):
             with tempfile.TemporaryDirectory(dir=directory.parent) as work:
-                compiled = compile_static_lods(kit, directory, manifest, processor, work)
+                # Keep the original prop-only compiler invocation. Staged bundles
+                # have already joined every prop slot to the supplied library.
+                compiled = compile_static_lods(kit, directory, manifest, processor, work,
+                                               options if plants else ())
                 if renderer is not None:
                     from kit_turntable import compare_lods
-                    reports = lod_reports if lod_reports is not None else directory.parent / "lod-reports"
+                    reports = lod_reports if lod_reports is not None else (
+                        directory.parent / "lod-reports")
                     compare_lods(directory, Path(work), processor, renderer, compiled,
-                                 reports / f"{kit.name}.json")
+                                 reports / f"{kit.name}.json", plants=plants,
+                                 pack=library if plants else None,
+                                 library_args=library_args if plants else None)
                 for levels in compiled["parts"].values():
                     for level in levels:
                         if not level["generated"]:
                             _, _, direct, _ = profiles[level["material_glb"]]
                             if direct:
                                 count_maps(Path(work) / level["mesh"], direct)
-            # Fracture GLBs still go through individual compilation and readback.
+            # Keep fracture GLBs and non-adult stages for individual readback.
             for part in manifest["parts"]:
                 for lod in part["lods"]:
                     profiles.pop(lod["glb"], None)
@@ -409,13 +470,6 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
                                                     processor=processor)
                         measurements[name] = indexed_triangles(doc), texture_edge(doc, data)
                     asset_kit.check_detail(part, lod["level"], *measurements[name])
-    else:
-        if checker is None:
-            raise ValueError("Atlas admission requires --checker world_content_kit_test")
-        command = [checker, "--admit", directory, kit.world_content_sha256]
-        if kit.part_sound is not None:
-            command.extend(kit.part_sound)
-        subprocess.run(command, check=True)
     # Mixed morph bundles compile static members individually.
     tails = {lod["glb"] for part in manifest.get("parts", ()) for lod in part["lods"] if lod["level"] == 4}
     for name, (profile, finishes, direct, body) in profiles.items():
@@ -423,7 +477,9 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         # identically named LODs in different producer subdirectories.
         with tempfile.TemporaryDirectory(dir=directory.parent) as work:
             output = Path(work) / ("part.lmorph" if profile == "morph" else "part.lmesh")
-            subprocess.run([processor, directory / name, output, "--kit", *options], check=True)
+            context = ["--plant-manifest", directory / MANIFEST] if name in plants else []
+            subprocess.run([processor, directory / name, output, "--kit", *context, *options],
+                           check=True)
             try:
                 if profile == "morph":
                     from kit_geometry import lmor
@@ -444,13 +500,17 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
                 # Library-bound parts sample shared tiles and write no texture index.
                 if direct or library is None or Path(f"{output}.textures.json").exists():
                     count_maps(output, direct)
-                if info["format"] not in {"static": ("LMSH", "LMS3", "LMS4", "LMS5"), "skinned": ("LMS2",)}[profile]:
+                formats = {"static": ("LMSH", "LMS3", "LMS4", "LMS5"), "skinned": ("LMS2",)}
+                if name in plants:
+                    formats["static"] = ("LMS6",) if plants[name] else ("LMS5",)
+                if info["format"] not in formats[profile]:
                     raise ValueError("compiled mesh profile mismatch")
                 for clip in output.parent.glob("*.lanim"):
                     clip_info(clip.read_bytes(), info["joint_ids"], info.get("morph"))
                 if finishes is not None:
                     table = output.with_suffix(".finishes.json")
-                    subprocess.run([processor, directory / name, table, "--kit"], check=True)
+                    subprocess.run([processor, directory / name, table, "--kit", *context],
+                                   check=True)
                     if parse_json(table.read_bytes()) != finishes:
                         raise ValueError("finish table differs from validated materials")
             except (OSError, ValueError) as error:
@@ -475,10 +535,11 @@ def main():
         command.add_argument("--cache", type=Path, default=ROOT / ".asset-cache")
         command.add_argument("--archive", type=Path, help="verify a local ZIP even on cache hits")
         command.add_argument("--offline", action="store_true")
+        command.add_argument("--matlib", nargs=3, metavar=("DIR", "SHA256", "REGISTRY"))
         if action == "admit":
             command.add_argument("--strict", action="store_true", help="reject small species groups")
-            command.add_argument("--matlib", nargs=3, metavar=("DIR", "SHA256", "REGISTRY"))
-            command.add_argument("--checker", type=Path, help="world_content_kit_test binary, required for Atlas")
+            command.add_argument("--checker", type=Path,
+                                 help="world_content_kit_test, required for Atlas or part sounds")
             command.add_argument("--renderer", type=Path, help="gate static LOD chains with kit_turntable")
             command.add_argument("--lod-reports", type=Path, help="directory for LOD visual reports")
         command.add_argument("--processor", type=Path, required=action == "admit", help="asset_processor binary")
@@ -497,7 +558,7 @@ def main():
     for name in ([args.bundle] if args.bundle else kits):
         kit = kits[name]
         directory = fetch(kit, args.root, args.cache, offline=args.offline, archive=args.archive,
-                          processor=args.processor)
+                          processor=args.processor, library_args=args.matlib)
         print(f"Verified {name} at {directory}", flush=True)
         if args.action == "admit":
             compiled = admit(kit, directory, args.checker, args.processor, args.matlib,

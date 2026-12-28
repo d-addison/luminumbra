@@ -2,8 +2,10 @@
 
 #include "GraphicsDevice.h"
 
+#include <array>
 #include <cstddef>
 #include <optional>
+#include <span>
 
 namespace Luminumbra::Rendering {
 struct FoliageQualificationEvidence;
@@ -78,8 +80,20 @@ struct FoliageInputs {
     float moon_illumination;
     const CloudRenderState& cloud_state;
     TextureHandle motion_vectors{};
+    CloudShadowField cloud_field{};
 };
 FoliageInputs foliage_inputs(const RenderContext&, RenderResourceRegistry&);
+
+// The surface of kit ground cover, as shaded by foliage.frag. Three array images (colour, normal,
+// occlusion/roughness/metallic/thickness) with one layer for every page, and three vec4 for
+// every page in the order of the u_coverPage comment in foliage.frag. Left empty, every card
+// takes the drawn blade, and so does a page whose third vec4 does not set its z to one.
+struct CoverMaps {
+    static constexpr std::size_t max_pages = 16;
+    static constexpr std::size_t vectors_per_page = 3;
+    std::array<TextureHandle, 3> maps{};
+    std::span<const Vec4> pages{};
+};
 
 struct FoliageDraw {
     static constexpr HistoryClass history_class = HistoryClass::Foliage;
@@ -100,10 +114,12 @@ struct FoliageDraw {
     const SurfaceWeatherFrame* surface_weather = nullptr;
     float season_phase = 0;
     std::span<const u32> packed_ramps{};
+    Vec3 prev_camera = camera;
     Mat4 prev_view_proj{0.0f};
     Vec2 jitter_ndc{0.0f, 0.0f};
     float prev_time = 0.0f;
     bool sway_motion_enabled = true;
+    CoverMaps cover{};
 };
 
 struct FoliageResult {

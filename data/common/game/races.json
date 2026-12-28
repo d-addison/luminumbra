@@ -1,0 +1,48 @@
+{
+  "schema": "luminumbra.race_bodies.v1",
+  "races": {
+    "lowhead": {
+      "note": "Each race has its own view height. The capsule, stride and speeds stay the shared body so that every player moves under the same rules and the saved spawn anchor keeps its meaning.",
+      "selectable": true,
+      "eye_height_mm": 1500,
+      "view_forward_mm": 368,
+      "stance_eye_mm": [1500, 958, 284],
+      "stance_forward_mm": [368, 533, 357],
+      "wall_reach_mm": [700, 900, 650],
+      "body_height_mm": 1620
+    },
+    "dipsnout": {
+      "note": "Same shared capsule, stride and speeds as every race.",
+      "selectable": true,
+      "eye_height_mm": 1620,
+      "view_forward_mm": 63,
+      "stance_eye_mm": [1620, 1098, 419],
+      "stance_forward_mm": [63, 350, 107],
+      "view_forward_by_pitch": [[0, 63], [-45, 83], [-90, 333]],
+      "wall_reach_mm": [700, 900, 700],
+      "body_height_mm": 1850
+    },
+    "sen": {
+      "note": "Villager figure, not a player race.",
+      "selectable": false,
+      "eye_height_mm": 1500,
+      "view_forward_mm": 63,
+      "stance_eye_mm": [1500, 1026, 397],
+      "stance_forward_mm": [63, 356, 116],
+      "view_forward_by_pitch": [[0, 63], [-45, 83], [-90, 333]],
+      "wall_reach_mm": [700, 900, 700],
+      "body_height_mm": 1660
+    },
+    "ilo": {
+      "note": "Villager figure, not a player race.",
+      "selectable": false,
+      "eye_height_mm": 1737,
+      "view_forward_mm": 63,
+      "stance_eye_mm": [1737, 1088, 417],
+      "stance_forward_mm": [63, 417, 177],
+      "view_forward_by_pitch": [[0, 63], [-45, 83], [-90, 333]],
+      "wall_reach_mm": [700, 900, 700],
+      "body_height_mm": 1970
+    }
+  }
+}

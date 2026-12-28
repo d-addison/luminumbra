@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "id": "save-network",
+  "extends": "code",
+  "focus": "Change a saved or sent format: version it, upgrade old data, refuse bad data, and test both directions.",
+  "steps": [],
+  "add": [
+    {
+      "id": "format_plan",
+      "after": "profile",
+      "inputs": [
+        "project_profile"
+      ],
+      "outputs": {
+        "format_plan": "application/json"
+      },
+      "check": "List the old and new format with version numbers, the upgrade step and what is refused.",
+      "approve": "tool",
+      "feedback": "profile",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    }
+  ]
+}

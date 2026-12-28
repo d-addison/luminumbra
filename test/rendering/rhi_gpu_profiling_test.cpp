@@ -128,7 +128,7 @@ void CompareScene(const fs::path& reference, const fs::path& logs) {
     }
     const auto paired = ReadReport(logs / "pass-attribution.csv");
     for (const char* pass : Measurement::kAttributedPassNames) {
-        EXPECT_NE(paired.find(std::string("1,17,ok,") + pass + ",0.0000,1.0000\n"),
+        EXPECT_NE(paired.find(std::string("1,17,ok,") + pass + ",0.0000,1.0000,\n"),
                   std::string::npos)
             << pass;
     }
@@ -156,8 +156,8 @@ TEST(RhiGpuProfiling, UnresolvedQueriesAreDroppedWithoutReading) {
     ASSERT_TRUE(session.EndPresentation());
     ASSERT_TRUE(session.Finish());
     EXPECT_EQ(ReadReport(scratch.Path() / "pass-attribution.csv"),
-              "frame,attribution_frame,status,pass,cpu_ms,gpu_ms\n"
-              "1,,dropped,terrain,0.0000,unavailable\n");
+              "frame,attribution_frame,status,pass,cpu_ms,gpu_ms,parent\n"
+              "1,,dropped,terrain,0.0000,unavailable,\n");
 }
 
 TEST(RhiGpuProfiling, NestedMarkersAndLabelsReachOnlyTheActiveQueue) {

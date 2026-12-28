@@ -8,11 +8,11 @@
   "origin_extent": [30.0, 11.0, 30.0],
   "base_velocity": [0.14, 0.08, 0.05],
   "velocity_jitter": 0.22,
-  "size_curve": [0.0, 0.05, 0.07, 0.05, 0.0],
+  "size_curve": [0.0, 0.02, 0.028, 0.02, 0.0],
   "color_r_curve": [0.95, 0.97, 1.0, 0.97, 0.9],
   "color_g_curve": [0.92, 0.95, 0.98, 0.93, 0.85],
   "color_b_curve": [0.74, 0.82, 0.88, 0.8, 0.7],
-  "color_a_curve": [0.0, 0.3, 0.42, 0.28, 0.0],
+  "color_a_curve": [0.0, 0.18, 0.26, 0.17, 0.0],
   "atlas_layer": 0,
   "blend": "additive"
 }

@@ -18,7 +18,10 @@
 namespace Luminumbra::Net {
 
 // Changes whenever a join frame or its meaning changes.
-inline constexpr std::uint16_t kSessionJoinVersion = 4;
+// 7: the 64-bit world check (SessionTickAck::hash, the history hashes and the completed
+// hash) uses a binary digest including item state in hands, visitor inventories and stores.
+// The frame layouts did not change. A peer on 6 would report incompatible text hashes.
+inline constexpr std::uint16_t kSessionJoinVersion = 7;
 // No request is larger, even with the most packages. A host can refuse a larger first frame
 // before it buffers anything.
 inline constexpr std::size_t kMaxSessionJoinRequestBytes =
@@ -34,14 +37,20 @@ inline constexpr std::size_t kMaxJoinWindowBytes = 1024u * 1024u;
 inline constexpr std::size_t kMaxJoinCheckpointBytes = 128u * 1024u * 1024u;
 inline constexpr std::size_t kMaxRefusalDetailBytes = 256;
 inline constexpr std::size_t kMaxSpawnBytes = 64;
+// The character a player asks to begin as: an id of 1 to this many lowercase letters, digits and
+// underscores, or empty for the host's default. Nothing in the net layer knows what it means.
+inline constexpr std::size_t kMaxCharacterBytes = 16;
+[[nodiscard]] bool ValidSessionCharacter(std::string_view id);
 inline constexpr std::size_t kMaxSessionInputBytes = 256;
+inline constexpr std::size_t kMaxWorldPresetBytes = 64;
 inline constexpr std::size_t kMaxTickRecordBytes = 32u * 1024u;
 static_assert(kMaxSessionPlayers * (14 + kMaxSpawnBytes + 10 + kMaxSessionInputBytes) + 16 <=
               kMaxTickRecordBytes);
 
 // Tags 0x01-0x08 and 0x10-0x17 belong to the replication protocol.
 enum class SessionJoinTag : std::uint8_t {
-    Request = 0x20,
+    // The first frame of every version, so that two versions can name the difference.
+    Hello = 0x20,
     Accept = 0x21,
     Refuse = 0x22,
     Piece = 0x23,
@@ -52,6 +61,13 @@ enum class SessionJoinTag : std::uint8_t {
     Leave = 0x28,
     Challenge = 0x29,
     Proof = 0x2A,
+    Ask = 0x2B,
+    World = 0x2C,
+    Signature = 0x2D,
+    LinkKey = 0x2E,
+    // A number, a code that shows it is unchanged, and one of the frames above. See SessionLink.h.
+    Sealed = 0x2F,
+    Request = 0x30,
 };
 
 enum class SessionJoinRefusal : std::uint8_t {
@@ -78,12 +94,26 @@ enum class SessionJoinRefusal : std::uint8_t {
 };
 [[nodiscard]] const char* DescribeSessionJoinRefusal(SessionJoinRefusal refusal);
 
-// Shows that a player owns its place in the session. Keep it out of logs. It crosses the
-// link once, in the answer to a first join. A return only proves it (see SessionProof.h).
+// Shows that a player owns its place in the session. Keep it out of logs. Every accepted join
+// brings a new one, always encrypted, and ends the one before it. A return only proves it (see
+// SessionProof.h).
 using SessionCredential = std::array<std::uint8_t, 32>;
 // Random bytes that are new for every connection.
 using SessionNonce = std::array<std::uint8_t, 32>;
 using SessionProof = std::array<std::uint8_t, 32>;
+// The public half of a key pair that a player keeps for one world, all zero for none. It is random
+// and says nothing about the player. The signature shows that its sender has the other half.
+using SessionIdentity = std::array<std::uint8_t, 32>;
+using SessionSignature = std::array<std::uint8_t, 64>;
+// One X25519 key, public or secret, that serves for a single connection.
+using SessionLinkKey = std::array<std::uint8_t, 32>;
+// Names one encrypted connection. See SessionLink.h.
+using SessionBinding = std::array<std::uint8_t, 32>;
+
+struct SessionHello {
+    std::uint16_t version = kSessionJoinVersion;
+    SessionLinkKey key{};
+};
 
 struct SessionJoinRequest {
     std::uint16_t version = kSessionJoinVersion;
@@ -97,19 +127,39 @@ struct SessionJoinRequest {
     // Zero for a first join. The rest only applies to a reconnect.
     // The host answers it with a Challenge, and the player that with a Proof.
     std::uint64_t player = 0;
+    // Which of its credentials the player proves. Not zero in a reconnect.
+    std::uint32_t credential_number = 0;
     SessionNonce nonce{};
     // Last tick the player's own world completed, and its hash. Zero if there is none.
     std::uint64_t completed_tick = 0;
     std::uint64_t completed_hash = 0;
+    // Lets a host recognise somebody who was there before, only in a first join. The host answers
+    // it with a Challenge too, and the player that with a Signature.
+    SessionIdentity identity{};
+    // The character the player asks to begin as, in a first join only. The host decides what it
+    // gets and may give another. See kMaxCharacterBytes.
+    std::string character = {};
+};
+
+// The answer to Ask, for a player that has only an address. A player needs it to prepare the same
+// world before it joins. Both frames keep their layout in every version, so that two versions can
+// still name the difference.
+struct SessionWorldInfo {
+    std::uint16_t version = kSessionJoinVersion;
+    std::uint64_t seed = 0;
+    // Printable ASCII, 1 to kMaxWorldPresetBytes.
+    std::string preset;
 };
 
 struct SessionJoinAccept {
     // Grows with every restarted transfer. Frames of an older attempt are ignored.
     std::uint32_t attempt = 0;
     std::uint64_t player = 0;
-    // A return carries the host's proof instead of the credential.
+    // A return also carries the host's proof.
     bool returning = false;
+    // For the next return.
     SessionCredential credential{};
+    std::uint32_t credential_number = 1;
     SessionProof proof{};
     // Tick records start at base_tick + 1.
     std::uint64_t base_tick = 0;
@@ -202,6 +252,12 @@ using SessionFrame = std::vector<std::uint8_t>;
 [[nodiscard]] SessionFrame EncodeSessionLeave();
 [[nodiscard]] SessionFrame EncodeSessionChallenge(const SessionNonce& nonce);
 [[nodiscard]] SessionFrame EncodeSessionProof(const SessionProof& proof);
+[[nodiscard]] SessionFrame EncodeSessionSignature(const SessionSignature& signature);
+[[nodiscard]] SessionFrame EncodeSessionHello(const SessionHello& hello);
+[[nodiscard]] SessionFrame EncodeSessionLinkKey(const SessionLinkKey& key);
+[[nodiscard]] SessionFrame EncodeSessionAsk();
+// Empty when the preset breaks its limit.
+[[nodiscard]] SessionFrame EncodeSessionWorld(const SessionWorldInfo& world);
 
 // The output is only meaningful when the decoder returns true.
 [[nodiscard]] bool DecodeSessionJoinRequest(std::span<const std::uint8_t> frame,
@@ -222,5 +278,12 @@ using SessionFrame = std::vector<std::uint8_t>;
 [[nodiscard]] bool DecodeSessionLeave(std::span<const std::uint8_t> frame);
 [[nodiscard]] bool DecodeSessionChallenge(std::span<const std::uint8_t> frame, SessionNonce& out);
 [[nodiscard]] bool DecodeSessionProof(std::span<const std::uint8_t> frame, SessionProof& out);
+[[nodiscard]] bool DecodeSessionSignature(std::span<const std::uint8_t> frame,
+                                          SessionSignature& out);
+// Also true for another version, with only the version read.
+[[nodiscard]] bool DecodeSessionHello(std::span<const std::uint8_t> frame, SessionHello& out);
+[[nodiscard]] bool DecodeSessionLinkKey(std::span<const std::uint8_t> frame, SessionLinkKey& out);
+[[nodiscard]] bool DecodeSessionAsk(std::span<const std::uint8_t> frame);
+[[nodiscard]] bool DecodeSessionWorld(std::span<const std::uint8_t> frame, SessionWorldInfo& out);
 
 } // namespace Luminumbra::Net

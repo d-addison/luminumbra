@@ -29,6 +29,7 @@
 #include "DeveloperBindingSetting.h"
 #include "DeveloperPanelLayout.h"
 #include "GraphicsPresets.h"
+#include "HudSettings.h"
 #include "SystemConfigRegistry.gen.h" // X-macro registry GENERATED from ConfigSchema.json
 
 namespace luminumbra::core {
@@ -70,6 +71,7 @@ struct DeveloperSettings {
 // overlay (%APPDATA%/Luminumbra/settings.json).
 struct UserSettings {
     DeveloperSettings developer;
+    HudSettings hud;
     // video
     std::string resolution;                 // "" = 1280x720; else windowed "WxH"
     std::string window_mode = "borderless"; // windowed | borderless | fullscreen
@@ -89,8 +91,24 @@ struct UserSettings {
     float audio_master = 1.0f;
     float audio_sfx = 1.0f;
     float audio_music = 1.0f;
+    float audio_ambient = 1.0f; // the ambient bus (wind, rain, water, biome beds); 1 = as authored
+    // automatic (from the output device), speakers or headphones
+    std::string audio_listening = "automatic";
+    std::string audio_preset = "stylised_readable"; // a name in core/MixPresets.h
+    bool audio_doppler = false;                     // pitch change of moving sounds and listener
     // controls: logical InputAction name -> GLFW key code. Ordered for deterministic save.
     std::map<std::string, int> keybinds;
+    // Changed controls only: action name -> mouse button (-1 = none), and action name ->
+    // controller buttons as text ("LeftBumper+A", "" = none).
+    std::map<std::string, int> mouse_binds;
+    std::map<std::string, std::string> pad_binds;
+    // Action name -> press once to switch (true) or hold (false). Absent = the action's default.
+    std::map<std::string, bool> toggle_actions;
+    bool invert_look = false;
+    std::string death_cost = "drop"; // what dying costs this player: drop, keep or lose
+    // accessibility and language
+    std::string color_vision = "default"; // default, protanopia, deuteranopia or tritanopia
+    std::string language = "en-US";       // a catalog in data/locales
     GraphicsSettings graphics;
 };
 
@@ -137,7 +155,9 @@ struct SimulationIdentityValues {
     // Revision 25 binds destructible props, rubble and terrain carves to authority.
     // Revision 26 (21 without active regions) moves player characters from the
     // legacy physics players to the shared body controller, on client and server.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 26;
+    // Revision 27 (22 without active regions) covers held and packed items, containers,
+    // body needs, spreading fire, bodies of several kinds, solid scenery and lake levels.
+    static constexpr std::uint32_t kAuthorityRulesRevision = 27;
     // Every revision 18, 19, 21 and 23 rule is gated on active regions; sessions without
     // them advance and hash exactly as under revision 17, except that revision 18
     // adds indexed plant persistence in both region modes. Revision 22 water
@@ -145,7 +165,8 @@ struct SimulationIdentityValues {
     // revision 24 cave contacts apply in both modes and advance it to 20;
     // flooring water source cells, a path only this profile runs, and the revision 26
     // player bodies, which apply in both modes, advance it to 21 together.
-    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 21;
+    // The revision 27 rules apply in both modes and advance it to 22.
+    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 22;
     // Frozen first revision whose checked capture binds the water scheduling envelope.
     static constexpr std::uint32_t kWaterScheduleEnvelopeAuthorityRulesRevision = 13;
     // Historical issue #136/#138 activation revision; applies only with active regions.

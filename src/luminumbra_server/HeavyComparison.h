@@ -110,7 +110,7 @@ inline std::string GroundObjectDifference(const HeavyHashes& a, const HeavyHashe
         if (lhs == rhs) {
             continue;
         }
-        const std::array<std::pair<const char*, bool>, 10> fields{{
+        const auto fields = std::to_array<std::pair<const char*, bool>>({
             {"id", lhs.id == rhs.id},
             {"type", lhs.type == rhs.type},
             {"x_mm", lhs.x_mm == rhs.x_mm},
@@ -121,7 +121,16 @@ inline std::string GroundObjectDifference(const HeavyHashes& a, const HeavyHashe
             {"despawn_after", lhs.despawn_after == rhs.despawn_after},
             {"payload", lhs.payload == rhs.payload},
             {"flags", lhs.flags == rhs.flags},
-        }};
+            {"condition", lhs.state.condition == rhs.state.condition},
+            {"made_tick", lhs.state.made_tick == rhs.state.made_tick},
+            {"tool_serial", lhs.state.tool_serial == rhs.state.tool_serial},
+            {"cell_serial", lhs.state.cell.serial == rhs.state.cell.serial},
+            {"cell_charge", lhs.state.cell.charge == rhs.state.cell.charge},
+            {"cell_progress", lhs.state.cell.progress == rhs.state.cell.progress},
+            {"cell_damaged", lhs.state.cell.damaged == rhs.state.cell.damaged},
+            {"cell_last_turn_plus_one",
+             lhs.state.cell.last_turn_plus_one == rhs.state.cell.last_turn_plus_one},
+        });
         for (const auto& [name, equal] : fields) {
             if (!equal) {
                 return "ground_objects[id=" + std::to_string(lhs.id) + "]." + name;
@@ -317,6 +326,13 @@ inline std::span<const HeavySubsystem> HeavySubsystemTable() {
          [](HeavyHashes& h) {
              h.world_hash += "x";
          }},
+        {"contributors",
+         true,
+         true,
+         nullptr,
+         [](HeavyHashes& h) {
+             h.sub.contributors["added"] += "x";
+         }},
     });
     return kTable;
 }
@@ -331,8 +347,8 @@ inline bool AuthoritativeStateEqual(const HeavyHashes& a, const HeavyHashes& b) 
             a.clock_bytes != b.clock_bytes || a.ledger_bytes != b.ledger_bytes ||
             a.sub.wind != b.sub.wind || a.sub.weather != b.sub.weather ||
             a.sub.aether != b.sub.aether || a.sub.aether_state != b.sub.aether_state ||
-            a.scent_hash != b.scent_hash || a.scent_bits != b.scent_bits ||
-            a.field_page_bytes != b.field_page_bytes) {
+            a.sub.contributors != b.sub.contributors || a.scent_hash != b.scent_hash ||
+            a.scent_bits != b.scent_bits || a.field_page_bytes != b.field_page_bytes) {
             return false;
         }
     }

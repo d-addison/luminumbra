@@ -7,8 +7,8 @@ namespace luminumbra::crash {
 
 /// Installs process-level crash capture that writes a text report into crash_dir.
 ///
-/// The directory is created if needed and a fresh crash-<pid>.txt (or
-/// crash-<pid>-<suffix>.txt on collision) is opened and given its header now, so the
+/// The directory is created if needed and a fresh `crash-<pid>.txt` (or
+/// `crash-<pid>-<suffix>.txt` on collision) is opened and given its header now, so the
 /// crash path never allocates or opens files. Existing files are never truncated.
 /// Callers must invoke
 /// this from the process entry point on the thread that should get the alternate signal

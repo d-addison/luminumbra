@@ -1,0 +1,19 @@
+{
+  "schema": "item_actions.v1",
+  "manifest_sha256": "917d4bdcf1755fd9cf208cb5506c4ec351e970fd020649fa057186b7b31ea861",
+  "entries": [
+    {
+      "item": "case",
+      "action": "open",
+      "style": "standard",
+      "variant": "whole",
+      "clip": "open_case",
+      "rate": 60,
+      "first": 0,
+      "last": 54,
+      "grip": "bench",
+      "contact": "Finger",
+      "markers": []
+    }
+  ]
+}

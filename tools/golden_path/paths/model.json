@@ -1,0 +1,72 @@
+{
+  "version": 2,
+  "id": "model",
+  "extends": "base",
+  "focus": "Match construction, mass, silhouette, finish and contact in use.",
+  "steps": [
+    {
+      "id": "controller",
+      "skip": "A static model has no controls."
+    },
+    {
+      "id": "hands",
+      "skip": "A static model has no held pose."
+    },
+    {
+      "id": "motion",
+      "check": "Check collision, attachment points and clearance."
+    },
+    {
+      "id": "first_use",
+      "check": "Observe recognition on first approach."
+    },
+    {
+      "id": "sketches",
+      "skip": "The owner already accepted the look of this kind of item."
+    },
+    {
+      "id": "blockout",
+      "skip": "The item is judged by its parts and by the finished whole."
+    },
+    {
+      "id": "standin",
+      "skip": "The item is first seen in the game as a finished model."
+    },
+    {
+      "id": "surfaces",
+      "skip": "The part model carries its own surface layers."
+    },
+    {
+      "id": "bake",
+      "skip": "There is no high and low model pair to bake."
+    },
+    {
+      "id": "rig",
+      "skip": "The item has no joints beyond its mechanism timeline."
+    },
+    {
+      "id": "simulate",
+      "skip": "Nothing about the item needs cloth, rope, fluid, fire or breaking."
+    },
+    {
+      "id": "light",
+      "skip": "The item is judged under the game's default light."
+    },
+    {
+      "id": "lod",
+      "skip": "Distance levels come from the shared item rules."
+    },
+    {
+      "id": "export",
+      "skip": "The game reads the item from its shared data."
+    },
+    {
+      "id": "wire",
+      "skip": "The item events are linked by its mechanism timeline."
+    },
+    {
+      "id": "playtest",
+      "skip": "The first use check covers the play test for this kind."
+    }
+  ]
+}

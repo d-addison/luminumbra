@@ -1,0 +1,472 @@
+planted   45777/45777   657752.812244:    2004008 
+	    5fa4ff84d4e5 planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.824268:    2004008 
+	    5fa4ff84d4e5 planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.828467:    2004008 
+	    5fa4ff84d58d planted::planted_helper_b(unsigned long) (/build/planted)
+	    5fa4ff84d664 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.841682:    2004008 
+	    5fa4ff84d543 planted::planted_helper_a(unsigned long) (/build/planted)
+	    5fa4ff84d657 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.849140:    2004008 
+	    5fa4ff84d4e5 planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.857777:    2004008 
+	    5fa4ff84d4db planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.864103:    2004008 
+	    5fa4ff84d4d1 planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.866110:    2004008 
+	    5fa4ff84d539 planted::planted_helper_a(unsigned long) (/build/planted)
+	    5fa4ff84d657 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.869535:    2004008 
+	    5fa4ff84d539 planted::planted_helper_a(unsigned long) (/build/planted)
+	    5fa4ff84d657 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.878339:    2004008 
+	    5fa4ff84d4e5 planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.884476:    2004008 
+	    5fa4ff84d4d1 planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.886482:    2004008 
+	    5fa4ff84d5a1 planted::planted_helper_b(unsigned long) (/build/planted)
+	    5fa4ff84d664 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.894164:    2004008 
+	    5fa4ff84d539 planted::planted_helper_a(unsigned long) (/build/planted)
+	    5fa4ff84d657 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.900172:    2004008 
+	    5fa4ff84d5f5 planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.902176:    2004008 
+	    5fa4ff84d5f5 planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.908180:    2004008 
+	    5fa4ff84d5eb planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.910185:    2004008 
+	    5fa4ff84d5eb planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.916174:    2004008 
+	    5fa4ff84d5ff planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.918179:    2004008 
+	    5fa4ff84d5ff planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.924178:    2004008 
+	    5fa4ff84d5ff planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.932197:    2004008 
+	    5fa4ff84d4db planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.934199:    2004008 
+	    5fa4ff84d597 planted::planted_helper_b(unsigned long) (/build/planted)
+	    5fa4ff84d664 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.936766:    2004008 
+	    5fa4ff84d52f planted::planted_helper_a(unsigned long) (/build/planted)
+	    5fa4ff84d657 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.945275:    2004008 
+	    5fa4ff84d4db planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.952870:    2004008 
+	    5fa4ff84d4db planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.955431:    2004008 
+	    5fa4ff84d4e5 planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.957433:    2004008 
+	    5fa4ff84d58d planted::planted_helper_b(unsigned long) (/build/planted)
+	    5fa4ff84d664 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.965684:    2004008 
+	    5fa4ff84d52f planted::planted_helper_a(unsigned long) (/build/planted)
+	    5fa4ff84d657 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.969377:    2004008 
+	    5fa4ff84d4d1 planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.973752:    2004008 
+	    5fa4ff84d4e5 planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.980092:    2004008 
+	    5fa4ff84d4e5 planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.982098:    2004008 
+	    5fa4ff84d543 planted::planted_helper_a(unsigned long) (/build/planted)
+	    5fa4ff84d657 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.989560:    2004008 
+	    5fa4ff84d4db planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.991561:    2004008 
+	    5fa4ff84d5eb planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.995995:    2004008 
+	    5fa4ff84d5ff planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657752.997998:    2004008 
+	    5fa4ff84d5ff planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.000012:    2004008 
+	    5fa4ff84d5ff planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.010005:    2004008 
+	    5fa4ff84d5ff planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.012022:    2004008 
+	    5fa4ff84d5f5 planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.018005:    2004008 
+	    5fa4ff84d5ff planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.020012:    2004008 
+	    5fa4ff84d5f5 planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.026566:    2004008 
+	    5fa4ff84d4db planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.056509:    2004008 
+	    5fa4ff84d4db planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.062145:    2004008 
+	    5fa4ff84d543 planted::planted_helper_a(unsigned long) (/build/planted)
+	    5fa4ff84d657 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.088381:    2004008 
+	    5fa4ff84d52f planted::planted_helper_a(unsigned long) (/build/planted)
+	    5fa4ff84d657 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.094273:    2004008 
+	    5fa4ff84d52f planted::planted_helper_a(unsigned long) (/build/planted)
+	    5fa4ff84d657 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.096794:    2004008 
+	    5fa4ff84d4db planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.101304:    2004008 
+	    5fa4ff84d539 planted::planted_helper_a(unsigned long) (/build/planted)
+	    5fa4ff84d657 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.104561:    2004008 
+	    5fa4ff84d539 planted::planted_helper_a(unsigned long) (/build/planted)
+	    5fa4ff84d657 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.107147:    2004008 
+	    5fa4ff84d4d1 planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.110641:    2004008 
+	    5fa4ff84d4d1 planted::planted_slow_function(unsigned long) (/build/planted)
+	    5fa4ff84d64a planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.112788:    2004008 
+	    5fa4ff84d5ff planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.114648:    2004008 
+	    5fa4ff84d5f5 planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.116664:    2004008 
+	    5fa4ff84d5ff planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.118669:    2004008 
+	    5fa4ff84d5eb planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.120672:    2004008 
+	    5fa4ff84d5f5 planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.122675:    2004008 
+	    5fa4ff84d5f5 planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.125090:    2004008 
+	    5fa4ff84d5ff planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+
+planted   45777/45777   657753.127093:    2004008 
+	    5fa4ff84d5f5 planted::planted_periodic_hitch(unsigned long) (/build/planted)
+	    5fa4ff84d688 planted::RunStep(unsigned long, unsigned long, unsigned long, unsigned long, bool&) (/build/planted)
+	    5fa4ff84db0e main (/build/planted)
+	    742dd962a1c9 __libc_start_call_main (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    742dd962a28a __libc_start_main@@GLIBC_2.34 (/usr/lib/x86_64-linux-gnu/libc.so.6)
+	    5fa4ff84d3e4 _start (/build/planted)
+

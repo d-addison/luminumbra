@@ -3,6 +3,7 @@
 #include "app/WorldContentKit.h"
 #include "foliage_rebuild_fixture.h"
 #include "luminumbra_common/ai/WildlifeFoliageSystem.h"
+#include "luminumbra_common/components/CombustionComponents.h"
 #include "luminumbra_common/components/IrrigationComponents.h"
 #include "luminumbra_common/components/SimulationIdentityComponent.h"
 #include "luminumbra_common/components/SoilComponents.h"
@@ -123,6 +124,26 @@ TEST_F(PlantVisualTest, GrazeAndRestChangeTheUploadedSilhouette) {
     EXPECT_FALSE(FollowsGrazeAndRest(frozen));
     EXPECT_TRUE(FollowsGrazeAndRest(heights))
         << "graze/rest heights " << testing::PrintToString(heights);
+}
+
+TEST_F(PlantVisualTest, ABurntPlantIsUploadedCharred) {
+    const auto plant = Plant(registry);
+    const auto brightness = [&] {
+        pass.begin_plant_frame();
+        EXPECT_EQ(Bake(), 1u);
+        float sum = 0;
+        const auto vertices = Vertices();
+        for (const auto& vertex : vertices)
+            sum += vertex.color.r + vertex.color.g + vertex.color.b;
+        return sum / static_cast<float>(std::max<std::size_t>(vertices.size(), 1));
+    };
+    const float living = brightness();
+    auto& fuel = registry.emplace<C::CombustibleComponent>(plant);
+    EXPECT_EQ(brightness(), living) << "Fuel alone changes nothing";
+    fuel.set_state(C::BurnState::Burnt);
+    EXPECT_LT(brightness(), 0.5f * living);
+    registry.remove<C::CombustibleComponent>(plant);
+    EXPECT_EQ(brightness(), living);
 }
 
 TEST_F(PlantVisualTest, RestAfterDepletionMatchesTheUninterruptedUpload) {
@@ -496,7 +517,8 @@ TEST_F(PlantVisualTest, SpeciesVariantsChangeGeometryButPreserveAuthorityAndSave
     world.AdoptAuthority(session);
     auto& reg = session.GetRegistry();
     const auto plant = Plant(reg);
-    reg.get<C::TransformComponent>(plant).position = {256, 0, 256};
+    reg.patch<C::TransformComponent>(plant,
+                                     [](auto& transform) { transform.position = {256, 0, 256}; });
     ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
     const auto save = [&] {
         return E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(reg));
@@ -575,7 +597,8 @@ TEST_F(PlantVisualTest, SpeciesVariantsRespectErrorDrivenLodProjectionAndPreset)
     world.AdoptAuthority(session);
     auto& reg = session.GetRegistry();
     const auto plant = Plant(reg);
-    reg.get<C::TransformComponent>(plant).position = {256, 0, 256};
+    reg.patch<C::TransformComponent>(plant,
+                                     [](auto& transform) { transform.position = {256, 0, 256}; });
     ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
     WorldContentKit kit;
     std::map<std::string, MeshPayload> meshes;
@@ -650,13 +673,14 @@ TEST_F(PlantVisualTest, ToggleLeavesFieldsGrazingAndReplayHashesIdentical) {
         world.AdoptAuthority(session);
         auto& reg = session.GetRegistry();
         const auto plant = Plant(reg);
-        reg.get<C::TransformComponent>(plant).position = {256, 0, 256};
+        reg.patch<C::TransformComponent>(
+            plant, [](auto& transform) { transform.position = {256, 0, 256}; });
         // Start one bite above the boundary. A single bite followed by one
         // tick of rest crosses it in both directions at the default rates.
         reg.get<C::GrazeableComponent>(plant).biomass = 0.295f;
         reg.emplace<C::SoilFeederComponent>(plant);
         reg.emplace<C::WaterSourceComponent>(plant).output = 80;
-        const auto grazer = reg.create();
+        const auto grazer = Luminumbra::simulation::CreateSimulationParticipant(reg);
         auto& creature = reg.emplace<C::CreatureComponent>(grazer);
         creature.is_predator = false;
         creature.hunger = 0.8f;
@@ -667,8 +691,10 @@ TEST_F(PlantVisualTest, ToggleLeavesFieldsGrazingAndReplayHashesIdentical) {
             return E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(reg));
         };
         for (int tick = 1; tick <= 2; ++tick) {
-            if (tick == 2)
-                reg.get<C::TransformComponent>(grazer).position.x += 20;
+            if (tick == 2) {
+                reg.patch<C::TransformComponent>(
+                    grazer, [](auto& transform) { transform.position.x += 20; });
+            }
             ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
             ASSERT_FALSE(session.GetRegionSchedulerFault())
                 << session.GetRegionSchedulerFault()->message;
@@ -693,7 +719,8 @@ TEST_F(PlantVisualTest, ToggleLeavesFieldsGrazingAndReplayHashesIdentical) {
                 EXPECT_GT(grazing.biomass, 0.25f);
             }
             const auto hashes = session.CaptureAuthorityHashes();
-            ASSERT_TRUE(hashes.capture);
+            if (!hashes.capture)
+                FAIL() << "Expected authority hashes";
             ASSERT_FALSE(hashes.capture->composite.empty());
             trace.push_back({StableChecksum(pages.soil().records()),
                              StableChecksum(pages.irrigation().records()),
@@ -718,5 +745,50 @@ TEST_F(PlantVisualTest, ToggleLeavesFieldsGrazingAndReplayHashesIdentical) {
     EXPECT_EQ(on, off);
     EXPECT_EQ(on, toggled);
     EXPECT_EQ(on, absent);
+}
+
+TEST_F(PlantVisualTest, SavedPlantWithMissingProfileRendersWithFallbackProfile) {
+    // The bundled scatter_set.json carries only annual and perennial; pack species stay absent.
+    const auto wheat_id = F::SpeciesId16("wheat");
+    const auto oak_id = F::SpeciesId16("oak");
+    ASSERT_FALSE(state.live.profiles.contains(wheat_id));
+    ASSERT_FALSE(state.live.profiles.contains(oak_id));
+
+    const auto plant = Plant(registry);
+    registry.emplace<C::SimulationIdentityComponent>(plant, std::uint64_t{17});
+    registry.emplace<C::PlantRegionComponent>(plant, C::PlantRegionComponent{17, 0, 0, 0});
+    registry.get<C::PlantGrowthComponent>(plant).species_id = wheat_id;
+
+    const auto roster = F::BuildPlantEntitySnapshot(registry, std::uint64_t{18});
+    std::string bytes, error;
+    ASSERT_TRUE(F::EncodePlantSnapshot(roster, bytes, error)) << error;
+    E::EntityRegistrySnapshot saved;
+    ASSERT_TRUE(F::DecodePlantSnapshot(bytes, saved, error)) << error;
+    entt::registry restored;
+    ASSERT_TRUE(F::ApplyPlantEntitySnapshot(restored, saved));
+    const auto plants = restored.view<C::PlantTag>();
+    ASSERT_EQ(plants.size(), 1u);
+    const auto entity = plants.front();
+    ASSERT_TRUE(restored.all_of<C::PlantGrowthComponent>(entity));
+    ASSERT_TRUE(restored.all_of<C::GrazeableComponent>(entity));
+    ASSERT_EQ(restored.get<C::PlantGrowthComponent>(entity).species_id, wheat_id);
+
+    const Luminumbra::Client::App::PlantProfile fallback;
+    auto& mass = restored.get<C::GrazeableComponent>(entity).biomass;
+    mass = 1.0f;
+    pass.begin_plant_frame();
+    ASSERT_EQ(RebakeAllPlants(state, &pass, restored, state.sunDir, state.season), 1u);
+    const float healthy = Height();
+    ASSERT_GT(healthy, 0.0f);
+
+    mass = 0.5f;
+    pass.begin_plant_frame();
+    ASSERT_EQ(RebakeAllPlants(state, &pass, restored, state.sunDir, state.season), 1u);
+    EXPECT_NEAR(Height(), healthy * fallback.scale[1], 1e-5f);
+
+    mass = 0.0f;
+    pass.begin_plant_frame();
+    ASSERT_EQ(RebakeAllPlants(state, &pass, restored, state.sunDir, state.season), 1u);
+    EXPECT_NEAR(Height(), healthy * fallback.scale[0], 1e-5f);
 }
 } // namespace

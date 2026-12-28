@@ -94,10 +94,11 @@ FILE_PATTERNS          = *.c \
                          *.ipp \
                          *.md
 RECURSIVE              = YES
-EXCLUDE                =
+# Scope the build directory to this checkout. Patterns match absolute paths,
+# including any parent directory named build.
+EXCLUDE                = build
 EXCLUDE_SYMLINKS       = NO
-EXCLUDE_PATTERNS       = */build/* \
-                         */vendor/* \
+EXCLUDE_PATTERNS       = */vendor/* \
                          */external/*
 EXCLUDE_SYMBOLS        =
 EXAMPLE_PATH           =

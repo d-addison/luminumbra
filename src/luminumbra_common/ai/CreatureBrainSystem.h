@@ -151,6 +151,9 @@ struct EcologyTuning {
     float energy_rest_recover = kEnergyRestRecover;
     float energy_sleep_recover = kEnergySleepRecover;
     float hunger_growth_per_second = kHungerGrowthPerSecond;
+    // Prey graze whenever they like, but every meal of a predator is an animal. Zero gives
+    // predators the same rate as prey.
+    float predator_hunger_growth_per_second = 0.0f;
     float hunger_graze_sate = kHungerGrazeSatePerSecond;
     float stamina_rest_recover = kStaminaRestRecover;
     float stamina_move_drain = kStaminaMoveDrain;
@@ -208,7 +211,8 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
     const CreatureSpeciesRegistry* species = nullptr,
     const CreatureTickAdmission* admission = nullptr,
     bool stable_identity = false,
-    const std::function<void(entt::entity, const ::Luminumbra::Vec3&)>& move = {}) {
+    const std::function<void(entt::entity, const ::Luminumbra::Vec3&)>& move = {},
+    bool natural_lives = false) {
     CreatureBrainStats stats;
     auto view = reg.view<Comp::CreatureComponent, Comp::TransformComponent>();
 
@@ -227,14 +231,49 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         float hx, hz; // prior-tick heading (wish velocity) for the Reynolds alignment term
         bool predator;
         bool eaten;
+        int speed;
+        float eyes;
+        bool uses_height;
+        float parent_x, parent_z; // offset, zero inside the family radius
     };
     std::vector<Snap> snap;
     snap.reserve(ents.size());
     for (auto e : ents) {
         const auto& tf = view.get<Comp::TransformComponent>(e);
         const auto& c = view.get<Comp::CreatureComponent>(e);
-        snap.push_back(
-            {e, tf.position.x, tf.position.z, c.wish_x, c.wish_z, c.is_predator, c.eaten});
+        const auto* kind = species ? species->Find(c.species_id) : nullptr;
+        const auto* life = reg.try_get<Comp::MortalComponent>(e);
+        const auto pose = SimGrowthOf(natural_lives, kind, life);
+        float dx = 0, dz = 0;
+        if (natural_lives && kind && kind->growth && kind->growth->follow_m && life &&
+            kind->growth->Stage(life->age_ticks, life->lifespan_ticks) == LifeStage::Young) {
+            const auto* genes = reg.try_get<Comp::CreatureGenomeComponent>(e);
+            if (genes && reg.valid(genes->parent)) {
+                const auto* parent = reg.try_get<Comp::CreatureComponent>(genes->parent);
+                const auto* at = reg.try_get<Comp::TransformComponent>(genes->parent);
+                const auto* older = reg.try_get<Comp::MortalComponent>(genes->parent);
+                if (parent && at && !parent->eaten && (!older || !older->dead)) {
+                    const auto delta = at->position - tf.position;
+                    const float follow_dist = static_cast<float>(kind->growth->follow_m);
+                    if (delta.x * delta.x + delta.z * delta.z > follow_dist * follow_dist) {
+                        dx = delta.x;
+                        dz = delta.z;
+                    }
+                }
+            }
+        }
+        snap.push_back({e,
+                        tf.position.x,
+                        tf.position.z,
+                        c.wish_x,
+                        c.wish_z,
+                        c.is_predator,
+                        c.eaten,
+                        pose.speed,
+                        tf.position.y + pose.eye_mm * 0.001f,
+                        pose.eye_mm != 0,
+                        dx,
+                        dz});
     }
 
     // Herd-flocking acceleration: bucket the snapshot into a per-role uniform spatial grid
@@ -297,7 +336,7 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
 
     for (std::size_t selfIdx = 0; selfIdx < ents.size(); ++selfIdx) {
         const entt::entity e = ents[selfIdx];
-        auto& tf = view.get<Comp::TransformComponent>(e);
+        const auto& tf = view.get<Comp::TransformComponent>(e);
         auto& cr = view.get<Comp::CreatureComponent>(e);
 
         const auto* body_input = reg.try_get<BodyWishSource>(e);
@@ -357,7 +396,10 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
                 // Perceivable? hearing (omnidirectional within range) OR vision (cone
                 // within range).: both ranges shrink under starvation.
                 bool sensed = (d <= sg->hearing_range * starve_degrade);
-                if (!sensed && d <= sg->vision_range * starve_degrade) {
+                const auto& self = snap[selfIdx];
+                const float dy = self.uses_height ? self.eyes - o.eyes : 0.0f;
+                const float sight = dy == 0 ? d : dm::Sqrt(d * d + dy * dy);
+                if (!sensed && sight <= sg->vision_range * starve_degrade) {
                     if (faceX == 0.0f && faceZ == 0.0f) {
                         sensed = true; // no prior heading (stationary) -> vision omnidirectional in
                                        // range
@@ -449,6 +491,10 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
             reg.valid(te) && !reg.all_of<BodyWishSource>(te) &&
             !reg.get<Comp::CreatureComponent>(te).eaten) {
             reg.get<Comp::CreatureComponent>(te).eaten = true;
+            if (natural_lives) {
+                if (auto* mortal = reg.try_get<Comp::MortalComponent>(te))
+                    mortal->dead = 1;
+            }
             cr.hunger = utility_clamp01(cr.hunger - tuning.catch_satiation);
         }
 
@@ -489,14 +535,39 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
 
         const CreatureSpecies* species_definition =
             species ? species->Find(cr.species_id) : nullptr;
-        const CreatureAction act = DecideCreatureAction(
-            s, species_definition ? species_definition->brain : CreatureBrainParams{});
+        // An animal that was just hit runs from the place the hit came from, whatever else it
+        // wanted, and a predator does too.
+        const auto* wound = reg.try_get<Comp::CreatureWoundComponent>(e);
+        const bool hurt = wound && wound->flees;
+        // A hunter that deals with a player goes where world/HunterAttacks.h sends it.
+        const auto* threat = reg.try_get<Comp::CreatureThreatComponent>(e);
+        const bool steered = !hurt && threat && threat->steers;
+        CreatureAction act =
+            hurt ? CreatureAction::Flee
+            : steered
+                ? (threat->stage == Comp::CreatureThreatStage::Leave ? CreatureAction::Wander
+                                                                     : CreatureAction::Hunt)
+                : DecideCreatureAction(
+                      s, species_definition ? species_definition->brain : CreatureBrainParams{});
+        // A young animal that has strayed from its parent runs to it. Following takes the place
+        // of every action that would otherwise keep it still, so nothing that needs standing
+        // still (resting, grazing, sleeping) is gained while it moves. Fleeing, hunting and
+        // drinking keep their own heading.
+        const auto& family = snap[selfIdx];
+        const bool follows = (family.parent_x != 0 || family.parent_z != 0) &&
+                             (act == CreatureAction::Wander || act == CreatureAction::Graze ||
+                              act == CreatureAction::Rest || act == CreatureAction::Sleep);
+        if (follows)
+            act = CreatureAction::Wander;
         cr.last_action = static_cast<int>(act);
 
         float dirx = 0.0f, dirz = 0.0f;
         switch (act) {
             case CreatureAction::Flee:
-                if (found) {
+                if (hurt) {
+                    dirx = sx - wound->from_x;
+                    dirz = sz - wound->from_z;
+                } else if (found) {
                     dirx = sx - tx;
                     dirz = sz - tz;
                 }
@@ -545,6 +616,11 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
                 break;
         }
 
+        if (steered) {
+            dirx = threat->go_x;
+            dirz = threat->go_z;
+        }
+
         // Normalize the action heading to a unit direction so herd flocking (a unit-scale
         // steer) blends in at a comparable weight.
         float adirx = 0.0f, adirz = 0.0f;
@@ -558,8 +634,9 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         // SAME-ROLE neighbours (from the pre-tick snapshot) so prey flee as a coherent herd
         // (and predators can pack) instead of each moving alone. A lone creature has no
         // same-role neighbour -> zero steer -> behaviour unchanged (keeps the 1v1 tests exact).
-        if (!instinct && (act == CreatureAction::Flee || act == CreatureAction::Hunt ||
-                          act == CreatureAction::Wander)) {
+        if (!instinct && !steered &&
+            (act == CreatureAction::Flee || act == CreatureAction::Hunt ||
+             act == CreatureAction::Wander)) {
             // Radius-query the SAME-ROLE grid for the 3x3 cell block around self (cell size ==
             // neighbour radius, so this is a superset of every neighbour within the cohesion
             // radius; ComputeFlockSteer distance-filters internally exactly as the old full
@@ -593,6 +670,12 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
             adirz += fs.z * tuning.herd_weight;
         }
 
+        // Steer before either the direct integrator or the physics bridge consumes the wish.
+        if (follows) {
+            adirx = family.parent_x;
+            adirz = family.parent_z;
+        }
+
         // Resolve the blended heading into a wish VELOCITY (m/s). Flee/hunt sprint at 1.5x.
         const float len = dm::Sqrt(adirx * adirx + adirz * adirz);
         cr.wish_x = 0.0f;
@@ -602,6 +685,10 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         } else if (len > 1.0e-5f) {
             const float inv = 1.0f / len;
             // the starving move at up to half pace (sprint included).
+            // The wish is an adult velocity. The motion host that moves the animal applies its
+            // growth once, to the final velocity, after pack, migration, territory and survival
+            // have added to it; a body-driven animal is scaled when its intent is submitted.
+            const float stage = snap[selfIdx].speed / 1000.0f;
             const float speed =
                 ((act == CreatureAction::Flee || act == CreatureAction::Hunt) ? cr.move_speed * 1.5f
                                                                               : cr.move_speed) *
@@ -614,18 +701,25 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
             // integrates the wish velocity against the terrain (gravity/collision/slopes);
             // the physics bridge reads the resolved position back. Otherwise — the pure,
             // unit-tested path — integrate X/Z directly here (terrain-independent).
-            if (!body_input && !reg.all_of<Comp::CreaturePhysicsComponent>(e)) {
+            // An airborne flyer is moved by the flight step instead (CreatureFlight.h).
+            if (!body_input && !reg.all_of<Comp::CreaturePhysicsComponent>(e) &&
+                !Comp::CreatureIsAirborne(reg.try_get<Comp::CreatureFlightComponent>(e))) {
                 auto proposed = tf.position;
-                proposed.x += cr.wish_x * dt;
-                proposed.z += cr.wish_z * dt;
-                if (move)
+                proposed.x += cr.wish_x * stage * dt;
+                proposed.z += cr.wish_z * stage * dt;
+                if (move) {
                     move(e, proposed);
-                else
-                    tf.position = proposed;
+                } else {
+                    reg.patch<Comp::TransformComponent>(
+                        e, [&](auto& transform) { transform.position = proposed; });
+                }
             }
         }
-        cr.hunger =
-            utility_clamp01(cr.hunger + tuning.hunger_growth_per_second * dt); // hunger grows
+        const float hunger_growth =
+            cr.is_predator && tuning.predator_hunger_growth_per_second > 0.0f
+                ? tuning.predator_hunger_growth_per_second
+                : tuning.hunger_growth_per_second;
+        cr.hunger = utility_clamp01(cr.hunger + hunger_growth * dt);
         cr.energy = utility_clamp01(cr.energy - tuning.energy_drain_per_second *
                                                     dt); // awake tires (Rest net-recovers)
         ++stats.updated;

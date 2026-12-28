@@ -559,6 +559,10 @@ class RepositoryTests(unittest.TestCase):
         for rule, ceiling in (("hot-gl-query", 85), ("hot-draw-file-load", 3),
                               ("owner-blocking-wait", 3), ("double-lookup-after-find", 1)):
             self.assertLessEqual(sum(item["count"] for item in entries.values() if item["rule"] == rule), ceiling)
+        # Moving work across a worker boundary can leave the wait count unchanged.
+        waits = {key: item for key, item in entries.items()
+                 if item["rule"] == "owner-blocking-wait"}
+        self.assertEqual(ratchet.excess(waits, ratchet.baselines(tree, rules)), [])
 
     def test_duplicate_lookup_detector_matches_only_same_container_and_key(self):
         tree = ratchet.Tree(ROOT)

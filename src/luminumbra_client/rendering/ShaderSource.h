@@ -11,4 +11,7 @@ bool InjectShaderDefines(std::string& source,
                          std::span<const std::string> defines,
                          std::string& diagnostic);
 
+// Reads a shader with its includes expanded, exactly as compilation does.
+bool LoadShaderSource(const char* path, std::string& output, std::string& diagnostic);
+
 } // namespace Luminumbra::Rendering

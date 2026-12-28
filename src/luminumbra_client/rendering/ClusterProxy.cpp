@@ -246,8 +246,10 @@ std::optional<ClusterProxy> BuildClusterProxy(std::span<const StaticDraw* const>
             return std::nullopt;
         }
         const auto& mesh = *part->mesh;
-        if (mesh.vertices.empty() || mesh.vertices.size() > 4000000 || mesh.indices.empty() ||
-            mesh.indices.size() % 3 != 0 || mesh.indices.size() / 3 > 4000000 - total ||
+        // The proxy welds positions and cannot represent a split growth seam.
+        if (!mesh.growth_order.empty() || mesh.vertices.empty() || mesh.vertices.size() > 4000000 ||
+            mesh.indices.empty() || mesh.indices.size() % 3 != 0 ||
+            mesh.indices.size() / 3 > 4000000 - total ||
             std::ranges::max(mesh.indices) >= mesh.vertices.size()) {
             return std::nullopt;
         }

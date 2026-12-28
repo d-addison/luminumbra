@@ -2,6 +2,7 @@
 // waits for them. Every joined process simulates the whole world, and proves it with hashes.
 
 #include "../SessionGuest.h"
+#include "../SessionScratch.h"
 #include "JsonArtifact.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
@@ -14,7 +15,6 @@
 #include <map>
 #include <thread>
 
-namespace fs = std::filesystem;
 namespace Net = Luminumbra::Net;
 using Luminumbra::Server::ServerWorldRunner;
 using Luminumbra::Server::ServerWorldRunnerConfig;
@@ -47,29 +47,6 @@ bool WriteTrace(const std::string& path, const nlohmann::json& artifact) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     return Luminumbra::Server::WriteJsonArtifact(out, artifact, path);
 }
-
-// Where a restored world keeps its files.
-struct ScratchDirectory {
-    fs::path path;
-    ScratchDirectory() {
-        const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
-        for (int i = 0; i < 16 && path.empty(); ++i) {
-            std::error_code error;
-            const auto candidate =
-                fs::temp_directory_path(error) /
-                ("luminumbra-session-" + std::to_string(stamp) + "-" + std::to_string(i));
-            if (!error && fs::create_directory(candidate, error) && !error)
-                path = candidate;
-        }
-    }
-    ~ScratchDirectory() {
-        std::error_code error;
-        if (!path.empty())
-            fs::remove_all(path, error);
-    }
-    ScratchDirectory(const ScratchDirectory&) = delete;
-    ScratchDirectory& operator=(const ScratchDirectory&) = delete;
-};
 } // namespace
 
 int RunSessionHost(const ServerCliOptions& options) {
@@ -165,6 +142,8 @@ int RunSessionHost(const ServerCliOptions& options) {
     runner.DrainAutosave(last);
     const auto status = runner.SessionStatus();
     const auto players = runner.Avatars().size();
+    // Empty when the world holds no plants, so a run can show that plant work was present.
+    const auto plant_hash = runner.Session()->ComputePlantSubHash();
     const auto shutdown = runner.Shutdown();
     if (last.region_fault || shutdown.fault_message) {
         LUMINUMBRA_CORE_ERROR("session host stopped by a region scheduler fault: {}",
@@ -182,12 +161,13 @@ int RunSessionHost(const ServerCliOptions& options) {
                     {"last_refusal", Net::DescribeSessionJoinRefusal(status.last_refusal)},
                     {"slowest_tick_ms", slowest_ms},
                     {"checkpoints", checkpoints},
+                    {"plant_hash", plant_hash},
                     {"hashes", TraceJson(trace)}});
     return shutdown.save_failed || !written ? 1 : 0;
 }
 
 int RunSessionJoin(const ServerCliOptions& options) {
-    ScratchDirectory scratch;
+    Luminumbra::Server::SessionScratch scratch;
     if (scratch.path.empty()) {
         LUMINUMBRA_CORE_ERROR("session join: no temporary directory");
         return 1;

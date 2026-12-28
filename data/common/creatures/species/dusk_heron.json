@@ -1,9 +1,55 @@
 {
   "schema": "luminumbra.creature.species.v1",
   "id": "dusk_heron",
-  "display_name": "Dusk Heron",
+  "display_name": "Duskstilt",
   "predator": false,
+  "health": 45,
   "rarity": 0.5,
   "base_color": [0.42, 0.48, 0.55],
-  "biomes": ["wetland", "plains", "strand"]
+  "biomes": ["wetland", "plains", "strand"],
+  "growth": {
+    "lifespan": 1020,
+    "maturity_percent": 23,
+    "old_percent": 78,
+    "follow_m": 0,
+    "young": {
+      "size": 650,
+      "head": 1230,
+      "legs": 925,
+      "trunk": 860,
+      "coat": 720,
+      "speed": 740,
+      "gait": 1280,
+      "voice": 630,
+      "eye_mm": 871,
+      "radius_mm": 143,
+      "height_mm": 988
+    },
+    "adult": {
+      "size": 1000,
+      "head": 1000,
+      "legs": 1000,
+      "trunk": 1000,
+      "coat": 1000,
+      "speed": 1000,
+      "gait": 1000,
+      "voice": 1000,
+      "eye_mm": 1340,
+      "radius_mm": 220,
+      "height_mm": 1520
+    },
+    "old": {
+      "size": 965,
+      "head": 990,
+      "legs": 970,
+      "trunk": 1050,
+      "coat": 770,
+      "speed": 760,
+      "gait": 820,
+      "voice": 860,
+      "eye_mm": 1293,
+      "radius_mm": 212,
+      "height_mm": 1466
+    }
+  }
 }

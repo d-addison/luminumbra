@@ -1,5 +1,7 @@
 #include "KitMeshCodec.h"
 
+#include "luminumbra_common/authoring/KitJson.h"
+
 #include <cgltf.h>
 #include <meshoptimizer.h>
 #include <nlohmann/json.hpp>
@@ -498,6 +500,9 @@ bool Transform(const cgltf_data& data, Bytes& output, bool encode) try {
     const Input source(static_cast<const std::uint8_t*>(data.bin), data.buffers[0].size);
     Bytes binary;
     if (encode) {
+        Require(!Authoring::KitJson::HasGrowthOrder(doc),
+                "plant.order_compressed: Keep growing stages uncompressed in one embedded "
+                "GLB buffer without EXT_meshopt_compression.");
         Require(data.buffers_count == 1 && !Declared(doc, "extensionsUsed", kCompression) &&
                     !Declared(doc, "extensionsUsed", kQuantization),
                 "meshopt.expected_uncompressed");

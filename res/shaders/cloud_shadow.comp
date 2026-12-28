@@ -1,0 +1,65 @@
+#version 450 core
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(r32f, binding = 0) uniform writeonly image2D u_field;
+uniform vec2 u_origin;
+uniform float u_coverage;
+
+float cloud_hash(vec2 p) {
+    uvec2 v = uvec2(ivec2(floor(p)));
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    return float(v.x >> 8u) * (1.0 / 16777216.0);
+}
+float cloud_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f*f*(3.0-2.0*f);
+    float a = cloud_hash(i + vec2(0.,0.));
+    float b = cloud_hash(i + vec2(1.,0.));
+    float c = cloud_hash(i + vec2(0.,1.));
+    float d = cloud_hash(i + vec2(1.,1.));
+    return mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
+}
+float cloud_fbm(vec2 p, int octaves) {
+    float value = 0.0;
+    float amplitude = 0.5;
+    float frequency = 1.0;
+    for(int i = 0; i < octaves; i++) {
+        value += amplitude * cloud_noise(p * frequency);
+        amplitude *= 0.5;
+        frequency *= 2.0;
+    }
+    return value;
+}
+float cloudCoverageAt(vec2 worldXZ) {
+    vec2 p = worldXZ * (1.0 / 2400.0);
+    float base = cloud_fbm(p, 5);
+    float detail = cloud_fbm(p * 2.7 + vec2(11.3, 4.7), 3);
+    float field = base * 0.72 + detail * 0.28;
+    float cov = clamp(u_coverage, 0.0, 1.0);
+    float lo = mix(0.62, 0.30, cov);
+    float hi = mix(0.82, 0.55, cov);
+    return smoothstep(lo, hi, field);
+}
+
+// A one-cell halo shares the dome coverage between the five penumbra taps.
+// The origin is snapped to the lattice in wind-advected cloud coordinates.
+shared float tile[324];
+
+void main() {
+    for (uint i = gl_LocalInvocationIndex; i < 324u; i += 256u) {
+        vec2 cell = vec2(gl_WorkGroupID.xy * 16u) + vec2(i % 18u, i / 18u) - 0.5;
+        tile[i] = cloudCoverageAt(u_origin + cell * 70.0);
+    }
+    barrier();
+    uint k = gl_LocalInvocationID.y * 18u + gl_LocalInvocationID.x + 19u;
+    float soft = tile[k] * 0.40 + (tile[k - 1u] + tile[k + 1u]
+                                 + tile[k - 18u] + tile[k + 18u]) * 0.15;
+    imageStore(u_field, ivec2(gl_GlobalInvocationID.xy), vec4(soft));
+}

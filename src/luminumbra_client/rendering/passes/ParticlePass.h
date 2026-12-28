@@ -79,6 +79,8 @@ public:
     static constexpr std::size_t kInstanceStride = 24;
     // Streak aspect quantization: aspect in [1, ~16] -> unorm8 (aspect/16*255).
     static constexpr float kMaxStreakAspect = 16.0f;
+    // A mote right before the camera would draw as a large white disc.
+    static float AmbientMoteFade(float camera_metres);
     // Double-buffer the persistent mapping so the CPU writes frame N+1 while the
     // GPU may still be reading frame N (avoids a coherent-write hazard).
     static constexpr std::size_t kRingFrames = Rhi::ParticleBuffers::kRingFrames;
@@ -436,6 +438,8 @@ private:
                                        const EffectAnchor& anchor);
     void spawn_from_emitter(ActiveEmitter& emitter, float dt);
     void retire_emitter_particles(uint32_t emitter_index);
+    // Removes the live particles of every flagged emitter in one sweep of the ring.
+    void retire_emitters_particles(const std::array<bool, kMaxEmitters>& retire);
     void retire_switched_precipitation();
     //  spawn a small splash burst at world_pos using the registered
     // splash template emitter (no-op when none registered). Render-only.

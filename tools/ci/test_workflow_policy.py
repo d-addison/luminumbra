@@ -1045,9 +1045,11 @@ def python_xvfb_commands(source):
 def cmake_xvfb_commands(source):
     # add_test COMMAND argv is flat in this tree. Match only registrations,
     # never a wrapper's --xvfb argument or a find_program declaration alone.
-    source = re.sub(r"(?m)#.*$", "", source)
-    for match in re.finditer(r"\badd_test\s*\(([^)]*)\)", source, re.IGNORECASE):
-        tokens = shlex.split(match[1])
+    from test_containment_link_closure import cmake_commands
+    for command_name, body in cmake_commands(source):
+        if command_name != "add_test":
+            continue
+        tokens = shlex.split(body)
         if not tokens:
             continue
         index = tokens.index("COMMAND") + 1 if "COMMAND" in tokens else 1
@@ -2869,16 +2871,18 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "linux": "80521a0f89a1c466382c22fd4957f0aac869a6c5c53196bb1a1c299f48d793df",
             "anomaly-sweep": "775f8df9f9311f6108024ae43f8f2e0d51901dec6c6f8d4b6ef3a21d316652fe",
             # Runs in the pinned image and follows the base-loaded native route.
-            # #85 adds the shared socket tests and a two-process GNS loopback run.
-            "gns-compile-probe": "70c718980a2bb7b644cc5ad2ffff0f72e88a95e15cfbd5d53be64a1fb6b289d8",
-            "diligent-rhi": "3e95e478549b608579ad0ada53b38d7eebe12eeff24a145d84201e7e54897d0a",
+            # Both session models now run over impaired loopback alongside the clean pair.
+            "gns-compile-probe": "d425ce9dd785c9df7a290ecac96f423c6ba3d03ff344c11eaa832c418fa46458",
+            # Adds the headless Vulkan device and pass parity suites.
+            "diligent-rhi": "37d7cd30b398bb65e5a1f3ebf739ec4ce46bce15391a0997dfbbb94d237a53ce",
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "1c3f16ca83af19751ae8361feefabf8d1dd33650744f4d16e70c7cbade291a29",
             # Runs in the pinned image and follows the base-loaded native route (11 shards).
             "tidy-shard": "dbd881fb8ffedff2a58b428337a1c74d7f0b541dac067cd337f7bcfbc1f36ebf",
             "tidy": "7dd58d7be29debd66dcc051f71544fed6155e3b97ac7b6d14653484997f9a19b",
-            # Includes literal array and public API checks against the integration base.
-            "public-tree": "b56a315fa3d687f405f884e41d6f86206729e13fe044608981233d89afa149f7",
+            # Includes the sound event test, item contract admission with fallback Python dependencies,
+            # and literal array and public API checks against the integration base.
+            "public-tree": "d2ddbfe1098b20036751d4cd6e00a9f240e872f7bd0d371119a30b510cdc8b33",
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))
@@ -4561,6 +4565,23 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
     def test_policy_suite_is_part_of_cheap_inventory_check(self):
         inventory = jobs(self.workflows["ci.yml"])["public-tree"]
         self.assertIn("python3 tools/ci/test_workflow_policy.py", inventory)
+
+    def test_public_tree_provisions_python_dependencies_for_item_admission(self):
+        inventory = jobs(self.workflows["ci.yml"])["public-tree"]
+        self.assertIn("python3 -I -B tools/assets/check_item_index.py --repository .", inventory)
+        job_steps = steps(inventory)
+        named = {value(step, "- name", 6): step for step in job_steps}
+        self.assertIn("Install Python dependencies", named)
+        install = named["Install Python dependencies"]
+        self.assertEqual(value(install, "if", 8), "env.CI_TOOLCHAIN_IMAGE == ''")
+        self.assertEqual(value(install, "uses", 8), "./tools/ci/packages")
+        self.assertEqual(value(install, "list", 10), "apt/python.txt")
+        self.assertLess(job_steps.index(named["Select pinned Linux toolchain"]),
+                        job_steps.index(install))
+        self.assertLess(job_steps.index(install),
+                        job_steps.index(named["Validate publishable tree"]))
+        packages = (ROOT / "tools/ci/packages/apt/python.txt").read_text(encoding="utf-8").split()
+        self.assertIn("python3-numpy", packages)
 
     def test_docs_job_lints_client_command_lines_for_hidden_window(self):
         # Docs-only pull requests skip the Python lane; the required doxygen job runs on all of them.

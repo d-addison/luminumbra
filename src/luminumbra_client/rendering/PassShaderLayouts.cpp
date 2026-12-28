@@ -172,6 +172,8 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                      {"u_authoredSurface", SamplerType::Sampler2D, -1},
                      {"u_shadowCascades", SamplerType::Sampler2DArray, -1},
                      {"u_shadowTintCascades", SamplerType::Sampler2DArray, -1},
+                     {"u_cloudField", SamplerType::Sampler2D, 15},
+                     {"u_localShadow", SamplerType::Sampler2DArray, 14},
                  };
                  return e;
              }()});
@@ -199,6 +201,7 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                              {"u_normal_map", SamplerType::Sampler2D, -1},
                              {"u_flow_map", SamplerType::Sampler2D, -1},
                              {"u_caustics_texture", SamplerType::Sampler2D, -1},
+                             {"u_cloudField", SamplerType::Sampler2D, 15},
                              {"u_underwater_texture", SamplerType::Sampler2D, -1},
                          };
                          return e;

@@ -207,8 +207,8 @@ TEST(BodyHostCutover, Identity) {
         const char* current;
         const char* legacy_player;
     };
-    for (const auto& profile : {Profile{false, 21, "d1a78ca3525730e8", "777187cfc7a26889"},
-                                Profile{true, 26, "e036440a9367a6d2", "8beb22a82a91d65d"}}) {
+    for (const auto& profile : {Profile{false, 22, "9efc075f55a44727", "777187cfc7a26889"},
+                                Profile{true, 27, "bf6db63ff12b73ff", "8beb22a82a91d65d"}}) {
         SCOPED_TRACE(profile.regions);
         Luminumbra::world::GameSession session;
         session.SetActiveRegionsEnabled(profile.regions);
@@ -234,9 +234,9 @@ TEST(BodyHostCutover, Identity) {
     // One save marker covers both profiles.
     Luminumbra::TestSupport::HeadlessRoot root;
     const std::filesystem::path path(root.root_string());
-    const auto older = SaveError(path, 25);
-    EXPECT_NE(older.find("predates authority rules revision 26"), std::string::npos) << older;
-    const auto current = SaveError(path, 26);
+    const auto older = SaveError(path, 26);
+    EXPECT_NE(older.find("predates authority rules revision 27"), std::string::npos) << older;
+    const auto current = SaveError(path, 27);
     EXPECT_EQ(current.find("authority rules revision"), std::string::npos) << current;
 }
 

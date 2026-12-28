@@ -1,0 +1,77 @@
+{
+  "schema": "luminumbra.game.containers.v1",
+  "parts": [
+    {
+      "id": "ruin_chest",
+      "size_mm": [900, 550, 560],
+      "sound": "wood_dry",
+      "container": {
+        "slots": 8,
+        "max_mass_g": 60000,
+        "max_volume_ml": 90000,
+        "access": {"frame": "front", "radius_mm": 2600},
+        "articulation": "lid",
+        "settle_ticks": {"open": 9, "close": 9}
+      }
+    },
+    {
+      "id": "sun_rack",
+      "size_mm": [1000, 700, 600],
+      "sound": "alloy",
+      "charger": {"source": "sun", "rate": 1},
+      "container": {
+        "slots": 1,
+        "max_mass_g": 1000,
+        "max_volume_ml": 1000,
+        "allowed_tags": ["power_cell"],
+        "access": {"frame": "front", "radius_mm": 2600}
+      }
+    },
+    {
+      "id": "river_wheel",
+      "size_mm": [1400, 900, 1400],
+      "sound": "wood_dry",
+      "charger": {"source": "wheel", "rate": 3},
+      "container": {
+        "slots": 1,
+        "max_mass_g": 1000,
+        "max_volume_ml": 1000,
+        "allowed_tags": ["power_cell"],
+        "access": {"frame": "front", "radius_mm": 2600}
+      }
+    },
+    {
+      "id": "dropped_pack",
+      "size_mm": [460, 380, 340],
+      "container": {
+        "slots": 12,
+        "max_mass_g": 1000000,
+        "max_volume_ml": 1000000,
+        "access": {"frame": "front", "radius_mm": 2600}
+      }
+    }
+  ],
+  "places": [
+    {
+      "pool": "ruin",
+      "container": "ruin_chest",
+      "loot": [
+        {"item": "log", "min": 1, "max": 3},
+        {"item": "farming-seed", "min": 2, "max": 5},
+        {"item": "wild-root", "min": 0, "max": 2},
+        {"item": "stone", "min": 0, "max": 2},
+        {"item": "power-cell", "min": 1, "max": 1, "charge": 20},
+        {"item": "power-cell", "min": 0, "max": 1, "charge": 8, "damaged": true},
+        {"item": "relic-spade", "min": 0, "max": 1, "condition": 60}
+      ]
+    },
+    {
+      "pool": "ruin",
+      "container": "sun_rack",
+      "loot": []
+    }
+  ],
+  "banks": [
+    {"container": "river_wheel", "cell_m": 128, "probe_m": 8, "search_m": 24, "reach_m": 3}
+  ]
+}

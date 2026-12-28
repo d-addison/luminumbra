@@ -40,6 +40,12 @@ private:
 };
 
 using TextureHandle = Handle<ResourceKind::Texture>;
+
+struct CloudShadowField {
+    TextureHandle texture{};
+    Vec3 map{0.0f};
+};
+
 using TargetHandle = Handle<ResourceKind::Target>;
 using DepthHandle = Handle<ResourceKind::DepthAttachment>;
 using GeometryHandle = Handle<ResourceKind::Geometry>;
@@ -98,8 +104,15 @@ enum class StorageFormat : u8 {
     Depth24,
     Depth32F,
     Depth24Stencil8,
-    BC7Unorm
+    BC7Unorm,
+    BC5Unorm, // Two channels, for normal maps. The shader rebuilds the third.
+    RGBA32UI  // Per-pixel identities. Sampled without filtering.
 };
+
+// Sixteen bytes for four by four texels.
+constexpr bool block_compressed(StorageFormat format) {
+    return format == StorageFormat::BC7Unorm || format == StorageFormat::BC5Unorm;
+}
 
 enum class SamplerFilter : u8 {
     Default,

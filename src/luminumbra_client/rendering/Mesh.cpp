@@ -4,6 +4,8 @@
 #include "kit/KitTexture.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
+#include "luminumbra_common/core/FilesystemPath.h"
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -27,14 +29,14 @@ std::atomic<std::uint64_t>& MeshFileReads() {
 constexpr std::string_view kDataPrefix = "data/";
 
 bool HasDataPrefix(const std::filesystem::path& path) {
-    return path.generic_string().starts_with(kDataPrefix);
+    return Filesystem::GenericUtf8PathString(path).starts_with(kDataPrefix);
 }
 
 std::filesystem::path DataRelativePath(const std::filesystem::path& path) {
-    const std::string genericPath = path.generic_string();
+    const std::string genericPath = Filesystem::GenericUtf8PathString(path);
 
     if (genericPath.starts_with(kDataPrefix)) {
-        return genericPath.substr(kDataPrefix.size());
+        return Filesystem::PathFromUtf8(std::string_view(genericPath).substr(kDataPrefix.size()));
     }
 
     return path;
@@ -51,11 +53,11 @@ void AddCandidate(std::vector<std::filesystem::path>& candidates,
     candidates.push_back(candidate);
 }
 
-std::vector<std::filesystem::path> BuildMeshPathCandidates(const std::string& path) {
+std::vector<std::filesystem::path>
+BuildMeshPathCandidates(const std::filesystem::path& requestedPath) {
     std::vector<std::filesystem::path> candidates;
-    const std::filesystem::path requestedPath(path);
 
-    if (requestedPath.is_absolute()) {
+    if (Filesystem::IsAbsolutePath(requestedPath)) {
         AddCandidate(candidates, requestedPath);
         return candidates;
     }
@@ -82,11 +84,10 @@ std::vector<std::filesystem::path> BuildMeshPathCandidates(const std::string& pa
     return candidates;
 }
 
-Filesystem::ContentInput OpenMeshFile(const std::string& path,
+Filesystem::ContentInput OpenMeshFile(const std::filesystem::path& requested,
                                       std::filesystem::path& resolvedPath) {
     // Capture resolution never falls back to a different build/source data tree.
     if (Filesystem::capture_content_paths().active()) {
-        const std::filesystem::path requested(path);
         bool rooted_content = false;
         if (!requested.empty())
             for (const auto* tree : Filesystem::kCaptureContentTrees) {
@@ -101,7 +102,7 @@ Filesystem::ContentInput OpenMeshFile(const std::string& path,
         MeshFileReads().fetch_add(1, std::memory_order_relaxed);
         return Filesystem::ContentInput(resolvedPath, std::ios::binary);
     }
-    for (const auto& candidate : BuildMeshPathCandidates(path)) {
+    for (const auto& candidate : BuildMeshPathCandidates(requested)) {
         MeshFileReads().fetch_add(1, std::memory_order_relaxed);
         Filesystem::ContentInput file(candidate, std::ios::binary);
         if (file) {
@@ -121,17 +122,21 @@ bool ReadMaps(std::istream& file, std::filesystem::path path, MeshMaps& maps) {
         const auto suffix = ".lod" + std::to_string(record.generated_level);
         if (path.extension() != ".lmesh" || path.stem().extension() != suffix)
             return false;
-        path.replace_filename(path.stem().stem().string() + ".lmesh");
+        auto base = path.stem().stem();
+        base += ".lmesh";
+        path.replace_filename(base);
     }
     StaticMaterial material;
-    material.identity = path.string();
+    material.identity = Filesystem::GenericUtf8PathString(path);
     const auto open = [](const std::filesystem::path& sidecar) -> std::unique_ptr<std::istream> {
         return std::make_unique<Filesystem::ContentInput>(sidecar, std::ios::binary);
     };
     try {
         Kit::LoadTextures(material, path, record.material, {}, open, true);
     } catch (const std::exception& error) {
-        LUMINUMBRA_CORE_ERROR("Failed to load kit maps for {}: {}", path.string(), error.what());
+        LUMINUMBRA_CORE_ERROR("Failed to load kit maps for {}: {}",
+                              Filesystem::GenericUtf8PathString(path),
+                              error.what());
         return false;
     }
     maps.base = material.textures[static_cast<std::size_t>(StaticTextureRole::BaseColor)];
@@ -143,6 +148,12 @@ bool ReadMaps(std::istream& file, std::filesystem::path path, MeshMaps& maps) {
 }
 
 } // namespace
+
+std::filesystem::path ResolveMeshKeyPath(std::string_view key,
+                                         const std::filesystem::path& root_path) {
+    const auto decoded = Filesystem::PathFromUtf8(key);
+    return Filesystem::IsAbsolutePath(decoded) ? decoded : (root_path / decoded);
+}
 
 std::uint64_t MeshLoader::file_read_count() {
     return MeshFileReads().load(std::memory_order_relaxed);
@@ -166,7 +177,7 @@ std::size_t MeshPayload::upload_bytes() const {
     return bytes;
 }
 
-std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool optional) {
+std::unique_ptr<MeshPayload> MeshLoader::Read(const std::filesystem::path& path, bool optional) {
     std::filesystem::path resolvedPath;
     Filesystem::ContentInput inFile = OpenMeshFile(path, resolvedPath);
     if (!inFile) {
@@ -175,25 +186,28 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
         std::error_code lookupError;
         const bool report = !optional || std::filesystem::exists(path, lookupError) || lookupError;
         if (report)
-            LUMINUMBRA_CORE_ERROR("Failed to open mesh file: {}", path);
+            LUMINUMBRA_CORE_ERROR("Failed to open mesh file: {}",
+                                  Filesystem::GenericUtf8PathString(path));
         return nullptr;
     }
+    const auto displayPath = Filesystem::GenericUtf8PathString(resolvedPath);
 
     using Authoring::LMeshHeader;
     LMeshHeader header;
     inFile.read(reinterpret_cast<char*>(&header), sizeof(LMeshHeader));
     if (!inFile) {
-        LUMINUMBRA_CORE_ERROR("Failed to read mesh header: {}", resolvedPath.string());
+        LUMINUMBRA_CORE_ERROR("Failed to read mesh header: {}", displayPath);
         return nullptr;
     }
-    const bool hasWind = header.magic == Authoring::kLMeshWindMagic;
+    const bool hasWind = Authoring::HasLMeshWind(header.magic);
+    const bool hasGrowth = header.magic == Authoring::kLMeshGrowthMagic;
     if (!hasWind && header.magic != Authoring::kLMeshLegacyMagic &&
         header.magic != Authoring::kLMeshMagic) {
-        LUMINUMBRA_CORE_ERROR("Invalid mesh file format for: {}", resolvedPath.string());
+        LUMINUMBRA_CORE_ERROR("Invalid mesh file format for: {}", displayPath);
         return nullptr;
     }
     if (header.vertexCount == 0 || header.indexCount == 0) {
-        LUMINUMBRA_CORE_ERROR("Mesh file has no geometry: {}", resolvedPath.string());
+        LUMINUMBRA_CORE_ERROR("Mesh file has no geometry: {}", displayPath);
         return nullptr;
     }
 
@@ -201,8 +215,11 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
     const auto indexBytes = static_cast<std::uintmax_t>(header.indexCount) * sizeof(uint32_t);
     const auto windStride = hasWind ? sizeof(Authoring::WindWeights) : 0;
     const auto windBytes = static_cast<std::uintmax_t>(header.vertexCount) * windStride;
+    const auto growthBytes =
+        hasGrowth ? static_cast<std::uintmax_t>(header.vertexCount) * sizeof(float) : 0;
     const auto expectedSize =
         static_cast<std::uintmax_t>(sizeof(LMeshHeader)) + vertexBytes + indexBytes + windBytes +
+        growthBytes +
         (header.magic == Authoring::kLMeshMagic ? sizeof(Authoring::LMeshMaterial) : 0);
 
     // Measure and consume the same stream; never stat/reopen the pathname.
@@ -225,7 +242,7 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
         vertexBytes > maximumRead || indexBytes > maximumRead ||
         !mesh_upload_bytes(
             header.vertexCount, sizeof(Vertex) + windStride, header.indexCount, uploadBytes)) {
-        LUMINUMBRA_CORE_ERROR("Mesh file size mismatch for: {}", resolvedPath.string());
+        LUMINUMBRA_CORE_ERROR("Mesh file size mismatch for: {}", displayPath);
         return nullptr;
     }
 
@@ -234,12 +251,12 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
     inFile.read(reinterpret_cast<char*>(vertices.data()),
                 static_cast<std::streamsize>(vertexBytes));
     if (!inFile) {
-        LUMINUMBRA_CORE_ERROR("Failed to read mesh vertices: {}", resolvedPath.string());
+        LUMINUMBRA_CORE_ERROR("Failed to read mesh vertices: {}", displayPath);
         return nullptr;
     }
     inFile.read(reinterpret_cast<char*>(indices.data()), static_cast<std::streamsize>(indexBytes));
     if (!inFile) {
-        LUMINUMBRA_CORE_ERROR("Failed to read mesh indices: {}", resolvedPath.string());
+        LUMINUMBRA_CORE_ERROR("Failed to read mesh indices: {}", displayPath);
         return nullptr;
     }
 
@@ -248,14 +265,23 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
         payload->wind.resize(header.vertexCount);
         if (!inFile.read(reinterpret_cast<char*>(payload->wind.data()),
                          static_cast<std::streamsize>(windBytes))) {
-            LUMINUMBRA_CORE_ERROR("Failed to read mesh wind: {}", resolvedPath.string());
+            LUMINUMBRA_CORE_ERROR("Failed to read mesh wind: {}", displayPath);
+            return nullptr;
+        }
+    }
+    if (hasGrowth) {
+        payload->growthOrder.resize(header.vertexCount);
+        if (!inFile.read(reinterpret_cast<char*>(payload->growthOrder.data()),
+                         static_cast<std::streamsize>(growthBytes)) ||
+            !std::ranges::all_of(payload->growthOrder, Authoring::ValidGrowthOrder)) {
+            LUMINUMBRA_CORE_ERROR("Invalid mesh growth order: {}", resolvedPath.string());
             return nullptr;
         }
     }
     if (!Authoring::ReadLMeshMaterial(inFile, header.magic, payload->material) ||
         (has_maps && !ReadMaps(inFile, resolvedPath, payload->maps)) ||
         (has_glass && !Authoring::ReadLMeshGlass(inFile, payload->material, payload->glass))) {
-        LUMINUMBRA_CORE_ERROR("Invalid compiled mesh material: {}", resolvedPath.string());
+        LUMINUMBRA_CORE_ERROR("Invalid compiled mesh material: {}", displayPath);
         return nullptr;
     }
     payload->vertices = std::move(vertices);
@@ -264,13 +290,29 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
                                header.boundingSphere[1],
                                header.boundingSphere[2],
                                header.boundingSphere[3]};
-    payload->resolvedPath = resolvedPath.string();
+    payload->resolvedPath = std::move(resolvedPath);
     return payload;
 }
 
-std::unique_ptr<Mesh> MeshLoader::Load(const std::string& path) {
+std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool optional) {
+    return Read(Filesystem::PathFromUtf8(path), optional);
+}
+
+std::unique_ptr<MeshPayload> MeshLoader::Read(const char* path, bool optional) {
+    return Read(Filesystem::PathFromUtf8(path ? path : ""), optional);
+}
+
+std::unique_ptr<Mesh> MeshLoader::Load(const std::filesystem::path& path) {
     auto payload = Read(path);
     return payload ? Adopt(*payload) : nullptr;
+}
+
+std::unique_ptr<Mesh> MeshLoader::Load(const std::string& path) {
+    return Load(Filesystem::PathFromUtf8(path));
+}
+
+std::unique_ptr<Mesh> MeshLoader::Load(const char* path) {
+    return Load(Filesystem::PathFromUtf8(path ? path : ""));
 }
 
 Mesh::Mesh(Rhi::SceneGeometry geometry)
@@ -305,27 +347,28 @@ std::unique_ptr<Mesh> MeshLoader::CreateFromArrays(const std::vector<Vertex>& ve
     return mesh;
 }
 
-std::unique_ptr<MeshPayload> MeshLoader::ReadSkinned(const std::string& path) {
+std::unique_ptr<MeshPayload> MeshLoader::ReadSkinned(const std::filesystem::path& path) {
     namespace anim = luminumbra::animation;
     std::filesystem::path resolvedPath;
     {
         // Preserve the shared path-based LMS2 reader and candidate resolution.
         Filesystem::ContentInput input = OpenMeshFile(path, resolvedPath);
         if (!input) {
-            LUMINUMBRA_CORE_ERROR("Failed to open skinned mesh file: {}", path);
+            LUMINUMBRA_CORE_ERROR("Failed to open skinned mesh file: {}",
+                                  Filesystem::GenericUtf8PathString(path));
             return nullptr;
         }
     }
+    const auto displayPath = Filesystem::GenericUtf8PathString(resolvedPath);
     anim::SkinnedMeshAsset asset;
     MeshFileReads().fetch_add(1, std::memory_order_relaxed);
-    if (!anim::LoadSkinnedMeshAsset(resolvedPath.string(), asset)) {
-        LUMINUMBRA_CORE_ERROR("Invalid LMS2 skinned mesh file: {}", resolvedPath.string());
+    if (!anim::LoadSkinnedMeshAsset(resolvedPath, asset)) {
+        LUMINUMBRA_CORE_ERROR("Invalid LMS2 skinned mesh file: {}", displayPath);
         return nullptr;
     }
     if (asset.header.vertexCount == 0 || asset.header.indexCount == 0 ||
         asset.header.jointCount == 0) {
-        LUMINUMBRA_CORE_ERROR("Skinned mesh file has no geometry or skeleton: {}",
-                              resolvedPath.string());
+        LUMINUMBRA_CORE_ERROR("Skinned mesh file has no geometry or skeleton: {}", displayPath);
         return nullptr;
     }
 
@@ -335,7 +378,7 @@ std::unique_ptr<MeshPayload> MeshLoader::ReadSkinned(const std::string& path) {
                                asset.morphTargets.size() * sizeof(anim::MorphDelta),
                            asset.indices.size(),
                            uploadBytes)) {
-        LUMINUMBRA_CORE_ERROR("Invalid LMS2 skinned mesh file: {}", resolvedPath.string());
+        LUMINUMBRA_CORE_ERROR("Invalid LMS2 skinned mesh file: {}", displayPath);
         return nullptr;
     }
     auto payload = std::make_unique<MeshPayload>();
@@ -364,15 +407,31 @@ std::unique_ptr<MeshPayload> MeshLoader::ReadSkinned(const std::string& path) {
         coarse.morphDeltas = std::move(lod.morphDeltas);
         coarse.jointSlots = std::move(lod.slots);
         coarse.boundingSphere = payload->boundingSphere;
-        coarse.resolvedPath = resolvedPath.string();
+        coarse.resolvedPath = resolvedPath;
     }
-    payload->resolvedPath = resolvedPath.string();
+    payload->resolvedPath = std::move(resolvedPath);
     return payload;
 }
 
-std::unique_ptr<Mesh> MeshLoader::LoadSkinned(const std::string& path) {
+std::unique_ptr<MeshPayload> MeshLoader::ReadSkinned(const std::string& path) {
+    return ReadSkinned(Filesystem::PathFromUtf8(path));
+}
+
+std::unique_ptr<MeshPayload> MeshLoader::ReadSkinned(const char* path) {
+    return ReadSkinned(Filesystem::PathFromUtf8(path ? path : ""));
+}
+
+std::unique_ptr<Mesh> MeshLoader::LoadSkinned(const std::filesystem::path& path) {
     auto payload = ReadSkinned(path);
     return payload ? Adopt(*payload) : nullptr;
+}
+
+std::unique_ptr<Mesh> MeshLoader::LoadSkinned(const std::string& path) {
+    return LoadSkinned(Filesystem::PathFromUtf8(path));
+}
+
+std::unique_ptr<Mesh> MeshLoader::LoadSkinned(const char* path) {
+    return LoadSkinned(Filesystem::PathFromUtf8(path ? path : ""));
 }
 
 namespace {
@@ -419,17 +478,16 @@ std::unique_ptr<Mesh> AdoptLevel(const MeshPayload& payload) {
     mesh->material = payload.material;
     mesh->glass = payload.glass;
     mesh->boundingSphere = payload.boundingSphere;
+    const auto displayPath = Filesystem::GenericUtf8PathString(payload.resolvedPath);
     if (skinned) {
         LUMINUMBRA_CORE_INFO("Loaded skinned mesh '{}' ({} verts, {} indices, {} joints)",
-                             payload.resolvedPath,
+                             displayPath,
                              count,
                              mesh->indexCount,
                              mesh->jointCount);
     } else {
-        LUMINUMBRA_CORE_INFO("Loaded mesh '{}' ({} verts, {} indices)",
-                             payload.resolvedPath,
-                             count,
-                             mesh->indexCount);
+        LUMINUMBRA_CORE_INFO(
+            "Loaded mesh '{}' ({} verts, {} indices)", displayPath, count, mesh->indexCount);
     }
     return mesh;
 }

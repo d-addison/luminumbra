@@ -37,11 +37,23 @@ struct SessionProtocol {
     friend bool operator==(const SessionProtocol&, const SessionProtocol&) = default;
 };
 
-// The engine-version part of the rule, shared by admission and server discovery: any two
-// 0.x builds may try, and from 1.0.0 the major and minor versions must be the same.
+// The versions that may play together. All 0.x builds share one line, and from 1.0.0 every
+// minor version is its own. Patch versions never matter.
+struct EngineLine {
+    std::uint16_t major = 0;
+    std::uint16_t minor = 0;
+
+    friend bool operator==(const EngineLine&, const EngineLine&) = default;
+};
+[[nodiscard]] constexpr EngineLine EngineLineOf(const SessionProtocol& protocol) {
+    return protocol.frozen() ? EngineLine{protocol.major, protocol.minor} : EngineLine{};
+}
+
+// The engine-version part of the rule, shared by admission, server discovery and the
+// checkpoint that a joining player restores.
 [[nodiscard]] constexpr bool EngineVersionsInteroperate(const SessionProtocol& a,
                                                         const SessionProtocol& b) {
-    return (!a.frozen() && !b.frozen()) || (a.major == b.major && a.minor == b.minor);
+    return EngineLineOf(a) == EngineLineOf(b);
 }
 
 // This build's version, live replication version, the empty mod set, no rock kit and no

@@ -14,6 +14,7 @@
 #include "luminumbra_client/rendering/FarWorldSessionController.h"
 #include "luminumbra_client/world/WorldPresentation.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
+#include "luminumbra_common/systems/FarDensityJobs.h"
 #include "luminumbra_common/systems/RegionalWater.h"
 #include "world/FarLodStore.h"
 #include "world/FarWorldCapturePlan.h"
@@ -148,12 +149,7 @@ protected:
         limits.refresh_ticks = 2'000'000;
         limits.ticks_per_second = 1000;
         limits.refresh_frames = 4096;
-        auto params = Luminumbra::Test::SyntheticTerrainParams();
-        params.caves_enabled = false;
-        params.base_amplitude = params.peaks_amplitude = 0;
-        params.height_offset = -8;
-        params.continental_spline = {{-1, 0}, {1, 0}};
-        world = std::make_shared<Systems::SHIELD_WorldSystem>(nullptr, nullptr, params, 1337);
+        world = FlatWorld(nullptr);
         policy = {WorldFarVolumeIdentity(
                       *world, FarCaveMode::BandLimited, FarVolumeNumericProfile::RawFloat, 4),
                   FarCaveMode::BandLimited,
@@ -163,6 +159,14 @@ protected:
         WorldStreamingState disk;
         ASSERT_TRUE(Save{}.save_world(disk, root));
         ASSERT_NO_FATAL_FAILURE(ConfigureSource());
+    }
+    static std::shared_ptr<Systems::SHIELD_WorldSystem> FlatWorld(JobSystem* workers) {
+        auto params = Luminumbra::Test::SyntheticTerrainParams();
+        params.caves_enabled = false;
+        params.base_amplitude = params.peaks_amplitude = 0;
+        params.height_offset = -8;
+        params.continental_spline = {{-1, 0}, {1, 0}};
+        return std::make_shared<Systems::SHIELD_WorldSystem>(workers, nullptr, params, 1337);
     }
     void ConfigureSource() {
         controller.Cancel();
@@ -334,6 +338,9 @@ protected:
     // One synthetic millisecond per 128 clock probes, including those in
     // individual samplers. The I/O worker never reads this owner clock.
     static constexpr std::uint64_t probes_per_ms = 128;
+    static std::uint64_t Total(const FarWorldRefreshWork& work) {
+        return work.capture_work + work.admission_work + work.admission_records;
+    }
     Context* uploads = nullptr;
     // A missing recording yields zeros, which every caller rejects as a hash.
     std::array<std::uint64_t, 2> UploadHashes() const {
@@ -450,7 +457,7 @@ TEST_F(LiveLadderWater, SignificantChangePacesSourcePlanningAndAdmission) {
     const auto start_source = ticks;
     EXPECT_EQ(controller.Pump(++frame), Controller::Phase::Source);
     EXPECT_EQ(producer->capture_progress().reads, 0u);
-    std::uint64_t max_plan = 0, max_admit = 0, max_cost = ticks - start_source;
+    std::uint64_t max_plan = 0, max_admit = 0, max_records = 0, max_cost = ticks - start_source;
     for (unsigned i = 1; i < limits.refresh_frames; ++i) {
         if (controller.phase() == Controller::Phase::Source) {
             jobs.io_executor().shutdown();
@@ -462,17 +469,23 @@ TEST_F(LiveLadderWater, SignificantChangePacesSourcePlanningAndAdmission) {
         max_cost = std::max(max_cost, ticks - start);
         max_plan = std::max(max_plan, controller.work().capture_work - before.capture_work);
         max_admit = std::max(max_admit, controller.work().admission_work - before.admission_work);
+        max_records =
+            std::max(max_records, controller.work().admission_records - before.admission_records);
         ASSERT_NE(phase, Controller::Phase::Refused) << int(controller.failure().source);
         if (phase == Controller::Phase::Waiting)
             break;
     }
-    // Include the last sampling batch and return-path checks. A cheap
-    // hash batch can retire 64 operations between two clock checks.
+    // Include the last sampling batch and return-path checks.
     EXPECT_LE(max_cost, 3u * probes_per_ms);
     EXPECT_GT(max_plan, 0u);
     EXPECT_GT(max_admit, 0u);
     EXPECT_LE(max_plan, 3u * probes_per_ms);
     EXPECT_LE(max_admit, 1536u);
+    EXPECT_GT(max_records, 0u);
+    EXPECT_LE(max_records, kFarWorldLiveAdmissionRecords);
+    constexpr std::uint64_t hash_records_per_probe = 64;
+    EXPECT_LE(max_admit, limits.operations_per_pump);
+    EXPECT_LE(max_admit, limits.live_ticks_per_pump * probes_per_ms * hash_records_per_probe);
     ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
     ASSERT_EQ(producer->capture_progress().reads, 1u);
     ASSERT_EQ(producer->capture()->serial, serial + 1);
@@ -499,6 +512,293 @@ TEST_F(LiveLadderWater, SignificantChangePacesSourcePlanningAndAdmission) {
     EXPECT_EQ(renderer.Diagnostic().tiles[0].request, tile.request);
     EXPECT_EQ(renderer.Diagnostic().manifest_fingerprint, manifest);
     EXPECT_EQ(UploadHashes(), hashes);
+}
+
+TEST_F(LiveLadderWater, OnlyLoadingUsesTheFiftyMillisecondSlice) {
+    ASSERT_EQ(limits.ticks_per_second, 1000u);
+    ASSERT_EQ(limits.loading_ticks_per_pump, 50u);
+    ASSERT_EQ(limits.live_ticks_per_pump, 2u);
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    // Each step also probes the transaction deadline, so the synthetic clock
+    // advances even during benchmark warmup. Start on a millisecond boundary.
+    const auto elapsed = [&](bool warmup, bool loading) {
+        ticks += (probes_per_ms - ticks % probes_per_ms) % probes_per_ms;
+        const auto start = ticks;
+        const auto work = controller.work().capture_work + controller.work().admission_work;
+        EXPECT_NE(controller.Pump(++frame, warmup, {}, loading), Controller::Phase::Refused);
+        EXPECT_GT(controller.work().capture_work + controller.work().admission_work, work);
+        return ticks - start;
+    };
+    for (const auto phase : {Controller::Phase::Planning, Controller::Phase::Admission}) {
+        clock_step = 0;
+        for (unsigned i = 0; i < 128 && controller.phase() != phase; ++i)
+            ASSERT_NE(controller.Pump(++frame, true), Controller::Phase::Refused);
+        ASSERT_EQ(controller.phase(), phase);
+
+        // Change modes on the same cursor. A repeated frame cannot rearm it.
+        clock_step = 4;
+        const auto loading = elapsed(true, true);
+        EXPECT_GE(loading, 50 * probes_per_ms);
+        EXPECT_LE(loading, 51 * probes_per_ms);
+        ASSERT_EQ(controller.phase(), phase);
+        const auto spent = ticks;
+        EXPECT_EQ(controller.Pump(frame, false), phase);
+        EXPECT_EQ(ticks, spent);
+
+        const auto live_cost = elapsed(false, false);
+        EXPECT_GE(live_cost, 2 * probes_per_ms);
+        EXPECT_LE(live_cost, 3 * probes_per_ms);
+        ASSERT_EQ(controller.phase(), phase);
+        EXPECT_GT(elapsed(true, false), 51 * probes_per_ms);
+    }
+}
+
+// Behind the loading screen a pump may take many operations, but not more time
+// than the screen can go without a frame (#2979).
+TEST_F(LiveLadderWater, LoadingPumpsYieldOnTimeAndUploadTheSameTiles) {
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    ASSERT_NO_FATAL_FAILURE(FinishWarmup());
+    const auto manifest = renderer.Diagnostic().manifest_fingerprint;
+    const auto hashes = UploadHashes();
+    ASSERT_NE(hashes[0], 0u);
+
+    limits.loading_ticks_per_pump = 4;
+    ASSERT_NO_FATAL_FAILURE(Settle());
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    std::uint64_t max_cost = 0;
+    unsigned planning_pumps = 0, admission_pumps = 0;
+    // The two later phases end because every pump gets some work done, however little.
+    for (unsigned source = 0; controller.phase() != Controller::Phase::Waiting;) {
+        const auto before = controller.phase();
+        const bool planning = before == Controller::Phase::Planning;
+        const bool admission = before == Controller::Phase::Admission;
+        ASSERT_LT(source += !planning && !admission, 4096u);
+        const auto work = Total(controller.work());
+        const auto start = ticks;
+        ASSERT_NE(controller.Pump(++frame, true, {}, /*loading=*/true), Controller::Phase::Refused);
+        if (planning || admission) {
+            ASSERT_GT(Total(controller.work()), work);
+        }
+        admission_pumps += admission;
+        if (planning) {
+            ++planning_pumps;
+            max_cost = std::max(max_cost, ticks - start);
+            EXPECT_LE(controller.planning().done, controller.planning().total);
+        }
+    }
+    ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
+    EXPECT_GT(planning_pumps, 4u);
+    EXPECT_GT(admission_pumps, 4u);
+    // One operation and the return path may still look at the clock.
+    EXPECT_LE(max_cost, 6u * probes_per_ms);
+    ASSERT_NO_FATAL_FAILURE(FinishBuild());
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    EXPECT_EQ(renderer.Diagnostic().manifest_fingerprint, manifest);
+    EXPECT_EQ(UploadHashes(), hashes);
+}
+
+// The count limits of play do not lean on the clock: here it stands still.
+TEST_F(LiveLadderWater, StoppedClockLeavesBothAdmissionCountsLimitedInPlayOnly) {
+    clock_step = 0;
+    struct Mode {
+        bool warmup;
+        bool loading;
+    };
+    constexpr std::array<Mode, 4> modes{
+        {{false, false}, {true, false}, {false, true}, {true, true}}};
+    std::array<FarWorldRefreshWork, modes.size()> most{};
+    for (std::size_t m = 0; m < modes.size(); ++m) {
+        const auto [warmup, loading] = modes[m];
+        SCOPED_TRACE(m);
+        ASSERT_NO_FATAL_FAILURE(StepWater(100));
+        ASSERT_TRUE(controller.Request(keys));
+        bool admitted = false;
+        for (unsigned i = 0; i < 65'536; ++i) {
+            const auto phase = controller.phase();
+            if (admitted && phase != Controller::Phase::Admission)
+                break;
+            admitted = phase == Controller::Phase::Admission;
+            const auto before = controller.work();
+            // An unlimited pump reads the source itself instead of polling the I/O thread.
+            ASSERT_NE(controller.Pump(++frame, !admitted || warmup, {}, admitted && loading),
+                      Controller::Phase::Refused);
+            if (!admitted)
+                continue;
+            auto& peak = most[m];
+            peak.admission_work = std::max(
+                peak.admission_work, controller.work().admission_work - before.admission_work);
+            peak.admission_records =
+                std::max(peak.admission_records,
+                         controller.work().admission_records - before.admission_records);
+        }
+        ASSERT_TRUE(admitted);
+        ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
+        ASSERT_NO_FATAL_FAILURE(FinishBuild());
+        ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    }
+    EXPECT_EQ(most[0].admission_work, 1536u);
+    EXPECT_EQ(most[0].admission_records, kFarWorldLiveAdmissionRecords);
+    for (std::size_t m = 1; m < modes.size(); ++m) {
+        EXPECT_GT(most[m].admission_work, 1536u) << m;
+        EXPECT_GT(most[m].admission_records, kFarWorldLiveAdmissionRecords) << m;
+    }
+}
+
+// One slow step can spend the whole slice before the next look at the clock. Such a pump must
+// still advance, or loading never ends.
+TEST_F(LiveLadderWater, SpentSliceStillAdvancesPlanningAndAdmission) {
+    limits.loading_ticks_per_pump = 4;
+    ASSERT_NO_FATAL_FAILURE(Settle());
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    for (const auto wanted : {Controller::Phase::Planning, Controller::Phase::Admission}) {
+        clock_step = 0;
+        // An unlimited pump reads the source itself; a sliced one polls the I/O thread, which
+        // pumps this fast would outrun.
+        for (unsigned i = 0; i < 4096 && controller.phase() != wanted; ++i)
+            ASSERT_NE(controller.Pump(++frame, controller.phase() == Controller::Phase::Source),
+                      Controller::Phase::Refused);
+        ASSERT_EQ(controller.phase(), wanted);
+        clock_step = 8 * probes_per_ms;
+        for (unsigned i = 0; i < 64 && controller.phase() == wanted; ++i) {
+            const auto work = Total(controller.work());
+            ASSERT_NE(controller.Pump(++frame, true, {}, /*loading=*/true),
+                      Controller::Phase::Refused);
+            ASSERT_GT(Total(controller.work()), work) << i;
+        }
+    }
+}
+
+// A refresh that finds unchanged tiles keeps their held images, lets workers
+// sample ahead and copy slabs, and replaces only tiles whose content changed.
+TEST_F(FarWorldSessionController, UnchangedRefreshHoldsOneImageAndSamplesAhead) {
+    // Keep the first admission pump inside Column() (< 131 * 131 = 17,161) so
+    // draining the worker before Density() guarantees slab 0 is copied by Take().
+    limits.operations_per_pump = 8'192;
+    world = FlatWorld(&jobs);
+    ASSERT_NO_FATAL_FAILURE(ConfigureSource());
+    const std::array<FarTileKey, 2> tiles{{{4, 0, 0}, {5, 0, 0}}};
+    ASSERT_NO_FATAL_FAILURE(Admit(tiles));
+    ASSERT_NO_FATAL_FAILURE(FinishBuild());
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    world->wait_for_ground_bakes_for_testing();
+
+    const auto pool4 = renderer.SessionMemoryPool(4);
+    const auto pool5 = renderer.SessionMemoryPool(5);
+    ASSERT_NE(pool4, nullptr);
+    ASSERT_NE(pool5, nullptr);
+    const auto held4 = pool4->used();
+    const auto held5 = pool5->used();
+    const auto* settled = renderer.SessionDiagnostic();
+    ASSERT_NE(settled, nullptr);
+    ASSERT_EQ(settled->tile_count, tiles.size());
+    std::uint64_t hash_records = 0;
+    std::uint64_t v4_hash = 0, v5_hash = 0;
+    for (std::size_t i = 0; i < settled->tile_count; ++i) {
+        const auto& tile = settled->tiles[i];
+        const auto& target = tile.observation.target;
+        if (!target)
+            FAIL() << "Missing target for tile " << i;
+        const auto tier = FarTierAt(tile.key.tier);
+        if (!tier)
+            FAIL() << "Missing tier for tile " << i;
+        const auto side = std::uint64_t(tier->tile_edge_meters / tier->sample_spacing_meters + 3);
+        const auto span = tile.observation.target_built.span;
+        const auto rows =
+            std::uint64_t((span.max_y - span.min_y) / tier->sample_spacing_meters + 3);
+        const auto columns = side * side;
+        hash_records += 2 + 2 * columns + 2 * columns * rows;
+        if (tile.key == tiles[0])
+            v4_hash = target->identity.content_hash;
+        else if (tile.key == tiles[1])
+            v5_hash = target->identity.content_hash;
+    }
+    ASSERT_NE(v4_hash, 0u);
+    ASSERT_NE(v5_hash, 0u);
+
+    const auto& ahead = world->far_density_jobs();
+    const auto sampled = ahead.slabs_sampled();
+    const auto serial = producer->capture_status().serving_serial;
+    std::array<Save::AuthorityWindow, 2> windows{};
+    for (std::size_t i = 0; i < tiles.size(); ++i) {
+        FarVolumeTileKey volume;
+        ASSERT_TRUE(ToFarVolumeTileKey(tiles[i], volume));
+        ASSERT_TRUE(Producer::source_window(volume, windows[i]));
+    }
+    ASSERT_TRUE(producer->request_capture(windows));
+    bool drained_ahead = false;
+    for (unsigned i = 0; i < 4096; ++i) {
+        const auto phase = controller.Pump(++frame);
+        ASSERT_NE(phase, Controller::Phase::Refused);
+        if (phase == Controller::Phase::Waiting)
+            break;
+        if (phase == Controller::Phase::Admission && !drained_ahead &&
+            controller.work().admission_work > 0) {
+            jobs.shutdown();
+            jobs.startup(1);
+            drained_ahead = true;
+        }
+    }
+    ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
+    ASSERT_TRUE(drained_ahead);
+    world->wait_for_ground_bakes_for_testing();
+    ASSERT_GT(producer->capture_status().serving_serial, serial);
+    EXPECT_GT(ahead.slabs_sampled(), sampled);
+    EXPECT_GT(controller.work().admission_records, hash_records);
+    // Room for the small control records of the new target, not for a second image.
+    EXPECT_LE(pool4->used(), held4 + 4096);
+    EXPECT_LE(pool5->used(), held5 + 4096);
+
+    // Promote, then mutate live water in V5 only (outside V4's halo) without a save.
+    ASSERT_NO_FATAL_FAILURE(FinishBuild());
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    world->wait_for_ground_bakes_for_testing();
+    const auto held4_after = pool4->used();
+    const auto held5_after = pool5->used();
+    const auto generation = producer->capture()->committed.generation;
+    auto live = std::make_shared<Chunk>(IVec3{312, 0, 0});
+    live->set_state(ChunkState::Idle);
+    live->has_water_sim.store(true);
+    live->current_water_resolution.store(4);
+    live->water_depth_mm.assign(16, 4000);
+    live->water_bed_mm.assign(16, 1000);
+    live->water_edge_flux.assign(32, 0);
+    live->water_level_data.assign(16, 5.0f);
+    live->water_flow_data.assign(16, Vec2(0.0f));
+    live->water_sim_terrain_height.assign(16, 1.0f);
+    live->water_rest_level.assign(16, 0.0f);
+    live->set_water_authority();
+    producer->changes()->membership(live, false, true);
+    ASSERT_TRUE(producer->needs_capture_boundary());
+    for (unsigned i = 0; i < 4096; ++i) {
+        const auto phase = controller.Pump(++frame);
+        ASSERT_NE(phase, Controller::Phase::Refused);
+        if (phase == Controller::Phase::Waiting)
+            break;
+    }
+    ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
+    world->wait_for_ground_bakes_for_testing();
+    EXPECT_EQ(producer->capture()->committed.generation, generation);
+    // Unchanged V4 still reuses its held image; changed V5 holds both until promotion.
+    EXPECT_LE(pool4->used(), held4_after + 4096);
+    EXPECT_GT(pool5->used(), held5_after + 65536);
+    const auto* updated = renderer.SessionDiagnostic();
+    ASSERT_NE(updated, nullptr);
+    for (std::size_t i = 0; i < updated->tile_count; ++i) {
+        const auto& tile = updated->tiles[i];
+        const auto& target = tile.observation.target;
+        if (!target)
+            FAIL() << "Missing target for tile " << i;
+        if (tile.key == tiles[0]) {
+            EXPECT_EQ(target->identity.content_hash, v4_hash);
+        } else if (tile.key == tiles[1]) {
+            EXPECT_NE(target->identity.content_hash, v5_hash);
+            const auto& bound = target->water_bound;
+            if (!bound)
+                FAIL() << "Missing water bound for tile " << i;
+            EXPECT_FALSE(bound->known_dry);
+            EXPECT_FLOAT_EQ(bound->max_y, 5.0f);
+        }
+    }
 }
 
 TEST_F(LiveLadderWater, ExplicitCaptureIncludesMinorDriftAndRefusedReadPreservesServing) {
@@ -1081,6 +1381,49 @@ void CheckReceiptSamples(const std::string& line, std::string_view field, std::u
     const auto samples = std::stoull(line.substr(offset + field.size()));
     EXPECT_GT(samples, 0u);
     EXPECT_LE(samples, bound) << line;
+}
+
+// A loading screen without vsync can draw thousands of frames while the workers bake. Those
+// frames must not run into the frame limit of a refresh (#2979).
+TEST_F(FarWorldSessionController, WaitingForWorkersDoesNotSpendTheFrameLimit) {
+    TestSupport::HeadlessRoot saved;
+    Luminumbra::world::GameSession session;
+    // Destroyed before the session, so that a failed check frees the waiting worker.
+    std::promise<void> release;
+    const auto released = release.get_future().share();
+    const auto config = luminumbra::core::SystemConfig::LoadFromRuntimeRoot(LUMINUMBRA_SOURCE_ROOT);
+    session.ApplySystemConfig(config);
+    session.SetRootPath(saved.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateWorld("Automated Test World", "424242", "default"));
+    limits = FarWorldSessionLimits(limits.capture.clock.now, this);
+    limits.refresh_frames = 1024;
+    ASSERT_NO_FATAL_FAILURE(BindSession(session, config));
+    // Far from everything that world creation has baked.
+    std::vector<FarTileKey> wanted;
+    ASSERT_EQ(ComputeFarWantedSet(24.0, -8.0, wanted), FarWantedError::None);
+    ASSERT_TRUE(controller.Request(std::span{&wanted.back(), 1}));
+    session.GetWorldSystem()->set_ground_bake_hook_for_testing([released] { released.wait(); });
+    const auto pump = [&] {
+        EXPECT_TRUE(session.PumpFarWorldAuthorityCapture(true));
+        return controller.Pump(++frame, true, {}, /*loading=*/true);
+    };
+    for (unsigned i = 0; i < 512 && controller.phase() != Controller::Phase::Planning; ++i) {
+        ASSERT_NE(pump(), Controller::Phase::Refused);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(controller.phase(), Controller::Phase::Planning);
+    for (unsigned i = 0; i < 2 * limits.refresh_frames; ++i)
+        ASSERT_EQ(pump(), Controller::Phase::Planning) << i;
+    release.set_value();
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (controller.phase() == Controller::Phase::Planning &&
+           std::chrono::steady_clock::now() < end) {
+        ASSERT_NE(pump(), Controller::Phase::Refused);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(controller.phase(), Controller::Phase::Admission);
+    controller.Cancel();
 }
 
 TEST_F(FarWorldSessionController, FreshDefaultWorldAdmitsLadderWithCaptureWater) {
@@ -1847,6 +2190,7 @@ TEST_F(FarWorldSessionController, DiagnosticsReceiptsCoverCompletionRefusalAndCa
                               "source_ops=",
                               "planning_ops=",
                               "admission_ops=",
+                              "admission_records=",
                               "height_samples=",
                               "density_samples=",
                               "water_samples=",
@@ -1893,7 +2237,8 @@ TEST_F(FarWorldSessionController, DiagnosticsReceiptsCoverCompletionRefusalAndCa
     ASSERT_TRUE(controller.Request(moved));
     EXPECT_EQ(controller.Pump(++frame), Controller::Phase::Refused);
     EXPECT_EQ(sink->receipts, 5u);
-    EXPECT_NE(sink->line.find("source_ops=0 planning_ops=0 admission_ops=0 "), std::string::npos);
+    EXPECT_NE(sink->line.find("source_ops=0 planning_ops=0 admission_ops=0 admission_records=0 "),
+              std::string::npos);
     EXPECT_NE(sink->line.find("height_samples=0 density_samples=0 water_samples=0 "),
               std::string::npos);
 }
@@ -2259,7 +2604,7 @@ TEST_F(FarWorldSessionController, MissingLimitsRefuseBeforeAllocation) {
     const auto pool = renderer.SessionMemoryPool(kFarTierCount);
     ASSERT_NE(pool, nullptr);
     const auto attempts = pool->attempts();
-    for (unsigned point = 0; point < 14; ++point) {
+    for (unsigned point = 0; point < 16; ++point) {
         auto invalid = limits;
         switch (point) {
             case 0:
@@ -2305,9 +2650,16 @@ TEST_F(FarWorldSessionController, MissingLimitsRefuseBeforeAllocation) {
                 invalid.capture.read.decoded_member_bytes =
                     invalid.capture.read.decoded_total_bytes + 1;
                 break;
+            case 14:
+                invalid.live_admission_work_per_pump = std::numeric_limits<std::uint64_t>::max();
+                break;
+            case 15:
+                invalid.live_admission_records_per_pump = std::numeric_limits<std::uint64_t>::max();
+                break;
             default:
                 FAIL() << "unexpected case";
         }
+        EXPECT_FALSE(invalid.Complete()) << point;
         EXPECT_EQ(controller.Configure(jobs, 1, policy, invalid), FarWorldRefusal::MissingLimits);
         EXPECT_EQ(pool->attempts(), attempts);
         EXPECT_EQ(renderer.SessionMemoryPool(kFarTierCount), pool);
@@ -2539,17 +2891,17 @@ void PrintTo(const DenseBudgetWorld& spec, std::ostream* out) {
 // Pin both counts independently of the runtime limits so a short draw fails too.
 constexpr DenseBudgetWorld kDenseBudgetWorlds[] = {
     {"default",
-     {345'358, 301'261, 186'626, 25'809, 28'331},
-     {2'044'758, 1'771'806, 998'808, 139'098, 148'254}},
+     {344'508, 300'414, 186'480, 25'111, 27'555},
+     {2'040'522, 1'767'174, 998'358, 135'282, 144'276}},
     {"mountains",
-     {364'792, 312'032, 194'296, 22'769, 23'445},
-     {2'161'590, 1'834'884, 1'048'278, 126'042, 122'928}},
+     {363'892, 310'989, 193'939, 22'128, 22'531},
+     {2'156'886, 1'829'208, 1'047'006, 122'736, 118'644}},
     {"cave-dense",
-     {271'564, 218'613, 126'144, 23'065, 23'604},
-     {1'588'512, 1'234'536, 665'388, 127'638, 123'726}},
+     {270'384, 217'248, 126'238, 22'105, 22'380},
+     {1'582'374, 1'227'180, 666'474, 122'754, 117'750}},
     {"edited",
-     {345'804, 301'351, 186'628, 25'809, 28'331},
-     {2'047'398, 1'772'319, 998'808, 139'098, 148'254}},
+     {344'954, 300'504, 186'482, 25'111, 27'555},
+     {2'043'162, 1'767'687, 998'358, 135'282, 144'276}},
 };
 
 class FarMeshCapacity : public FarWorldSessionController,

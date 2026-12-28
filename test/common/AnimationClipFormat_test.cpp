@@ -141,6 +141,44 @@ TEST(AnimationClipFormat, RejectsMalformedWireWithoutReplacingLoadedClip) {
     EXPECT_FALSE(LoadAnimClipAsset(file.Path().string(), asset));
 }
 
+TEST(AnimationClipFormat, CapsTracksBeforeReservationAndChargesTheWholeDecode) {
+    const ClipFile file;
+    const auto valid = RotationWire(2);
+    auto bytes = valid;
+    // Four individually valid rotation tracks cannot belong to a one-joint skeleton.
+    for (uint32_t joint = 2; joint <= 4; ++joint) {
+        const auto start = bytes.size();
+        bytes.insert(bytes.end(), valid.begin() + 16, valid.end());
+        SetU32(bytes, start, joint);
+    }
+    SetU32(bytes, 8, 4);
+    file.Write(bytes);
+    AnimClipAsset asset;
+    ASSERT_TRUE(LoadAnimClipAsset(file.Path(), asset, 4));
+    EXPECT_FALSE(LoadAnimClipAsset(file.Path(), asset, 1));
+    EXPECT_EQ(asset.tracks.size(), 4u);
+    // Also enforce the global cap for callers without an expanded skeleton.
+    bytes = valid;
+    for (uint32_t joint = 1; joint <= 3 * kMaxJointsPerSkeleton; ++joint) {
+        const auto start = bytes.size();
+        bytes.insert(bytes.end(), valid.begin() + 16, valid.end());
+        SetU32(bytes, start, joint);
+    }
+    SetU32(bytes, 8, 3 * kMaxJointsPerSkeleton + 1);
+    file.Write(bytes);
+    EXPECT_FALSE(LoadAnimClipAsset(file.Path(), asset));
+
+    file.Write(valid);
+    constexpr auto charge = sizeof(AnimClipAsset) + sizeof(AnimTrack) + 10 * sizeof(float);
+    AnimDecodeBudget budget{3 * charge};
+    ASSERT_TRUE(LoadAnimClipAsset(file.Path(), asset, 1, &budget, 2));
+    EXPECT_EQ(budget.remaining, charge);
+    EXPECT_FALSE(LoadAnimClipAsset(file.Path(), asset, 1, &budget, 2));
+    EXPECT_EQ(budget.remaining, charge);
+    EXPECT_TRUE(LoadAnimClipAsset(file.Path(), asset, 1, &budget));
+    EXPECT_EQ(budget.remaining, 0u);
+}
+
 TEST(AnimationClipFormat, V2RotationStaysWithinDeclaredSphericalError) {
     const auto skeleton = RootSkeleton();
     float maximumError = 0;

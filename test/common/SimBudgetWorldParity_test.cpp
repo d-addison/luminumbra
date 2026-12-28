@@ -376,12 +376,14 @@ TEST_P(SimBudgetWorldParity, PollinationIndexMatchesBruteForceWorldHash) {
         auto& registry = runner.Session()->GetRegistry();
         std::uint32_t count = 0;
         for (const auto plant : registry.view<C::PlantTag, C::PlantGrowthComponent>()) {
-            registry.get<C::PlantGrowthComponent>(plant).stage =
-                static_cast<std::uint8_t>(C::PlantStage::Flowering);
+            registry.patch<C::PlantGrowthComponent>(plant, [](auto& growth) {
+                growth.stage = static_cast<std::uint8_t>(C::PlantStage::Flowering);
+            });
             registry.emplace_or_replace<C::PollinationTag>(plant);
             registry.emplace_or_replace<C::PollinationComponent>(plant);
             // Coincident donors exercise identity ties.
-            registry.get<C::TransformComponent>(plant).position = {0.0f, 0.0f, 0.0f};
+            registry.patch<C::TransformComponent>(
+                plant, [](auto& transform) { transform.position = {0.0f, 0.0f, 0.0f}; });
             ++count;
         }
         ASSERT_GE(count, 2u);

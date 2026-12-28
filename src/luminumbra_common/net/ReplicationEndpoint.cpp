@@ -1243,9 +1243,18 @@ void ReplicationClient::ApplyDestructionFrame(const std::vector<std::uint8_t>& f
 void ReplicationClient::ApplyContainerFrame(const std::vector<std::uint8_t>& frame) {
     std::vector<std::uint8_t> payload;
     Containers::ContainerDeltaMsg delta;
-    if (!DecodeContainerFrame(frame, ReplMessageType::ContainerDelta, payload) ||
-        !Containers::DecodeContainerDelta(payload, delta) || delta.empty())
+    if (!DecodeContainerFrame(frame, ReplMessageType::ContainerDelta, payload)) {
         return;
+    }
+    if (!Containers::DecodeContainerDelta(
+            payload, delta, m_containerItems ? &*m_containerItems : nullptr)) {
+        // A peer on the earlier layout, or damage: counted so it is seen, never applied.
+        ++m_container_refused_frames;
+        return;
+    }
+    if (delta.empty()) {
+        return;
+    }
     // Deltas are unreliable and can reorder: an older tick must not regress newer state.
     if (delta.server_tick < m_container_last_tick)
         return;

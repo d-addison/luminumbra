@@ -1,5 +1,9 @@
 # Performance measurement
 
+To find *where* time goes (which function, system or render pass, and which steps
+are slow), see [Profiling](profiling.md). This page covers measuring whether a
+change is faster.
+
 Performance is evaluated per engine layer so a regression can be localized before
 whole-frame profiling. Measurements compare a candidate revision with its base
 using the same scenario, preset, compiler, operating system, CPU/GPU class, driver,

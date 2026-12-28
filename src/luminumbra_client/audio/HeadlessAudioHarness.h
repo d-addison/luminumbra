@@ -32,6 +32,9 @@ public:
 
     // A reload drains the previous graph before opening the new bank.
     [[nodiscard]] bool Load(const std::string& bank);
+    // The same with the sound mixer and master limiter, as the game runs. Load()
+    // leaves them out, so a test can follow one bus sample by sample.
+    [[nodiscard]] bool LoadWithMaster(const std::string& bank);
     MiniaudioManager& Manager() {
         return m_manager;
     }
@@ -43,12 +46,15 @@ public:
     [[nodiscard]] bool Shutdown();
 
 private:
+    friend struct HeadlessAudioHarnessTestPeer;
+    [[nodiscard]] bool Open(const std::string& bank, bool master);
     // The resource worker can open and close streams. Its callbacks and accounting
     // must survive the manager, including its implicit destructor shutdown.
     struct FileTracker {
         ma_default_vfs vfs{};
         ma_vfs_callbacks original{};
         std::atomic<std::size_t> files{0};
+        std::atomic<std::size_t> opens{0};
 
         bool Init();
     } m_files;

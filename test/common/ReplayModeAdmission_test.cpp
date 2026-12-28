@@ -414,7 +414,7 @@ TEST_F(SimulationContentAdmission, DisabledRegionsPreserveHelloAndReplayIdentity
     // calendar and the original preset/species hash, even with an authored policy.
     // Revision 21 water source cells and player bodies replaced the revision 20 identity
     // c2fa782446b278e3.
-    const std::string pinned = std::string("\x10\0\0\0", 4) + "c2ca3c23875e0eb2" +
+    const std::string pinned = std::string("\x10\0\0\0", 4) + "8995d19e15986649" +
                                std::string("\x10\0\0\0", 4) + "a6863d1779c2f6b9";
     EXPECT_NE(std::string(hello.begin(), hello.end()).find(pinned), std::string::npos);
     EXPECT_NE(ReadReplayModeFile(options.record_path).find(pinned), std::string::npos);
@@ -1232,12 +1232,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 26u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 27u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 21; ++mutation) {
+    for (unsigned mutation = 0; mutation < 22; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -1331,11 +1331,16 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             changed.header.system_config_identity = "51ac3566060bf9a8";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 24;
-        } else {
+        } else if (mutation == 20) {
             // Revision 25 moved players through the legacy character path.
             changed.header.system_config_identity = "8beb22a82a91d65d";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 25;
+        } else {
+            // Revision 26 predates belongings, body needs, spreading fire and solid scenery.
+            changed.header.system_config_identity = "e036440a9367a6d2";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 26;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {

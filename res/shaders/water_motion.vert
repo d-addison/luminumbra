@@ -6,6 +6,8 @@ layout (location = 1) in vec3 a_normal;
 uniform mat4 u_model;
 uniform mat4 u_view;
 uniform mat4 u_projection;
+uniform vec3 u_camera_pos;
+uniform vec3 u_prev_camera_pos;
 uniform float u_time;
 uniform float u_prev_time;
 uniform float u_wave_scale;
@@ -46,10 +48,15 @@ void main()
     vec4 base_world = u_model * vec4(a_pos, 1.0);
     vec2 base_xz = base_world.xz;
 
-    // Same film fade as water.vert (see the mesher's normal X).
-    float wave_scale = u_wave_scale * (1.0 - clamp(a_normal.x, 0.0, 1.0));
+    // Both time samples use the same undisturbed surface and fades as water.vert.
+    float body = 1.0 - clamp(a_normal.x, 0.0, 1.0);
+    float inland = smoothstep(0.15, 0.85, base_world.y);
+    float far_sheet = smoothstep(60.0, 140.0, distance(u_camera_pos.xz, base_xz));
+    float wave_scale = u_wave_scale * body * (1.0 - far_sheet) * mix(1.0, 0.18, inland);
     vec3 curr_world = base_world.xyz + water_wave_displacement(base_xz, u_time, wave_scale);
-    vec3 prev_world = base_world.xyz + water_wave_displacement(base_xz, u_prev_time, wave_scale);
+    float prev_far = smoothstep(60.0, 140.0, distance(u_prev_camera_pos.xz, base_xz));
+    float prev_scale = u_wave_scale * body * (1.0 - prev_far) * mix(1.0, 0.18, inland);
+    vec3 prev_world = base_world.xyz + water_wave_displacement(base_xz, u_prev_time, prev_scale);
 
     vs_out.world_pos = curr_world;
     vs_out.prev_wave_world_pos = prev_world;

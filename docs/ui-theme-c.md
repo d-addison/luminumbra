@@ -55,7 +55,7 @@ generate the following files under `build/debug/test-artifacts/ui/`.
 |---|---|
 | `theme-c-sheet.png` | All 22 views at 1280 × 720 and two large-text samples |
 | `theme-c-sizes.png` | Each view at 800 × 600 and 2560 × 1440 with 150% text |
-| `theme-c/` | Frames and layouts at four resolutions including 1920 × 1080, with 100% and 150% text |
+| `theme-c/` | Frames and layouts at six resolutions up to 3840 × 2160, with 100% and 150% text |
 | `theme-c-pairs/` | 22 before/after pairs at 1280 × 720 using the archived baseline |
 
 The review uses hidden framebuffers, a seeded world image and fixture data.

@@ -1,0 +1,4543 @@
+{
+  "schema": "luminumbra.sound_events.v1",
+  "summary": "Every event the game asks the sound engine for. An entry with no_recording is silent and reported: nothing in the library fits it yet. data/audio/sound_sources.json names the source, author and licence of every clip. docs/audio-sound-engine.md describes the fields.",
+  "events": {
+    "structure_strain": {
+      "role": "strain",
+      "max_instances": 4,
+      "max_distance_m": 40,
+      "layers": [
+        {
+          "synth": {
+            "kind": "impact",
+            "modes": [
+              {"hz": 114, "decay_s": 0.24, "gain": 0.46},
+              {"hz": 193, "decay_s": 0.16, "gain": 0.31},
+              {"hz": 406, "decay_s": 0.09, "gain": 0.18}
+            ],
+            "noise": 0.14,
+            "noise_decay_s": 0.08,
+            "low_hz": 120,
+            "high_hz": 1400
+          },
+          "pitch_jitter": 2,
+          "gain_jitter_db": 2,
+          "intensity": {"gain_db": [[0, -21], [1, -3]]},
+          "wetness": {"lowpass_hz": [[0, 4000], [1, 750]]}
+        },
+        {
+          "synth": {
+            "kind": "impact",
+            "modes": [{"hz": 229, "decay_s": 0.13, "gain": 0.45}],
+            "noise": 0.23,
+            "noise_decay_s": 0.07
+          },
+          "delay_s": [0.04, 0.17],
+          "pitch_jitter": 3,
+          "intensity": {"gain_db": [[0, -35], [1, -9]]}
+        }
+      ]
+    },
+    "air_enclosed": {
+      "role": "room_air",
+      "max_distance_m": 200,
+      "fade_in_s": 1.0,
+      "fade_out_s": 1.0,
+      "min_distance_m": 12,
+      "max_instances": 3,
+      "reverb_send": 0.0,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/weather/air_01.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 3
+        }
+      ],
+      "level_lufs": -34
+    },
+    "air_underwater": {
+      "role": "room_air",
+      "max_distance_m": 200,
+      "fade_in_s": 1.0,
+      "fade_out_s": 1.0,
+      "min_distance_m": 12,
+      "max_instances": 1,
+      "reverb_send": 0.0,
+      "level_lufs": -28,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/below_01.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 3
+        }
+      ]
+    },
+    "birds_dawn": {
+      "role": "birds",
+      "min_distance_m": 30,
+      "max_distance_m": 200,
+      "fade_in_s": 4.0,
+      "fade_out_s": 5.0,
+      "max_instances": 5,
+      "reverb_send": 0.0,
+      "surrounds": true,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/life/dawn_01.mp3",
+            "game-assets/sounds/1.0.0/clips/life/dawn_02.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 3,
+          "intensity": {
+            "gain_db": [[0, -24], [0.3, -9], [1, 0]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [0.4, -2], [0.7, -12], [0.9, -30], [1, -60]],
+            "lowpass_hz": [[0, 20000], [0.5, 6000], [1, 1500]]
+          }
+        }
+      ],
+      "level_lufs": -26.5
+    },
+    "body_air_rush": {
+      "role": "wind",
+      "max_distance_m": 20,
+      "fade_in_s": 0.4,
+      "fade_out_s": 0.4,
+      "max_instances": 2,
+      "reverb_send": 0.0,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/weather/gust_01.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 3,
+          "intensity": {
+            "gain_db": [[0, -24], [0.4, -8], [1, 0]],
+            "pitch": [[0, 1], [1, 1.3]]
+          }
+        }
+      ],
+      "level_lufs": -26
+    },
+    "body_breath": {
+      "role": "voice",
+      "max_distance_m": 15,
+      "fade_in_s": 0.8,
+      "fade_out_s": 1.0,
+      "max_instances": 3,
+      "level_lufs": -33.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/breath_01.flac"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 0.4
+        }
+      ]
+    },
+    "body_impact": {
+      "role": "impact",
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/soft_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_09.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_10.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_11.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_12.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_13.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_14.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_15.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
+          }
+        }
+      ],
+      "level_lufs": -21
+    },
+    "cave_drip": {
+      "role": "drip",
+      "max_distance_m": 40,
+      "max_instances": 4,
+      "min_interval_s": 0.45,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/drip_01.flac",
+            "game-assets/sounds/1.0.0/clips/water/drip_02.flac",
+            "game-assets/sounds/1.0.0/clips/water/drip_03.flac",
+            "game-assets/sounds/1.0.0/clips/water/drip_04.flac",
+            "game-assets/sounds/1.0.0/clips/water/drip_05.flac",
+            "game-assets/sounds/1.0.0/clips/water/drip_06.flac",
+            "game-assets/sounds/1.0.0/clips/water/drip_07.flac",
+            "game-assets/sounds/1.0.0/clips/water/drip_08.flac",
+            "game-assets/sounds/1.0.0/clips/water/drip_09.flac",
+            "game-assets/sounds/1.0.0/clips/water/drip_10.flac",
+            "game-assets/sounds/1.0.0/clips/water/drip_11.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 4,
+          "pitch_jitter": 2.4,
+          "intensity": {
+            "gain_db": [[0, -8], [0.3, -4.0], [1, 0]]
+          }
+        }
+      ],
+      "level_lufs": -35.5
+    },
+    "climb_end": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -36,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "climb_move": {
+      "role": "strain",
+      "max_distance_m": 25,
+      "fade_in_s": 0.1,
+      "fade_out_s": 0.2,
+      "max_instances": 4,
+      "level_lufs": -35,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/move_01.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 0.6,
+          "intensity": {
+            "gain_db": [[0, -12], [0.3, -6.0], [1, 0]]
+          }
+        }
+      ]
+    },
+    "climb_start": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -34,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/leather_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_12.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.2
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "creature_ashen_corvid_call": {
+      "role": "creature",
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/corvid_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/corvid_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/corvid_03.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/corvid_04.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/corvid_05.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/corvid_06.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/corvid_07.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/corvid_08.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/corvid_09.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/corvid_10.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/corvid_11.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/corvid_12.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 0.9
+        }
+      ],
+      "level_lufs": -24.5
+    },
+    "creature_colony": {
+      "role": "creature",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.3
+    },
+    "creature_drink": {
+      "role": "creature",
+      "no_recording": true,
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.3
+    },
+    "creature_dusk_heron_call": {
+      "role": "creature",
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/heron_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/heron_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/heron_03.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/heron_04.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/heron_05.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/heron_06.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 0.9
+        }
+      ],
+      "level_lufs": -24.5
+    },
+    "creature_ember_skink_call": {
+      "role": "creature",
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/skink_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/skink_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/skink_03.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/skink_04.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/skink_05.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/skink_06.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/skink_07.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/skink_08.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/skink_09.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/skink_10.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 0.9
+        }
+      ],
+      "level_lufs": -24.5
+    },
+    "creature_feed": {
+      "role": "creature",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.3,
+      "level_lufs": -31,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/chew_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_03.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_04.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_05.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_06.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_07.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_08.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_09.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_10.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_11.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_12.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_13.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_14.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "creature_glimmer_finch_call": {
+      "role": "creature",
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/finch_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/finch_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/finch_03.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/finch_04.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/finch_05.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/finch_06.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/finch_07.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/finch_08.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/finch_09.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/finch_10.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/finch_11.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 0.9
+        }
+      ],
+      "level_lufs": -24.5
+    },
+    "creature_gloomstalker_call": {
+      "role": "creature",
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/gloom_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/gloom_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/gloom_03.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/gloom_04.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 0.9
+        }
+      ],
+      "level_lufs": -24.5
+    },
+    "creature_grovestrider_call": {
+      "role": "creature",
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/grovestrider_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/grovestrider_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/grovestrider_03.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/grovestrider_04.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/grovestrider_05.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/grovestrider_06.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 0.9
+        }
+      ],
+      "level_lufs": -24.5
+    },
+    "creature_lumen_moth_call": {
+      "role": "creature",
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5,
+      "level_lufs": -37,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_03.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_04.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_05.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_06.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_07.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_08.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 3,
+          "pitch_jitter": 1.7
+        }
+      ]
+    },
+    "creature_mire_lurker_call": {
+      "role": "creature",
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/lurker_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/lurker_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/lurker_03.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/lurker_04.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/lurker_05.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/lurker_06.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/lurker_07.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/lurker_08.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/lurker_09.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/lurker_10.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/lurker_11.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/lurker_12.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/lurker_13.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/lurker_14.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 0.9
+        }
+      ],
+      "level_lufs": -24.5
+    },
+    "creature_ridgeback_stalker_call": {
+      "role": "creature",
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/stalker_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/stalker_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/stalker_03.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/stalker_04.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/stalker_05.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 0.9
+        }
+      ],
+      "level_lufs": -24.5
+    },
+    "creature_sleep": {
+      "role": "creature",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.3,
+      "level_lufs": -35,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/snort_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/snort_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/snort_03.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/snort_04.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/snort_05.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/snort_06.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/snort_07.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/snort_08.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/snort_09.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/snort_10.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "creature_tide_grazer_call": {
+      "role": "creature",
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/grazer_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/grazer_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/grazer_03.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 0.9
+        }
+      ],
+      "level_lufs": -24.5
+    },
+    "creature_unknown_call": {
+      "role": "creature",
+      "no_recording": true,
+      "min_distance_m": 2,
+      "max_distance_m": 120,
+      "max_instances": 3,
+      "min_interval_s": 0.5
+    },
+    "creature_wingbeat": {
+      "role": "creature",
+      "max_distance_m": 35,
+      "max_instances": 4,
+      "min_interval_s": 0.03,
+      "level_lufs": -31,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_03.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_04.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_05.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_06.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_07.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/flutter_08.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "dive_end": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -36,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "dive_start": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -34,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/leather_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_12.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.2
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "dolphin_end": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -36,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "dolphin_start": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -34,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/leather_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_12.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.2
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "downed_end": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -36,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "downed_start": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -34,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/leather_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_12.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.2
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "farm_fertilize": {
+      "role": "debris",
+      "max_distance_m": 45,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -28.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/dig_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_09.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_10.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_11.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_12.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_13.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_14.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_15.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_16.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_17.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "farm_harvest": {
+      "role": "foliage",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -28.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/chew_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_03.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_04.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_05.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_06.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_07.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_08.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_09.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_10.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_11.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_12.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_13.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_14.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "farm_plant": {
+      "role": "foliage",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -28.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/creatures/chew_01.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_02.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_03.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_04.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_05.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_06.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_07.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_08.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_09.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_10.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_11.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_12.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_13.flac",
+            "game-assets/sounds/1.0.0/clips/creatures/chew_14.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "farm_water": {
+      "role": "water",
+      "max_distance_m": 45,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -34.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/splash_01.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_02.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_03.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_04.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_05.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_06.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_07.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_08.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_09.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_10.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_11.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.7
+        }
+      ]
+    },
+    "fire_burn": {
+      "role": "fire",
+      "max_distance_m": 60,
+      "radius_m": 0.3,
+      "fade_in_s": 0.8,
+      "fade_out_s": 1.5,
+      "max_instances": 12,
+      "reverb_send": 1.0,
+      "level_lufs": -22.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/fire/flame_01.mp3",
+            "game-assets/sounds/1.0.0/clips/fire/flame_02.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 2.0,
+          "intensity": {
+            "gain_db": [[0, -8], [0.4, -3], [1, 2]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 3500]], "gain_db": [[0, 0], [1, -5]]}
+        }
+      ]
+    },
+    "fire_catch": {
+      "role": "fire",
+      "max_distance_m": 60,
+      "max_instances": 3,
+      "min_interval_s": 0.2,
+      "level_lufs": -20.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/fire/catch_01.flac",
+            "game-assets/sounds/1.0.0/clips/fire/catch_02.flac",
+            "game-assets/sounds/1.0.0/clips/fire/catch_03.flac",
+            "game-assets/sounds/1.0.0/clips/fire/catch_04.flac",
+            "game-assets/sounds/1.0.0/clips/fire/catch_05.flac",
+            "game-assets/sounds/1.0.0/clips/fire/catch_06.flac",
+            "game-assets/sounds/1.0.0/clips/fire/catch_07.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 4500]], "gain_db": [[0, 0], [1, -6]]}
+        }
+      ]
+    },
+    "fire_collapse": {
+      "role": "fire",
+      "max_distance_m": 60,
+      "max_instances": 3,
+      "min_interval_s": 0.2,
+      "level_lufs": -20.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/wood_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_09.flac"
+          ],
+          "gain_db": -3,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.7,
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 4500]], "gain_db": [[0, 0], [1, -6]]}
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/fire/catch_01.flac",
+            "game-assets/sounds/1.0.0/clips/fire/catch_02.flac",
+            "game-assets/sounds/1.0.0/clips/fire/catch_03.flac",
+            "game-assets/sounds/1.0.0/clips/fire/catch_04.flac",
+            "game-assets/sounds/1.0.0/clips/fire/catch_05.flac",
+            "game-assets/sounds/1.0.0/clips/fire/catch_06.flac",
+            "game-assets/sounds/1.0.0/clips/fire/catch_07.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "delay_s": [0.03, 0.08],
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 4500]], "gain_db": [[0, 0], [1, -6]]}
+        }
+      ]
+    },
+    "fire_crackle": {
+      "role": "fire",
+      "min_distance_m": 1.5,
+      "max_distance_m": 30,
+      "max_instances": 6,
+      "level_lufs": -20.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/fire/crackle_01.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_02.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_03.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_04.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_05.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_06.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_07.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_08.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_09.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_10.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_11.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_12.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_13.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_14.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_15.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_16.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_17.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_18.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_19.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_20.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_21.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_22.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_23.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_24.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_25.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_26.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_27.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_28.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_29.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_30.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_31.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_32.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_33.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_34.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_35.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_36.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_37.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 5,
+          "pitch_jitter": 1.7,
+          "intensity": {
+            "gain_db": [[0, -10], [0.3, -5.0], [1, 0]],
+            "lowpass_hz": [[0, 5000], [1, 11000]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 4500]], "gain_db": [[0, 0], [1, -6]]}
+        }
+      ]
+    },
+    "fire_douse": {
+      "role": "fire",
+      "max_distance_m": 60,
+      "max_instances": 3,
+      "min_interval_s": 0.2,
+      "level_lufs": -17.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/fire/douse_01.flac",
+            "game-assets/sounds/1.0.0/clips/fire/douse_02.flac",
+            "game-assets/sounds/1.0.0/clips/fire/douse_03.flac",
+            "game-assets/sounds/1.0.0/clips/fire/douse_04.flac",
+            "game-assets/sounds/1.0.0/clips/fire/douse_05.flac",
+            "game-assets/sounds/1.0.0/clips/fire/douse_06.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "fire_embers": {
+      "role": "fire",
+      "max_distance_m": 60,
+      "radius_m": 0.3,
+      "fade_in_s": 0.8,
+      "fade_out_s": 1.5,
+      "max_instances": 12,
+      "level_lufs": -31.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/fire/flame_01.mp3",
+            "game-assets/sounds/1.0.0/clips/fire/flame_02.mp3"
+          ],
+          "gain_db": -3,
+          "loop": true,
+          "loop_crossfade_s": 2.0,
+          "intensity": {
+            "lowpass_hz": [[0, 600], [1, 900]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 3500]], "gain_db": [[0, 0], [1, -5]]}
+        }
+      ]
+    },
+    "fire_pop": {
+      "role": "fire",
+      "min_distance_m": 1.5,
+      "max_distance_m": 30,
+      "max_instances": 2,
+      "level_lufs": -19.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/fire/pop_01.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_02.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_03.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_04.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_05.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_06.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_07.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_08.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_09.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_10.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_11.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_12.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_13.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_14.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 4,
+          "pitch_jitter": 1.7,
+          "intensity": {
+            "gain_db": [[0, -8], [0.3, -4.0], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 4500]], "gain_db": [[0, 0], [1, -6]]}
+        }
+      ]
+    },
+    "fire_smoulder": {
+      "role": "fire",
+      "max_distance_m": 60,
+      "radius_m": 0.3,
+      "fade_in_s": 0.8,
+      "fade_out_s": 1.5,
+      "max_instances": 12,
+      "level_lufs": -33.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/fire/flame_01.mp3",
+            "game-assets/sounds/1.0.0/clips/fire/flame_02.mp3"
+          ],
+          "gain_db": -4,
+          "loop": true,
+          "loop_crossfade_s": 2.0,
+          "intensity": {
+            "lowpass_hz": [[0, 400], [1, 700]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 3500]], "gain_db": [[0, 0], [1, -5]]}
+        }
+      ]
+    },
+    "footstep_ceramic": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "footstep_crystal": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "footstep_glass": {
+      "role": "footstep",
+      "no_recording": true,
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02
+    },
+    "footstep_grass": {
+      "role": "footstep",
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/grass_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_18.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_19.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_20.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_21.flac",
+            "game-assets/sounds/1.0.0/clips/steps/grass_22.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/leaf_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_18.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_19.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_20.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_21.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_22.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_23.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_24.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_25.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_26.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_27.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_28.flac"
+          ],
+          "gain_db": -9,
+          "gain_jitter_db": 3,
+          "pitch_jitter": 1.0
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/earth_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_18.flac"
+          ],
+          "gain_db": -7,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/puddle_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/puddle_16.flac"
+          ],
+          "gain_db": -6,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "wetness": {
+            "gain_db": [[0, -90], [0.15, -24], [0.5, -9], [1, -3]]
+          }
+        }
+      ],
+      "level_lufs": -25.0
+    },
+    "footstep_hard_organic": {
+      "role": "footstep",
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/wood_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_18.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_19.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_20.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_21.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_22.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_23.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_24.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_25.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_26.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_27.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_28.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_29.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_30.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_31.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_32.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/wet_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_18.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_19.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_20.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_21.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_22.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_23.flac"
+          ],
+          "gain_db": -10,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "wetness": {
+            "gain_db": [[0, -90], [0.15, -24], [0.5, -9], [1, -3]]
+          }
+        }
+      ],
+      "level_lufs": -25.0
+    },
+    "footstep_metal": {
+      "role": "footstep",
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/metal_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_18.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_19.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_20.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_21.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_22.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_23.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_24.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_25.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_26.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_27.flac",
+            "game-assets/sounds/1.0.0/clips/steps/metal_28.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/wet_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_18.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_19.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_20.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_21.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_22.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_23.flac"
+          ],
+          "gain_db": -10,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "wetness": {
+            "gain_db": [[0, -90], [0.15, -24], [0.5, -9], [1, -3]]
+          }
+        }
+      ],
+      "level_lufs": -25.0
+    },
+    "footstep_sand": {
+      "role": "footstep",
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/sand_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/sand_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/sand_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/sand_04.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 3,
+          "pitch_jitter": 1.7,
+          "intensity": {
+            "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 5500]], "gain_db": [[0, 0], [1, -1.5]]}
+        }
+      ],
+      "level_lufs": -25.0
+    },
+    "footstep_soft_organic": {
+      "role": "footstep",
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/leaf_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_18.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_19.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_20.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_21.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_22.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_23.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_24.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_25.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_26.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_27.flac",
+            "game-assets/sounds/1.0.0/clips/steps/leaf_28.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 4000]], "gain_db": [[0, 0], [1, -3]]}
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/earth_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_18.flac"
+          ],
+          "gain_db": -6,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 4000]], "gain_db": [[0, 0], [1, -3]]}
+        }
+      ],
+      "level_lufs": -25.0
+    },
+    "footstep_soil": {
+      "role": "footstep",
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/earth_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/earth_18.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/mud_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_18.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_19.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_20.flac",
+            "game-assets/sounds/1.0.0/clips/steps/mud_21.flac"
+          ],
+          "gain_db": -3,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "wetness": {
+            "gain_db": [[0, -90], [0.15, -24], [0.5, -9], [1, -3]]
+          }
+        }
+      ],
+      "level_lufs": -25.0
+    },
+    "footstep_stone": {
+      "role": "footstep",
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/stone_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_18.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_19.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_20.flac",
+            "game-assets/sounds/1.0.0/clips/steps/stone_21.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/wet_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_18.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_19.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_20.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_21.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_22.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_23.flac"
+          ],
+          "gain_db": -6,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "wetness": {
+            "gain_db": [[0, -90], [0.15, -24], [0.5, -9], [1, -3]]
+          }
+        }
+      ],
+      "level_lufs": -25.0
+    },
+    "footstep_wood": {
+      "role": "footstep",
+      "max_distance_m": 45,
+      "max_instances": 8,
+      "min_interval_s": 0.02,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/wood_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_18.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_19.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_20.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_21.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_22.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_23.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_24.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_25.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_26.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_27.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_28.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_29.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_30.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_31.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wood_32.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/wet_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_14.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_15.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_16.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_17.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_18.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_19.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_20.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_21.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_22.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wet_23.flac"
+          ],
+          "gain_db": -10,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "wetness": {
+            "gain_db": [[0, -90], [0.15, -24], [0.5, -9], [1, -3]]
+          }
+        }
+      ],
+      "level_lufs": -25.0
+    },
+    "frogs_night": {
+      "role": "insects",
+      "min_distance_m": 5,
+      "max_distance_m": 80,
+      "radius_m": 6,
+      "fade_in_s": 4.0,
+      "fade_out_s": 5.0,
+      "max_instances": 1,
+      "level_lufs": -28,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/life/frogs_01.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 3,
+          "intensity": {
+            "gain_db": [[0, -24], [0.3, -9], [1, 0]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [0.4, -2], [0.7, -12], [0.9, -30], [1, -60]],
+            "lowpass_hz": [[0, 20000], [0.5, 6000], [1, 1500]]
+          }
+        }
+      ]
+    },
+    "impact_ceramic": {
+      "role": "impact",
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_09.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_10.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_11.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_12.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_13.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_14.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_15.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_16.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_17.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_18.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_19.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_20.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_21.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_22.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_23.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_24.flac",
+            "game-assets/sounds/1.0.0/clips/hits/ceramic_25.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
+        }
+      ],
+      "level_lufs": -21
+    },
+    "impact_earth": {
+      "role": "impact",
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/earth_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/earth_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/earth_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/earth_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/earth_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/earth_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/earth_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/earth_08.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
+        }
+      ],
+      "level_lufs": -21
+    },
+    "impact_glass": {
+      "role": "impact",
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/glass_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/glass_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/glass_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/glass_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/glass_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/glass_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/glass_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/glass_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/glass_09.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
+        }
+      ],
+      "level_lufs": -21
+    },
+    "impact_hard_organic": {
+      "role": "impact",
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/wood_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_09.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/click_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_06.flac"
+          ],
+          "gain_db": -10,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
+        }
+      ],
+      "level_lufs": -21
+    },
+    "impact_metal": {
+      "role": "impact",
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/metal_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/metal_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/metal_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/metal_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/metal_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/metal_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/metal_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/metal_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/metal_09.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
+        }
+      ],
+      "level_lufs": -21
+    },
+    "impact_soft_organic": {
+      "role": "impact",
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/soft_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_09.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_10.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_11.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_12.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_13.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_14.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_15.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
+        }
+      ],
+      "level_lufs": -21
+    },
+    "impact_stone": {
+      "role": "impact",
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/stone_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_09.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_10.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_11.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_12.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_13.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_14.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_15.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_16.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_17.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_18.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_19.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_20.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_21.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_22.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_23.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_24.flac",
+            "game-assets/sounds/1.0.0/clips/hits/stone_25.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
+        }
+      ],
+      "level_lufs": -21
+    },
+    "impact_wood": {
+      "role": "impact",
+      "max_distance_m": 70,
+      "max_instances": 4,
+      "min_interval_s": 0.06,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/wood_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_09.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/click_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_06.flac"
+          ],
+          "gain_db": -10,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
+        }
+      ],
+      "level_lufs": -21
+    },
+    "insects_night": {
+      "role": "insects",
+      "min_distance_m": 30,
+      "max_distance_m": 200,
+      "fade_in_s": 4.0,
+      "fade_out_s": 5.0,
+      "max_instances": 5,
+      "reverb_send": 0.0,
+      "surrounds": true,
+      "level_lufs": -37,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/life/insects_01.mp3",
+            "game-assets/sounds/1.0.0/clips/life/insects_02.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 3,
+          "intensity": {
+            "gain_db": [[0, -24], [0.3, -9], [1, 0]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [0.4, -2], [0.7, -12], [0.9, -30], [1, -60]],
+            "lowpass_hz": [[0, 20000], [0.5, 6000], [1, 1500]]
+          }
+        }
+      ]
+    },
+    "item_equip": {
+      "role": "strain",
+      "max_distance_m": 25,
+      "max_instances": 3,
+      "min_interval_s": 0.05,
+      "level_lufs": -34,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/leather_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_12.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.2
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "item_pick_up": {
+      "role": "strain",
+      "max_distance_m": 25,
+      "max_instances": 3,
+      "min_interval_s": 0.05,
+      "level_lufs": -34,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/leather_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_12.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.2
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "item_put_down": {
+      "role": "strain",
+      "max_distance_m": 25,
+      "max_instances": 3,
+      "min_interval_s": 0.05,
+      "level_lufs": -36,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "item_throw": {
+      "role": "strain",
+      "max_distance_m": 25,
+      "max_instances": 3,
+      "min_interval_s": 0.05,
+      "level_lufs": -33,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/whoosh_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_07.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 2.0
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "item_unequip": {
+      "role": "strain",
+      "max_distance_m": 25,
+      "max_instances": 3,
+      "min_interval_s": 0.05,
+      "level_lufs": -36,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "jump_takeoff": {
+      "role": "impact",
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "level_lufs": -37,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "jump_wade": {
+      "role": "water",
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "level_lufs": -25.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/wade_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_14.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/splash_01.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_02.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_03.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_04.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_05.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_06.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_07.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_08.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_09.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_10.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_11.flac"
+          ],
+          "gain_db": -8,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "ladder_end": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -36,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "ladder_move": {
+      "role": "strain",
+      "max_distance_m": 25,
+      "fade_in_s": 0.1,
+      "fade_out_s": 0.2,
+      "max_instances": 4,
+      "level_lufs": -35,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/move_01.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 0.6,
+          "intensity": {
+            "gain_db": [[0, -12], [0.3, -6.0], [1, 0]]
+          }
+        }
+      ]
+    },
+    "ladder_start": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -34,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/leather_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_12.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.2
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "land_hard": {
+      "role": "impact",
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "level_lufs": -23,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/soft_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_09.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_10.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_11.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_12.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_13.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_14.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_15.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": -8,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "land_soft": {
+      "role": "impact",
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "level_lufs": -33,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/soft_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_09.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_10.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_11.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_12.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_13.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_14.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_15.flac"
+          ],
+          "gain_db": -6,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "land_wade": {
+      "role": "water",
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "level_lufs": -25.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/wade_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_14.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/splash_01.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_02.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_03.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_04.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_05.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_06.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_07.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_08.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_09.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_10.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_11.flac"
+          ],
+          "gain_db": -8,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "leaves_wind": {
+      "role": "foliage",
+      "min_distance_m": 4,
+      "max_distance_m": 80,
+      "radius_m": 4,
+      "fade_in_s": 1.5,
+      "fade_out_s": 2.0,
+      "max_instances": 2,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/weather/leaves_01.mp3",
+            "game-assets/sounds/1.0.0/clips/weather/leaves_02.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 3,
+          "intensity": {
+            "gain_db": [[0, -26], [0.15, -9], [0.5, 0], [1, 4]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/weather/rain_01.mp3",
+            "game-assets/sounds/1.0.0/clips/weather/rain_02.mp3"
+          ],
+          "gain_db": 2,
+          "loop": true,
+          "loop_crossfade_s": 3,
+          "wetness": {
+            "gain_db": [[0, -90], [0.1, -20], [1, 3]]
+          }
+        }
+      ],
+      "level_lufs": -32.5
+    },
+    "mantle_end": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -36,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "mantle_start": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -34,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/leather_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_12.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.2
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "melee_block": {
+      "role": "impact",
+      "max_distance_m": 60,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/wood_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_09.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -10], [0.3, -5.0], [1, 0]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/soft_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_09.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_10.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_11.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_12.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_13.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_14.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_15.flac"
+          ],
+          "gain_db": -6,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ],
+      "level_lufs": -21
+    },
+    "melee_guard_break": {
+      "role": "impact",
+      "max_distance_m": 60,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/wood_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_09.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -10], [0.3, -5.0], [1, 0]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/soft_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_09.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_10.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_11.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_12.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_13.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_14.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_15.flac"
+          ],
+          "gain_db": -6,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ],
+      "level_lufs": -21
+    },
+    "melee_hit": {
+      "role": "impact",
+      "max_distance_m": 60,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/soft_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_09.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_10.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_11.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_12.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_13.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_14.flac",
+            "game-assets/sounds/1.0.0/clips/hits/soft_15.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "intensity": {
+            "gain_db": [[0, -10], [0.3, -5.0], [1, 0]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/leather_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_12.flac"
+          ],
+          "gain_db": -8,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ],
+      "level_lufs": -21
+    },
+    "melee_parry": {
+      "role": "impact",
+      "max_distance_m": 60,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/wood_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_09.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 0.9,
+          "intensity": {
+            "gain_db": [[0, -8], [0.3, -4.0], [1, 0]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/click_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_06.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ],
+      "level_lufs": -21
+    },
+    "melee_parry_perfect": {
+      "role": "impact",
+      "max_distance_m": 60,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/wood_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/wood_09.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 0.9,
+          "intensity": {
+            "gain_db": [[0, -8], [0.3, -4.0], [1, 0]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/click_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/click_06.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ],
+      "level_lufs": -21
+    },
+    "melee_swing_heavy": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "level_lufs": -26,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/whoosh_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_07.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4,
+          "intensity": {
+            "pitch": [[0, 0.86], [1, 0.86]]
+          }
+        }
+      ]
+    },
+    "melee_swing_light": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "level_lufs": -29,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/whoosh_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/whoosh_07.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 2.0
+        }
+      ]
+    },
+    "rain_open": {
+      "role": "rain",
+      "max_distance_m": 200,
+      "fade_in_s": 2.0,
+      "fade_out_s": 3.0,
+      "min_distance_m": 12,
+      "max_instances": 5,
+      "reverb_send": 0.6,
+      "surrounds": true,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/weather/rain_01.mp3",
+            "game-assets/sounds/1.0.0/clips/weather/rain_02.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 3,
+          "intensity": {
+            "gain_db": [[0, -24], [0.15, -8], [0.5, 0], [0.8, -3], [1, -6]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [1, -3]],
+            "lowpass_hz": [[0, 20000], [0.25, 9000], [0.5, 4500], [0.75, 2500], [1, 1400]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/weather/heavy_01.mp3",
+            "game-assets/sounds/1.0.0/clips/weather/heavy_02.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 3,
+          "intensity": {
+            "gain_db": [[0, -90], [0.35, -30], [0.7, -3], [1, 3]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [1, -3]],
+            "lowpass_hz": [[0, 20000], [0.25, 9000], [0.5, 4500], [0.75, 2500], [1, 1400]]
+          }
+        }
+      ],
+      "level_lufs": -21.5
+    },
+    "scrape_ceramic": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3
+    },
+    "scrape_earth": {
+      "role": "strain",
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3,
+      "level_lufs": -28,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/scrapes/earth_01.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 0.6,
+          "intensity": {
+            "gain_db": [[0, -16], [0.3, -8.0], [1, 0]],
+            "lowpass_hz": [[0, 2500], [1, 16000]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 5000]], "gain_db": [[0, 0], [1, -3]]}
+        }
+      ]
+    },
+    "scrape_glass": {
+      "role": "strain",
+      "no_recording": true,
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3
+    },
+    "scrape_hard_organic": {
+      "role": "strain",
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3,
+      "level_lufs": -28,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/scrapes/wood_01.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 0.6,
+          "intensity": {
+            "gain_db": [[0, -16], [0.3, -8.0], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 5000]], "gain_db": [[0, 0], [1, -3]]}
+        }
+      ]
+    },
+    "scrape_metal": {
+      "role": "strain",
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3,
+      "level_lufs": -28,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/scrapes/metal_01.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 0.6,
+          "intensity": {
+            "gain_db": [[0, -16], [0.3, -8.0], [1, 0]],
+            "lowpass_hz": [[0, 2500], [1, 16000]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 5000]], "gain_db": [[0, 0], [1, -3]]}
+        }
+      ]
+    },
+    "scrape_soft_organic": {
+      "role": "strain",
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3,
+      "level_lufs": -30,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/scrapes/earth_01.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 0.6,
+          "intensity": {
+            "gain_db": [[0, -16], [0.3, -8.0], [1, 0]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 5000]], "gain_db": [[0, 0], [1, -3]]}
+        }
+      ]
+    },
+    "scrape_stone": {
+      "role": "strain",
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3,
+      "level_lufs": -28,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/scrapes/stone_01.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 0.6,
+          "intensity": {
+            "gain_db": [[0, -16], [0.3, -8.0], [1, 0]],
+            "lowpass_hz": [[0, 2500], [1, 16000]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 5000]], "gain_db": [[0, 0], [1, -3]]}
+        }
+      ]
+    },
+    "scrape_wood": {
+      "role": "strain",
+      "max_distance_m": 40,
+      "fade_in_s": 0.05,
+      "fade_out_s": 0.15,
+      "max_instances": 3,
+      "level_lufs": -28,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/scrapes/wood_01.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 0.6,
+          "intensity": {
+            "gain_db": [[0, -16], [0.3, -8.0], [1, 0]],
+            "lowpass_hz": [[0, 2500], [1, 16000]]
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 5000]], "gain_db": [[0, 0], [1, -3]]}
+        }
+      ]
+    },
+    "shore_water": {
+      "role": "water",
+      "min_distance_m": 3,
+      "max_distance_m": 70,
+      "radius_m": 6,
+      "fade_in_s": 1.5,
+      "fade_out_s": 2.0,
+      "max_instances": 2,
+      "level_lufs": -28.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/river_01.mp3",
+            "game-assets/sounds/1.0.0/clips/water/river_02.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 2.0,
+          "intensity": {
+            "gain_db": [[0, -2], [1, 2]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/brook_01.mp3"
+          ],
+          "gain_db": -5,
+          "loop": true,
+          "loop_crossfade_s": 1.5
+        }
+      ]
+    },
+    "slide_end": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -36,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "slide_start": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -34,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/leather_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_12.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.2
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "stance_crouch": {
+      "role": "strain",
+      "max_distance_m": 15,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -36,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "stance_prone": {
+      "role": "strain",
+      "max_distance_m": 15,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -36,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "stance_stand": {
+      "role": "strain",
+      "max_distance_m": 15,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -36,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "step_crawl": {
+      "role": "footstep",
+      "max_distance_m": 30,
+      "max_instances": 8,
+      "min_interval_s": 0.02,
+      "level_lufs": -37.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 3,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "step_crouch": {
+      "role": "footstep",
+      "max_distance_m": 30,
+      "max_instances": 8,
+      "min_interval_s": 0.02,
+      "level_lufs": -43.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 3,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "step_limp": {
+      "role": "footstep",
+      "max_distance_m": 30,
+      "max_instances": 8,
+      "min_interval_s": 0.02,
+      "level_lufs": -43.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 3,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "step_sprint": {
+      "role": "footstep",
+      "max_distance_m": 30,
+      "max_instances": 8,
+      "min_interval_s": 0.02,
+      "level_lufs": -38.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 3,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "step_wade": {
+      "role": "water",
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "level_lufs": -28.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/wade_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_14.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "step_wade_crawl": {
+      "role": "water",
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "level_lufs": -29.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/wade_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_14.flac"
+          ],
+          "gain_db": -3,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "step_wade_fast": {
+      "role": "water",
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "level_lufs": -25.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/wade_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_14.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/splash_01.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_02.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_03.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_04.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_05.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_06.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_07.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_08.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_09.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_10.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_11.flac"
+          ],
+          "gain_db": -8,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "step_walk": {
+      "role": "footstep",
+      "max_distance_m": 30,
+      "max_instances": 8,
+      "min_interval_s": 0.02,
+      "level_lufs": -43.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 3,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "stumble_end": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -36,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "stumble_start": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -34,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/leather_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_12.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.2
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "terraform_place": {
+      "role": "debris",
+      "max_distance_m": 45,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -28.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/hits/dig_01.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_02.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_03.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_04.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_05.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_06.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_07.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_08.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_09.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_10.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_11.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_12.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_13.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_14.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_15.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_16.flac",
+            "game-assets/sounds/1.0.0/clips/hits/dig_17.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "thunder_far": {
+      "role": "thunder",
+      "min_distance_m": 600,
+      "max_distance_m": 20000,
+      "max_instances": 2,
+      "min_interval_s": 2.0,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/weather/thunder_far_01.flac",
+            "game-assets/sounds/1.0.0/clips/weather/thunder_far_02.flac",
+            "game-assets/sounds/1.0.0/clips/weather/thunder_far_03.flac",
+            "game-assets/sounds/1.0.0/clips/weather/thunder_far_04.flac",
+            "game-assets/sounds/1.0.0/clips/weather/thunder_far_05.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ],
+      "level_lufs": -21.5
+    },
+    "thunder_near": {
+      "role": "thunder",
+      "min_distance_m": 300,
+      "max_distance_m": 8000,
+      "max_instances": 2,
+      "min_interval_s": 1.0,
+      "duck_beds_db": -3,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/weather/thunder_near_01.flac",
+            "game-assets/sounds/1.0.0/clips/weather/thunder_near_02.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.2
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/weather/thunder_far_01.flac",
+            "game-assets/sounds/1.0.0/clips/weather/thunder_far_02.flac",
+            "game-assets/sounds/1.0.0/clips/weather/thunder_far_03.flac",
+            "game-assets/sounds/1.0.0/clips/weather/thunder_far_04.flac",
+            "game-assets/sounds/1.0.0/clips/weather/thunder_far_05.flac"
+          ],
+          "gain_db": -5,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0,
+          "delay_s": [0.4, 0.8]
+        }
+      ],
+      "level_lufs": -21.5
+    },
+    "vault_end": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -36,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.4
+        }
+      ]
+    },
+    "vault_start": {
+      "role": "strain",
+      "max_distance_m": 30,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -34,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/leather_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/leather_12.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.2
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/body/cloth_01.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_02.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_03.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_04.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_05.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_06.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_07.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_08.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_09.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_10.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_11.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_12.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_13.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_14.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_15.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_16.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_17.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_18.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_19.flac",
+            "game-assets/sounds/1.0.0/clips/body/cloth_20.flac"
+          ],
+          "gain_db": -4,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "water_exit": {
+      "role": "water",
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "level_lufs": -29.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/splash_01.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_02.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_03.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_04.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_05.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_06.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_07.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_08.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_09.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_10.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_11.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "water_leave_surface": {
+      "role": "water",
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "level_lufs": -29.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/splash_01.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_02.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_03.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_04.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_05.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_06.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_07.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_08.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_09.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_10.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_11.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "water_rush": {
+      "role": "water",
+      "max_distance_m": 45,
+      "max_instances": 3,
+      "min_interval_s": 0.1,
+      "level_lufs": -30.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/rush_01.flac",
+            "game-assets/sounds/1.0.0/clips/water/rush_02.flac",
+            "game-assets/sounds/1.0.0/clips/water/rush_03.flac",
+            "game-assets/sounds/1.0.0/clips/water/rush_04.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.7
+        }
+      ]
+    },
+    "water_stroke": {
+      "role": "water",
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "level_lufs": -29.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/splash_01.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_02.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_03.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_04.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_05.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_06.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_07.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_08.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_09.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_10.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_11.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "water_swim_enter": {
+      "role": "water",
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.4,
+      "level_lufs": -22.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/plunge_01.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.7
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/splash_01.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_02.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_03.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_04.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_05.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_06.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_07.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_08.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_09.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_10.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_11.flac"
+          ],
+          "gain_db": -5,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "water_wade_enter": {
+      "role": "water",
+      "max_distance_m": 45,
+      "max_instances": 4,
+      "min_interval_s": 0.05,
+      "level_lufs": -25.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/steps/wade_01.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_02.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_03.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_04.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_05.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_06.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_07.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_08.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_09.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_10.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_11.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_12.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_13.flac",
+            "game-assets/sounds/1.0.0/clips/steps/wade_14.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/water/splash_01.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_02.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_03.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_04.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_05.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_06.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_07.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_08.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_09.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_10.flac",
+            "game-assets/sounds/1.0.0/clips/water/splash_11.flac"
+          ],
+          "gain_db": -8,
+          "gain_jitter_db": 2,
+          "pitch_jitter": 1.0
+        }
+      ]
+    },
+    "wind_open": {
+      "role": "wind",
+      "max_distance_m": 200,
+      "fade_in_s": 2.0,
+      "fade_out_s": 3.0,
+      "min_distance_m": 12,
+      "max_instances": 5,
+      "reverb_send": 0.6,
+      "surrounds": true,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/weather/wind_01.mp3",
+            "game-assets/sounds/1.0.0/clips/weather/wind_02.mp3"
+          ],
+          "gain_db": 0,
+          "loop": true,
+          "loop_crossfade_s": 3,
+          "intensity": {
+            "gain_db": [[0, -20], [0.15, -9], [0.5, -2], [1, 3]],
+            "lowpass_hz": [[0, 2500], [0.5, 7000], [1, 14000]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [1, -4]],
+            "lowpass_hz": [[0, 20000], [0.25, 7000], [0.5, 3000], [0.75, 1500], [1, 700]]
+          }
+        },
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/weather/gust_01.mp3"
+          ],
+          "gain_db": -3,
+          "loop": true,
+          "loop_crossfade_s": 3,
+          "intensity": {
+            "gain_db": [[0, -90], [0.25, -18], [0.6, -4], [1, 2]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [1, -4]],
+            "lowpass_hz": [[0, 20000], [0.25, 7000], [0.5, 3000], [0.75, 1500], [1, 700]]
+          }
+        }
+      ],
+      "level_lufs": -26
+    }
+  }
+}

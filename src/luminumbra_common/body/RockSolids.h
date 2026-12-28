@@ -1,11 +1,12 @@
 #pragma once
 
-// Static rocks that stand in a collision column. Engine values only, like the
-// rest of the collision view. World::RockField fills them.
+// Static rocks, boulders and trunks that stand in a collision column. Engine values only, like
+// the rest of the collision view. World::RockField and World::SceneSolids fill them.
 
 #include <glm/glm.hpp>
 
 #include <algorithm>
+#include <compare>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -36,17 +37,36 @@ struct RockShape {
     float height = 0.0f;
 };
 
+// Scenery hashes use all 64 bits. Keep their namespace separate from grown plant IDs.
+struct RockPoseId {
+    enum class Source : std::uint8_t {
+        Scenery,
+        Grown
+    };
+    std::uint64_t value;
+    Source source;
+
+    constexpr RockPoseId(std::uint64_t number, Source from = Source::Scenery)
+        : value(number)
+        , source(from) {}
+
+    friend constexpr auto operator<=>(const RockPoseId&, const RockPoseId&) = default;
+};
+
 struct RockPose {
-    std::uint64_t id = 0;
+    RockPoseId id = 0;
     std::uint32_t shape = 0;
     glm::vec3 origin{0.0f}; // part origin: X and Z relative to the column corner, Y absolute
     float yaw = 0.0f;       // radians, right-handed about +Y
     float scale = 1.0f;
+    float stretch = 1.0f; // of the height, on top of the scale
+
+    bool operator==(const RockPose&) const = default;
 };
 
 struct ColumnRocks {
     std::shared_ptr<const std::vector<RockShape>> shapes;
-    std::vector<RockPose> poses; // ascending id
+    std::vector<RockPose> poses; // kit rocks, scenery, plants: each by ascending id
     std::uint64_t digest = 0;    // shapes and poses
 };
 using ColumnRocksPtr = std::shared_ptr<const ColumnRocks>;
@@ -79,6 +99,18 @@ struct RockBox {
         high = glm::max(high, point);
     }
     return {(low + high) * 0.5f, (high - low) * 0.5f};
+}
+
+// The same box where the pose puts it, still in part axes.
+[[nodiscard]] inline RockBox BoxOf(const RockSolid& solid, const RockPose& pose) {
+    RockBox box = BoxOf(solid);
+    box.center *= pose.scale;
+    box.half_extents *= pose.scale;
+    if (pose.stretch != 1.0f) {
+        box.center.y *= pose.stretch;
+        box.half_extents.y *= pose.stretch;
+    }
+    return box;
 }
 
 } // namespace luminumbra::body

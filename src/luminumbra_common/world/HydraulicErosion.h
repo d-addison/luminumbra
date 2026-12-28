@@ -17,15 +17,11 @@
 // transcendentals, NO Exp (rates are linear), NO RNG, NO wall-clock. Bit-
 // identical across runs/machines; SimDeterminismLint-clean.
 //
-// HALO-INDEPENDENCE (the brief's #1 correctness risk): each iteration propagates
-// information at most ONE cell (von-Neumann 4-neighbour stencil), so after K
-// iterations an interior cell depends only on cells within Chebyshev distance K.
-// Therefore, as long as halo >= iterations, the cropped INTERIOR offset is
-// byte-identical regardless of how much terrain lies beyond the halo. The bake
-// REQUIRES halo >= iterations and asserts it; the acceptance test bakes the same
-// interior with halo == iterations and halo == iterations + margin and requires
-// byte-identical interior offsets.
+// Preserve the caller's padded grid and its boundary conditions. Each transport
+// moves material by one cell, but a flow decision also reads the other neighbours
+// of the source. The sweep bounds in HydraulicErosion.cpp account for both.
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -41,7 +37,7 @@ inline constexpr u32 kHydraulicErosionWorldgenVersion = 2u;
 // PINNED erosion parameters. Changing ANY value changes the baked offset bits
 // and is therefore a deliberate world_hash bump; these values are frozen.
 struct HydroErosionParams {
-    int iterations = 24; // fixed sweeps; also the influence radius (cells)
+    int iterations = 24; // fixed sweeps
     // Thermal (talus) transport: material above the stable slope slides downhill.
     float talus_height = 1.2f; // max stable per-cell height delta (m)
     float thermal_rate = 0.5f; // fraction of excess moved per sweep [0..1]
@@ -58,11 +54,11 @@ struct HydroErosionParams {
 // Bake the interior n x n erosion offset. `heights` is the padded
 // (n + 2*halo)^2 row-major analytic height field; `out_offset` is filled with
 // n*n interior offsets in row-major order. halo MUST be >= params.iterations
-// (asserted). Pure + deterministic.
-void BakeHydraulicErosion(const std::vector<float>& heights,
-                          int n,
-                          int halo,
-                          const HydroErosionParams& params,
-                          std::vector<float>& out_offset);
+// (asserted). Returns the number of thermal and hydraulic source cells visited.
+std::size_t BakeHydraulicErosion(const std::vector<float>& heights,
+                                 int n,
+                                 int halo,
+                                 const HydroErosionParams& params,
+                                 std::vector<float>& out_offset);
 
 } // namespace Luminumbra::World

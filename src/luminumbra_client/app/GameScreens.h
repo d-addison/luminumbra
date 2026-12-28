@@ -1,5 +1,7 @@
 #pragma once
+#include "luminumbra_common/core/MixPresets.h"
 #include "player/BindingRules.h"
+#include "ui/ScreenText.h"
 #include "ui/core/ScreenRegistry.h"
 
 namespace Luminumbra::Client::App {
@@ -20,7 +22,25 @@ inline UI::Parameter Choice(std::string id,
             std::move(choices)};
 }
 
-inline std::vector<UI::Parameter> SettingsParameters() {
+// The mix presets of luminumbra_common/core/MixPresets.h, each under its own name.
+inline UI::Parameter MixPresetChoice() {
+    namespace presets = luminumbra::core::mix_presets;
+    std::vector<std::string> names;
+    std::vector<std::string> labels;
+    for (const auto& entry : presets::kList) {
+        names.emplace_back(entry.name);
+        labels.emplace_back(entry.label);
+    }
+    auto choice = Choice("setting_audio_preset",
+                         "Mix",
+                         std::string(presets::EntryOf(presets::kDefault).name),
+                         std::move(names));
+    choice.choice_labels = std::move(labels);
+    return choice;
+}
+
+inline std::vector<UI::Parameter>
+SettingsParameters(const std::vector<UI::Language>& languages = {}) {
     std::vector<UI::Parameter> result;
     const auto page = [&](const char* name, std::vector<UI::Parameter> parameters) {
         for (auto& p : parameters) {
@@ -84,8 +104,39 @@ inline std::vector<UI::Parameter> SettingsParameters() {
     page("audio",
          {{"setting_audio_master", "Master volume", 1.0, 0, 1, 0.01},
           {"setting_audio_music", "Music", 1.0, 0, 1, 0.01},
-          {"setting_audio_sfx", "Sound effects", 1.0, 0, 1, 0.01}});
-    page("controls", {{"setting_mouse_sensitivity", "Look sensitivity", 0.025, 0.01, 1, 0.005}});
+          {"setting_audio_ambient", "Ambient", 1.0, 0, 1, 0.01},
+          {"setting_audio_sfx", "Sound effects", 1.0, 0, 1, 0.01},
+          Choice("setting_audio_output",
+                 "Listening on",
+                 "automatic",
+                 {"automatic", "speakers", "headphones"}),
+          MixPresetChoice(),
+          {"setting_audio_doppler", "Doppler (pitch of moving sounds)", false}});
+    auto death_cost =
+        Choice("setting_death_cost", "When you die", "drop", {"drop", "keep", "lose"});
+    death_cost.choice_labels = {
+        "Drop what you carry", "Keep what you carry", "Lose what you carry"};
+    page("controls",
+         {std::move(death_cost),
+          {"setting_mouse_sensitivity", "Look sensitivity", 0.025, 0.01, 1, 0.005},
+          {"setting_invert_look", "Invert look up and down", false}});
+    auto color_vision = Choice("setting_color_vision",
+                               "Colour vision",
+                               "default",
+                               {"default", "protanopia", "deuteranopia", "tritanopia"});
+    color_vision.choice_labels = {"Standard colours",
+                                  "Protanopia (weak red)",
+                                  "Deuteranopia (weak green)",
+                                  "Tritanopia (weak blue)"};
+    // Every catalog in data/locales is offered under its own name.
+    auto language = Choice("setting_language", "Language", "en-US", {});
+    for (const auto& found : languages) {
+        language.choices.push_back(found.tag);
+        language.choice_labels.push_back(found.name);
+    }
+    if (language.choices.empty())
+        language.choices.push_back("en-US");
+    page("accessibility", {std::move(language), std::move(color_vision)});
     page("accessibility",
          {Choice("setting_theme_id", "Theme", "C", {"C", "A", "B"}),
           {"setting_ui_scale",
@@ -95,7 +146,15 @@ inline std::vector<UI::Parameter> SettingsParameters() {
            2.5,
            0.05,
            "x",
-           "Scale the interface and HUD"},
+           "Scale menus and the in-game display together"},
+          {"setting_hud_scale",
+           "In-game display size",
+           1.0,
+           0.5,
+           2.0,
+           0.05,
+           "x",
+           "Size the in-game display without changing menus"},
           {"setting_text_scale",
            "Text size",
            1.0,
@@ -106,6 +165,14 @@ inline std::vector<UI::Parameter> SettingsParameters() {
            "Adjust text independently of the interface"},
           {"setting_high_contrast", "High contrast", false},
           {"setting_reduced_motion", "Reduce motion", false}});
+    // Every action that is held gets the choice to press once instead.
+    for (const auto& def : kInputActionDefs) {
+        if (ListedInSettings(def.action) && BodyToggleable(def.action))
+            page("accessibility",
+                 {{std::string("setting_toggle_") + def.name,
+                   "Press once to keep on: " + ActionLabel(def.action),
+                   false}});
+    }
     return result;
 }
 
@@ -132,16 +199,19 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
         if (!registry.RegisterScreen(std::move(screen), "game", path))
             registered = false;
     };
-    add("main_menu.rml", "Main menu", "new_world_btn", "");
+    add("main_menu.rml", "Main menu", "new_world_btn", "", {"play_together_btn"});
     add("world_selection.rml", "Saved worlds", "new_world_btn", "main_menu.rml");
     add("world_creation.rml", "Create world", "world_name", "main_menu.rml");
+    add("play_together.rml", "Play together", "back_btn", "main_menu.rml", {"together_status"});
     add("pause.rml", "Pause", "resume_btn", "");
+    add("container.rml", "Container", "container_close", "", {"container_slots"});
     std::vector<std::string> settings_elements{"perf_hud_toggle",
                                                "open_developer_console",
                                                "developer_help_btn",
                                                "window_mode_prev",
                                                "window_mode_next",
                                                "vsync_toggle",
+                                               "edit_display_btn",
                                                "graphics_reset",
                                                "graphics_detect",
                                                "graphics_retry_save",
@@ -150,16 +220,51 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
                                                "apply_settings_btn",
                                                "back_btn"};
     for (const auto& def : kInputActionDefs) {
-        if (ListedInSettings(def.action))
-            settings_elements.push_back(std::string("kb_") + def.name);
+        if (!ListedInSettings(def.action))
+            continue;
+        settings_elements.push_back(std::string("kb_") + def.name);
+        settings_elements.push_back(std::string("pad_") + def.name);
     }
     add("settings.rml",
         "Settings",
         "tab_display",
         "main_menu.rml",
         std::move(settings_elements),
-        SettingsParameters());
-    add("hud.rml", "Heads-up display", "", "", {"farming_panel", "farm_inv", "farm_crop"});
+        SettingsParameters(UI::FindLanguages(registry.ResolveFile("data/locales"))));
+    add("hud.rml",
+        "Heads-up display",
+        "",
+        "",
+        {"farming_panel",
+         "farm_inv",
+         "farm_crop",
+         "farm_hint",
+         "use_prompt",
+         "needs_panel",
+         "down_notice"});
+    add("hud_layout.rml", "Edit display", "hud_scale", "settings.rml");
+    // Elements of the in-game display: name, default place and expected size in dp. A new
+    // element needs only an entry here and its markup in hud.rml. Mark a warning the player
+    // must see `.essential = true`: it can be moved and resized but never hidden.
+    for (auto& element : std::vector<UI::HudElement>{
+             {"perf.hud", "Performance", {-1, -1, 10, 10}, {330, 190}},
+             {"version", "Version", {1, -1, 28, 24}, {120, 48}},
+             {"farming_panel", "Farming", {1, -1, 28, 92}, {352, 170}},
+             {"use_prompt", "Use prompt", {0, 1, 0, 96}, {260, 70}},
+             {.id = "needs_panel",
+              .name = "Needs",
+              .anchor = {-1, 1, 28, 28},
+              .size = {200, 124},
+              .essential = true},
+             {.id = "down_notice",
+              .name = "Death notice",
+              .anchor = {0, -1, 0, 200},
+              .size = {360, 90},
+              .essential = true},
+             {"texture_pool_meter", "Texture memory", {-1, 0, 28, 0}, {340, 50}}}) {
+        if (!registry.Hud().Register(std::move(element)))
+            registered = false;
+    }
     add("window.rml", "Content window", "", "main_menu.rml");
     return registered;
 }

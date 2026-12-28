@@ -125,7 +125,7 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertIn("ledger, m_shield_system->waterfall_crest_columns()", update)
         session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(
             encoding="utf-8")
-        boot = function(session, "bool GameSession::SettleInitialSimulation(")
+        boot = function(session, "Core::Steps GameSession::SettleInitialSimulationSteps(")
         # One lambda selects with the crest list, so the boot set equals the per-tick set,
         # and a crest-free selection marks the columns that readiness requires.
         self.assertIn("SelectColumns( boot_anchors, {}, ledger, ws->waterfall_crest_columns())",
@@ -554,7 +554,7 @@ class RegionAuthorityWiring(unittest.TestCase):
                    "m_regionalFieldView = nullptr;")
         for before, after in zip(ordered, ordered[1:]):
             self.assertLess(tail.index(before), tail.index(after))
-        self.assertIn("if (m_regionFault) { return i + 1; } "
+        self.assertIn("if (!PublishGrownTrunks() || m_regionFault) { return i + 1; } "
                       "schedule.Run(schedule.completion,", tail)
         completion = function(tail, "schedule.Run(schedule.completion,")
         self.assertEqual(function(completion, 'if (id == "water.regional")'),
@@ -607,7 +607,7 @@ class RegionAuthorityWiring(unittest.TestCase):
     def test_committed_water_loading_state_settles_on_both_fallback_paths(self):
         source = SOURCE.read_text(encoding="utf-8")
         inspect = function(source, "SHIELD_WorldSystem::inspect_water_column(")
-        self.assertEqual(inspect.count("read_committed_chunk(coords)"), 1)
+        self.assertEqual(inspect.count("read_committed_chunk("), 1)
         self.assertLess(inspect.index("Regional water column is still loading"),
                         inspect.index("read_committed_chunk(coords)"))
         guard = "if (committed && committed->get_state() == ChunkState::Loading)"
@@ -2631,6 +2631,7 @@ class SimulationHostWiring(unittest.TestCase):
         for name in rocks:
             code = (ROOT / name).read_text(encoding="utf-8")
             self.assertIn("SetRockFieldSource(", _LITERALS_RE.sub(" ", code), name)
+            self.assertIn("SetSceneSolidSource(", _LITERALS_RE.sub(" ", code), name)
         for name in no_world.keys() - rocks.keys() - {"tools/active_regions_bench.cpp"}:
             code = (ROOT / name).read_text(encoding="utf-8")
             self.assertNotRegex(code, r"session\.(CreateWorld|LoadWorld)\(", name)
@@ -2639,6 +2640,7 @@ class SimulationHostWiring(unittest.TestCase):
         configure = populated[populated.index("const auto configure ="):
                               populated.index("Server::ThrowawaySaveDirGuard cleanup;")]
         self.assertIn("SetRockFieldSource(", configure)
+        self.assertIn("SetSceneSolidSource(", configure)
         self.assertEqual(len(re.findall(
             r"make_unique<GameSession>\(\);\s*configure\(\*game\);", populated)), 2)
 
@@ -2658,9 +2660,9 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertLess(clear, server.index("avatar.position = Vec3(ax, ay, az)", avatar))
         joiner = function(text("luminumbra_common/game/SessionWorld.cpp"), "bool FindSessionSpawn(")
         self.assertIn("if (blocked(0.0f) || blocked(kClearance)) continue;", joiner)
-        self.assertLess(joiner.index("RockBlocks("), joiner.index("EncodeAvatarSpawn("))
+        self.assertLess(joiner.index("RockBlocks("), joiner.index("ProbeBodySpawn("))
         # The first body, restored feet and a relocation on the client and the server.
-        spawn = function(session, "bool GameSession::AdmitBodySpawn(")
+        spawn = function(session, "bool GameSession::AdmitBodySpawnAt(")
         self.assertLess(spawn.index("feet_clear_of_rocks(feet)"),
                         spawn.index("GatherBodyScene("))
         # The return from free flight.
@@ -2672,7 +2674,7 @@ class SimulationHostWiring(unittest.TestCase):
 
     def test_every_hello_names_the_rock_kit(self):
         for name, value in (
-            ("luminumbra_server/modes/ModeHelpers.cpp", "RockShapesDigest("),
+            ("luminumbra_server/modes/ModeHelpers.cpp", "SolidKitDigest("),
             ("luminumbra_server/modes/Lockstep.cpp", "RockKitDigest()"),
             ("luminumbra_common/game/SessionWorld.cpp", "RockKitDigest()"),
             ("luminumbra_server/SessionGuest.cpp", "RockKitDigest()"),

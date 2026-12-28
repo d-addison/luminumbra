@@ -26,15 +26,17 @@ using Luminumbra::IVec3;
 using Luminumbra::Vec3;
 using Luminumbra::Systems::SHIELD_WorldSystem;
 
-constexpr std::array<const char*, 9> kShippingPresets{"amplified",
-                                                      "archipelago",
-                                                      "cave_dense",
-                                                      "caverns",
-                                                      "default",
-                                                      "flat_lands",
-                                                      "mountains",
-                                                      "mountains_band_limited",
-                                                      "temperate_forest"};
+constexpr std::array<const char*, 11> kShippingPresets{"amplified",
+                                                       "archipelago",
+                                                       "cave_dense",
+                                                       "caverns",
+                                                       "default",
+                                                       "flat_lands",
+                                                       "green_karst",
+                                                       "mountains",
+                                                       "mountains_band_limited",
+                                                       "stepped_rivers",
+                                                       "temperate_forest"};
 
 std::filesystem::path PresetPath(const char* name) {
     return std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "worlds/atlas/presets" /
@@ -60,8 +62,10 @@ TEST(HeightSamplingCatalog, CoversEveryShippingPreset) {
     EXPECT_EQ(actual, expected);
 }
 
-TEST_P(HeightSamplingEquivalence, MatchesGeneratedGridsAndScalarBitsAcrossBoundaries) {
-    const auto loaded = Luminumbra::world::LoadTerrainPreset(PresetPath(GetParam()));
+// One preset, every sampling route: generated grids (steps 1 and 2), the position-array
+// batch, and the scalar query agree to the bit across chunk, hydro, and lake boundaries.
+void ExpectRoutesAgree(const Luminumbra::world::TerrainPresetLoadResult& loaded,
+                       const char* label) {
     ASSERT_TRUE(loaded.ok);
     // Footprints cross chunk, doline (110/128 m), hydro (512 m), and lake (768 m)
     // boundaries, including negative floor-division and shared corner samples.
@@ -77,7 +81,7 @@ TEST_P(HeightSamplingEquivalence, MatchesGeneratedGridsAndScalarBitsAcrossBounda
         for (const int seed : {1337, 8675309}) {
             for (const bool hydro : {false, loaded.params.hydro_enabled}) {
                 SCOPED_TRACE(::testing::Message()
-                             << GetParam() << " seed=" << seed << " hydro=" << hydro);
+                             << label << " seed=" << seed << " hydro=" << hydro);
                 auto params = loaded.params;
                 params.surface_sampling_revision = revision;
                 params.hydro_enabled = hydro;
@@ -156,11 +160,15 @@ TEST_P(HeightSamplingEquivalence, MatchesGeneratedGridsAndScalarBitsAcrossBounda
                     }
                 }
                 if (hydro) {
+                    // Lakes take their level from the eroded ground, so they are compared apart
+                    // from it: the ground without erosion is the ground of a world without it.
                     auto analytic_params = params;
+                    analytic_params.lakes_enabled = false;
+                    const SHIELD_WorldSystem eroded(nullptr, nullptr, analytic_params, seed);
                     analytic_params.hydro_enabled = false;
                     const SHIELD_WorldSystem analytic(nullptr, nullptr, analytic_params, seed);
                     std::array<float, 17> heights{};
-                    world.ComputeShapedHeightsAtPositions(
+                    eroded.ComputeShapedHeightsAtPositions(
                         xs.data(), zs.data(), xs.size(), heights.data(), false);
                     for (std::size_t i = 0; i < heights.size(); ++i) {
                         EXPECT_EQ(Bits(heights[i]),
@@ -172,9 +180,59 @@ TEST_P(HeightSamplingEquivalence, MatchesGeneratedGridsAndScalarBitsAcrossBounda
     }
 }
 
+TEST_P(HeightSamplingEquivalence, MatchesGeneratedGridsAndScalarBitsAcrossBoundaries) {
+    ExpectRoutesAgree(Luminumbra::world::LoadTerrainPreset(PresetPath(GetParam())), GetParam());
+}
+
 INSTANTIATE_TEST_SUITE_P(ShippingPresets,
                          HeightSamplingEquivalence,
                          ::testing::ValuesIn(kShippingPresets));
+
+// Crease relief on: the same routes, plus the coarse sampler, with the control proven to
+// be moving heights where they are compared.
+constexpr std::array<const char*, 3> kCreasePresets{"ridgeline", "massif", "stepped"};
+
+class CreaseHeightSamplingEquivalence : public ::testing::TestWithParam<const char*> {};
+
+TEST_P(CreaseHeightSamplingEquivalence, GridBatchScalarAndCoarseRoutesAgreeWithTheControlOn) {
+    const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
+    const auto loaded = Luminumbra::world::LoadTerrainPreset(
+        root / "test/fixtures/worldgen/mountains" / (std::string(GetParam()) + ".json"),
+        root / "data");
+    ASSERT_TRUE(loaded.ok);
+    ASSERT_TRUE(Luminumbra::Systems::CreaseReliefActive(loaded.params));
+    ExpectRoutesAgree(loaded, GetParam());
+
+    auto without = loaded.params;
+    without.ridge_amplitude = 0.0f;
+    without.gorge_depth = 0.0f;
+    ASSERT_FALSE(Luminumbra::Systems::CreaseReliefActive(without));
+    auto flat_rivers = loaded.params;
+    flat_rivers.rivers_enabled = false;
+    for (const int seed : {1337, 8675309}) {
+        const SHIELD_WorldSystem on(nullptr, nullptr, loaded.params, seed);
+        const SHIELD_WorldSystem off(nullptr, nullptr, without, seed);
+        const SHIELD_WorldSystem no_rivers(nullptr, nullptr, flat_rivers, seed);
+        std::size_t moved = 0;
+        for (int i = 0; i < 48; ++i) {
+            for (int j = 0; j < 48; ++j) {
+                const float x = static_cast<float>(i * 211 - 5000);
+                const float z = static_cast<float>(j * 197 - 4700);
+                const float height = on.GetTerrainHeightAt(x, z);
+                moved += Bits(height) != Bits(off.GetTerrainHeightAt(x, z));
+                // Sample step one is the scalar height; with rivers off every step is.
+                EXPECT_EQ(Bits(on.GetTerrainHeightAtCoarse(x, z, 1)), Bits(height));
+                EXPECT_EQ(Bits(no_rivers.GetTerrainHeightAtCoarse(x, z, 8)),
+                          Bits(no_rivers.GetTerrainHeightAt(x, z)));
+            }
+        }
+        EXPECT_GT(moved, 0u) << GetParam() << " seed " << seed;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(CreaseCandidates,
+                         CreaseHeightSamplingEquivalence,
+                         ::testing::ValuesIn(kCreasePresets));
 
 TEST(HeightSamplingEquivalenceStages, EachPreviouslyMissingStageChangesSampledHeights) {
     const auto loaded = Luminumbra::world::LoadTerrainPreset(PresetPath("default"));
@@ -213,6 +271,17 @@ TEST(HeightSamplingEquivalenceStages, EachPreviouslyMissingStageChangesSampledHe
             xs.back() = feature.x;
             zs.back() = feature.z;
         }
+        if (stage == 2) {
+            // Lakes stand apart, so look for a column inside one.
+            bool found = false;
+            for (int i = 0; i < 64 * 64 && !found; ++i) {
+                xs.back() = static_cast<float>(i % 64) * 48.0f;
+                zs.back() = static_cast<float>(i / 64) * 48.0f;
+                found = world.WaterLevelAt(xs.back(), zs.back()) >
+                        world.GetTerrainHeightAt(xs.back(), zs.back());
+            }
+            ASSERT_TRUE(found);
+        }
         std::array<float, 5> heights{};
         world.ComputeShapedHeightsAtPositions(xs.data(), zs.data(), xs.size(), heights.data());
         bool changed = false;
@@ -233,11 +302,12 @@ TEST(HeightSamplingCompatibility, ErosionRetainsHistoricalSubstrate) {
         auto analytic_params = loaded.params;
         analytic_params.surface_sampling_revision = revision;
         analytic_params.hydro_enabled = false;
+        // Lakes are cut into the finished ground, after erosion. They are no part of what it wears.
+        analytic_params.lakes_enabled = false;
         auto substrate_params = analytic_params;
         if (revision < Luminumbra::Systems::kClimateTerrainRevision) {
             substrate_params.biome_relief_enabled = false;
             substrate_params.cliffs_enabled = false;
-            substrate_params.lakes_enabled = false;
             substrate_params.surface_breaks_enabled = false;
         }
         constexpr int seed = 1337;
@@ -277,6 +347,8 @@ TEST(HeightSamplingCompatibility, ErosionRetainsHistoricalSubstrate) {
         bool nonzero = false;
         auto world_params = params;
         world_params.surface_sampling_revision = revision;
+        const SHIELD_WorldSystem with_lakes(nullptr, nullptr, world_params, seed);
+        world_params.lakes_enabled = false;
         const SHIELD_WorldSystem world(nullptr, nullptr, world_params, seed);
         for (int z = 1; z < region_cells - 1; z += 7) {
             for (int x = 1; x < region_cells - 1; x += 7) {
@@ -288,6 +360,8 @@ TEST(HeightSamplingCompatibility, ErosionRetainsHistoricalSubstrate) {
                 const float wz = static_cast<float>(z) * cell_size;
                 EXPECT_EQ(Bits(world.GetTerrainHeightAt(wx, wz)),
                           Bits(analytic.GetTerrainHeightAt(wx, wz) + offset));
+                // A lake only ever takes ground away.
+                EXPECT_LE(with_lakes.GetTerrainHeightAt(wx, wz), world.GetTerrainHeightAt(wx, wz));
             }
         }
         EXPECT_TRUE(nonzero);
@@ -514,7 +588,7 @@ TEST(HeightSamplingContract, ChunkMaterialWorkReusesHydroLakeAndFeatureCells) {
                 expected = world.SurfaceMaterialForColumn(
                     position.y - 0.1f,
                     world.GetTerrainHeightAt(position.x, position.z),
-                    world.BiomeIdAt(position.x, position.z),
+                    world.SurfaceBiomeIdAt(position.x, position.z),
                     world.RiverInfluenceAt(position.x, position.z) > 0.25f);
             }
             EXPECT_EQ(materials[i], static_cast<Luminumbra::u32>(expected));

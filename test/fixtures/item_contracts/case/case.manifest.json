@@ -1,0 +1,8 @@
+{
+  "schema": "item_manifest.v1",
+  "actor": "bench.glb",
+  "actor_sha256": "0243e3bec192b613cc561b886435d6a772e976a35024d1db2038fc484995f80f",
+  "clips": [
+    "open_case"
+  ]
+}

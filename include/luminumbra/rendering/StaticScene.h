@@ -33,6 +33,7 @@ struct StaticMesh {
     std::vector<std::array<std::uint8_t, 4>> wear;
     // Normalized trunk, branch, flutter and phase per vertex, as in canopies. Empty stands still.
     std::vector<std::array<std::uint8_t, 4>> wind;
+    std::vector<float> growth_order; // Optional CPU stream, indexed like wind.
 };
 enum class StaticEncoding {
     Linear,
@@ -166,6 +167,7 @@ struct StaticMaterial {
     double landmark_radius = 0;
     std::string landmark_hum;
     StaticGrain grain = StaticGrain::Unset;
+    bool living_glow = false; // A masked plant emitter that fades out in daylight.
 };
 
 // Immutable validated generation, loaded by the real pinned PrefabAsset reader.
@@ -208,11 +210,17 @@ struct StaticDraw {
     bool hero_held = false;
     std::uint8_t lod_level = 0;
     bool merged_proxy = false; // One replacement instance, even when reusing a member key.
+    bool shadow_only = false;  // Hidden from camera passes while still casting shadows.
+    bool cast_shadow = true;   // False suppresses sun and local shadow casting.
+    std::uint32_t motion_generation = 0; // Reset motion if a new owner reuses this instance id.
 };
 struct StaticDrawSnapshot {
     std::uint64_t revision = 0;
     std::vector<StaticDraw>
         draws; // Stable instance ID, authored parent-first node, primitive order.
+    // The compositor appends this many moving draws. Their transforms and visibility
+    // can change between frames while the bindings and order of the list stay fixed.
+    std::size_t equipment_count = 0;
 };
 // Place an immutable group of draws, preserving the authored transforms and
 // shared resources. Recompute bounds from local meshes to avoid AABB inflation.

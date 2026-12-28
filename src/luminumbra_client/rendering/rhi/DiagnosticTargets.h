@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../DiagnosticCapture.h"
+#include "../RenderResourceHandles.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +13,8 @@ struct GBuffer;
 }
 
 namespace Luminumbra::Rendering::Rhi {
+
+class PassResources;
 
 // Render-thread owner; every operation and lease release requires the creating
 // context's thread. Before attaching texture() to ANY caller framebuffer, acquire
@@ -28,7 +31,8 @@ public:
         AttachmentLease() = default;
         // An empty target or saturated count returns an empty lease, without GL.
         explicit AttachmentLease(DiagnosticTargets& owner) {
-            if (owner.texture_ != 0 && owner.leases_ != std::numeric_limits<std::size_t>::max()) {
+            if ((owner.texture_ != 0 || owner.image_) &&
+                owner.leases_ != std::numeric_limits<std::size_t>::max()) {
                 ++owner.leases_;
                 owner_ = &owner;
             }
@@ -52,6 +56,9 @@ public:
         }
         std::uint32_t texture() const {
             return owner_ != nullptr ? owner_->texture_ : 0;
+        }
+        TextureHandle image() const {
+            return owner_ != nullptr ? owner_->image_ : TextureHandle{};
         }
         // Detach protected caller attachments BEFORE release, including before
         // move-assignment over a live lease. Repeated release is harmless.
@@ -81,16 +88,22 @@ public:
     std::uint32_t framebuffer() const {
         return framebuffer_;
     }
+    // The same storage on a backend other than OpenGL, which gives it no name.
+    TextureHandle image() const {
+        return image_;
+    }
     DiagnosticExtent extent() const {
         return extent_;
     }
 
 private:
+    bool ensure_image(PassResources& device, const DiagnosticExtent& extent);
     bool texture_bound() const;
     bool image_bound() const;
     std::size_t leases_ = 0;
     std::uint32_t texture_ = 0;
     std::uint32_t framebuffer_ = 0;
+    TextureHandle image_{};
     DiagnosticExtent extent_{};
 };
 

@@ -2,6 +2,7 @@
 #include "app/GameScreens.h"
 #include "core/SystemConfig.h"
 #include "debug/PresetParameters.h"
+#include "input/UiInputSettings.h"
 #include "ui/core/Parameter.h"
 #include "ui/core/ScreenRegistry.h"
 #include "ui/core/ScreenStack.h"
@@ -11,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <set>
 #include <string_view>
+#include <utility>
 
 using namespace Luminumbra::Client;
 namespace {
@@ -140,9 +142,12 @@ TEST(Shell, SettingsSchemaAndRoutes) {
         ids.push_back(def.id);
     std::ranges::sort(ids);
     ASSERT_EQ(ids,
-              (std::vector<std::string>{"hud.rml",
+              (std::vector<std::string>{"container.rml",
+                                        "hud.rml",
+                                        "hud_layout.rml",
                                         "main_menu.rml",
                                         "pause.rml",
+                                        "play_together.rml",
                                         "settings.rml",
                                         "window.rml",
                                         "world_creation.rml",
@@ -158,11 +163,61 @@ TEST(Shell, SettingsSchemaAndRoutes) {
         if (!def.back.empty()) {
             EXPECT_NE(registry.Find(def.back), nullptr);
         } else {
-            EXPECT_TRUE(def.id == "main_menu.rml" || def.id == "hud.rml" || def.id == "pause.rml");
+            EXPECT_TRUE(def.id == "main_menu.rml" || def.id == "hud.rml" || def.id == "pause.rml" ||
+                        def.id == "container.rml");
         }
     }
     CheckSchema(registry.Find("settings.rml")->parameters);
 }
+TEST(Shell, InGameDisplayElementsExistInTheHudDocument) {
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    UI::ScreenRegistry registry(root);
+    ASSERT_TRUE(App::RegisterGameScreens(registry));
+    std::ifstream file(root / "data/ui/hud.rml");
+    const std::string hud{std::istreambuf_iterator<char>(file), {}};
+    const auto& elements = registry.Hud().List();
+    ASSERT_FALSE(elements.empty());
+    for (const auto& element : elements) {
+        if (element.id != "perf.hud") { // Drawn by the developer overlay instead.
+            EXPECT_NE(hud.find("id=\"" + element.id + "\""), std::string::npos) << element.id;
+        }
+    }
+    EXPECT_NE(registry.Hud().Find("perf.hud"), nullptr);
+}
+
+TEST(Shell, DefaultHudPlacesFitTogetherIncludingBothPerformanceOverlays) {
+    UI::ScreenRegistry registry{std::filesystem::path(LUMINUMBRA_SOURCE_ROOT)};
+    ASSERT_TRUE(App::RegisterGameScreens(registry));
+    ASSERT_NE(registry.Hud().Find("perf.hud"), nullptr);
+    ASSERT_NE(registry.Hud().Find("texture_pool_meter"), nullptr);
+    for (const auto& [width, height] : {std::pair{1280, 720},
+                                        std::pair{1920, 1080},
+                                        std::pair{2560, 1440},
+                                        std::pair{3440, 1440},
+                                        std::pair{3840, 2160}}) {
+        SCOPED_TRACE(width);
+        const UI::HudView view{static_cast<float>(width),
+                               static_cast<float>(height),
+                               Input::UiInputSettings{}.Density(width, height)};
+        for (const auto& element : registry.Hud().List()) {
+            SCOPED_TRACE(element.id);
+            const auto box = UI::ResolveHud(element, {}, view, element.size);
+            EXPECT_GE(box.x, 0);
+            EXPECT_GE(box.y, 0);
+            EXPECT_LE(box.x + box.width, view.width);
+            EXPECT_LE(box.y + box.height, view.height);
+            for (const auto& other : registry.Hud().List()) {
+                if (other.id >= element.id)
+                    continue;
+                const auto next = UI::ResolveHud(other, {}, view, other.size);
+                EXPECT_TRUE(box.x + box.width <= next.x || next.x + next.width <= box.x ||
+                            box.y + box.height <= next.y || next.y + next.height <= box.y)
+                    << other.id;
+            }
+        }
+    }
+}
+
 TEST(Shell, EveryPresetLeafSurvivesSchema) {
     const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
     std::size_t count = 0;

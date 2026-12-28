@@ -22,6 +22,7 @@
 #include "luminumbra_common/ai/BodyWish.h"
 #include "luminumbra_common/ai/EcologyHash.h"
 #include "luminumbra_common/body/BipedMotion.h"
+#include "luminumbra_common/body/BodyOwners.h"
 #include "luminumbra_common/components/AlarmComponents.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CreatureComponents.h"
@@ -35,6 +36,7 @@
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/core/Profiler.h"
+#include "luminumbra_common/core/StepMarker.h"
 #include "luminumbra_common/core/SystemConfig.h" // sim.water_high_res (host==peer)
 #include "luminumbra_common/core/WaterComponents.h"
 #include "luminumbra_common/ecs/EntitySnapshot.h"
@@ -44,6 +46,7 @@
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/replay/ReplayStream.h"
+#include "luminumbra_common/simulation/SimulationIdentity.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -116,7 +119,7 @@ bool SpawnEcologyRoster(world::GameSession& session, const Vec3& anchor, bool pe
     const float oy = anchor.y;
 
     auto pred = [&](float x, float z) {
-        auto e = r.create();
+        const auto e = persistent ? r.create() : simulation::CreateSimulationParticipant(r);
         auto& tf = r.emplace<Comp::TransformComponent>(e);
         tf.position = Vec3(ox + x, oy, oz + z);
         auto& cr = r.emplace<Comp::CreatureComponent>(e);
@@ -130,7 +133,7 @@ bool SpawnEcologyRoster(world::GameSession& session, const Vec3& anchor, bool pe
     };
     int idx = 0;
     auto prey = [&](float x, float z) {
-        auto e = r.create();
+        const auto e = persistent ? r.create() : simulation::CreateSimulationParticipant(r);
         auto& tf = r.emplace<Comp::TransformComponent>(e);
         tf.position = Vec3(ox + x, oy, oz + z);
         auto& cr = r.emplace<Comp::CreatureComponent>(e);
@@ -158,10 +161,16 @@ bool SpawnEcologyRoster(world::GameSession& session, const Vec3& anchor, bool pe
         sn.scent_deposit = 0.5f;
         return !persistent || session.AdmitCreature(e);
     };
-    if (!pred(-6.0f, 9.0f) || !pred(6.0f, 9.0f))
+    // Keep the two predators in distinct 64 m wildlife squares (predators_per_square = 1)
+    // and split the six prey across those two squares (animals_per_square = 6).
+    if (!pred(-6.0f, 9.0f) || !pred(66.0f, 9.0f))
         return false;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 3; ++i) {
         if (!prey(-7.0f + static_cast<float>(i) * 2.4f, -2.0f))
+            return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!prey(65.0f + static_cast<float>(i) * 2.4f, -2.0f))
             return false;
     }
     return true;
@@ -317,7 +326,7 @@ bool ServerWorldRunner::Boot() {
         return false;
 #if defined(LUMINUMBRA_PACKAGED_RUNTIME)
     const auto save_root = luminumbra::core::SystemConfig::DefaultUserSaveRoot();
-    if (save_root.empty()) {
+    if (save_root.empty() && m_config.save_root.empty()) {
         m_bootError = "No absolute user data directory for server worlds.";
         LUMINUMBRA_CORE_ERROR("{}", m_bootError);
         return false;
@@ -380,10 +389,15 @@ bool ServerWorldRunner::Boot() {
 #if defined(LUMINUMBRA_PACKAGED_RUNTIME)
     m_session->SetSaveRootPath(save_root);
 #endif
+    if (!m_config.save_root.empty())
+        m_session->SetSaveRootPath(m_config.save_root);
     try {
         m_session->SetRockFieldSource(
             World::WorldRockFields(World::InstalledRockShapes(m_config.root_path)));
+        m_session->SetSceneSolidSource(
+            World::WorldSceneSolids(World::InstalledSolidShapes(m_config.root_path)));
         m_session->SetRockKitRequired(true);
+        m_propKinds = World::InstalledPropKinds(m_config.root_path);
     } catch (const std::exception& e) {
         m_bootError = std::string("Content pack refused: ") + e.what();
         LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
@@ -560,6 +574,8 @@ bool ServerWorldRunner::Boot() {
         for (const auto& owner : continuation->avatars) {
             m_avatars.push_back(owner.avatar);
         }
+        if (m_config.session_host)
+            SyncSessionOwners();
         if (m_config.body_plan && !ResumeBodies()) {
             LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
             return false;
@@ -829,7 +845,9 @@ bool ServerWorldRunner::PrepareBodyPlan() {
         return false;
     auto& plan = *m_config.body_plan;
     const auto& spawn = plan.spawn;
-    if (m_config.avatar_count <= 0 ||
+    // A session can start, and continue, without anybody in it.
+    const int fewest = m_config.session_host || m_config.joins_session ? 0 : 1;
+    if (m_config.avatar_count < fewest ||
         plan.owners.size() != static_cast<std::size_t>(m_config.avatar_count) ||
         plan.owners.size() > Systems::PhysicsSystem::kSimulationOwnerBudget ||
         (!plan.durable_world &&
@@ -872,6 +890,7 @@ bool ServerWorldRunner::BindExactBodies() {
     exact->motion = plan.spawn.motion;
     exact->standing = plan.spawn.standing;
     exact->host_checks_scene = true;
+    exact->takes_saved_avatars = m_config.session_host.has_value();
     for (const auto& owner : plan.owners)
         exact->avatars.push_back(owner.key);
     m_continuationOptions.body_plan = std::move(exact);
@@ -1085,6 +1104,9 @@ bool ServerWorldRunner::SetAvatarMove(std::uint32_t client_id) {
         if (staged.Admit(command).status != body::AdmitStatus::Accepted)
             return false;
     }
+    const auto links = m_session->BodyCommandLinks();
+    staged.RefuseInvalid([&](const body::BodyEdge& edge) { return links.Valid(*entry, edge); },
+                         staged.next_tick());
     entry->ledger = std::move(staged);
     return true;
 }
@@ -1099,10 +1121,8 @@ void ServerWorldRunner::StopAvatarMove(std::uint32_t client_id) {
         return;
     m_replication.RemoveClient(client_id);
     if (auto* entry = m_session->BodyRoster().Find(owner->key)) {
-        auto state = entry->ledger.state();
-        ++state.control_epoch;
-        state.ledger = {};
-        entry->ledger = body::IntentLedger(std::move(state), entry->ledger.verb_support());
+        if (const auto& profile = m_config.body_plan->spawn.profile)
+            (void)body::ResetBodyInput(*entry, *profile, 0);
     }
 }
 
@@ -1177,6 +1197,11 @@ double ElapsedMs(std::chrono::steady_clock::time_point start) {
 bool ServerWorldRunner::CommitBodies(std::uint64_t tick, ServerTickTiming& timing) {
     if (!m_config.body_plan)
         return false;
+    // A session without players has no body to step.
+    if (m_config.body_plan->owners.empty()) {
+        m_ownerAnchorVisits = 0;
+        return m_session->BodyRoster().size() == 0;
+    }
     const auto& step = m_session->LastBodyStep();
     if (step.tick != tick || step.status != body::StepStatus::Published ||
         step.published.size() != m_session->BodyRoster().size())
@@ -1214,6 +1239,8 @@ bool ServerWorldRunner::CommitBodies(std::uint64_t tick, ServerTickTiming& timin
 bool ServerWorldRunner::BroadcastBodies() {
     if (!m_booted || !m_config.body_plan)
         return false;
+    if (m_config.body_plan->owners.empty())
+        return m_session->BodyRoster().size() == 0;
     const auto& step = m_session->LastBodyStep();
     if (step.status != body::StepStatus::Published || step.tick <= m_snapshotTick ||
         step.tick != m_session->GetSimulationTickCount())
@@ -1311,12 +1338,14 @@ bool ServerWorldRunner::BroadcastBodies() {
 }
 
 void ServerWorldRunner::SetAvatarMove(std::uint32_t player_id, float move_x, float move_z) {
-    if (!m_session || m_config.body_plan || m_config.joins_session)
+    if (!m_session)
         return;
     if (HostsSession()) {
         MoveSessionPlayer(player_id, move_x, move_z);
         return;
     }
+    if (m_config.body_plan)
+        return;
     auto* physics = m_session->GetPhysicsSystem();
     if (!physics)
         return;
@@ -1424,6 +1453,9 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
     const std::uint64_t max_preparation_retries = tick_count;
     std::uint64_t preparation_retries = 0;
     while (report.ticks_executed < tick_count) {
+        // Off unless LUMINUMBRA_STEP_MARKERS is set; see core/StepMarker.h. Observation only.
+        const Luminumbra::Core::StepMarker step_marker("server_tick",
+                                                       m_session->GetSimulationTickCount() + 1);
         if (m_continuationOptions.owner_continuation &&
             m_ownerStreamTick == world::WorldClock::kTickLimit) {
             report.region_fault = true;
@@ -1455,6 +1487,7 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
             break;
         }
         // The players of a session act before anything reads the avatars for this tick.
+        const world::GameSession::PlantCollisionScope admission(*m_session);
         if (!OpenSessionTick()) {
             report.region_fault = true;
             report.region_fault_message = "Session tick refused";
@@ -2037,6 +2070,17 @@ void ServerWorldRunner::ComputeWorldHashAndSubHashes(
         timing->replay_checkpoint_ms += ElapsedMs(start);
 }
 
+void ServerWorldRunner::CaptureLockstepHashes(std::uint64_t tick, HashCheckpoint& out) {
+    Persistence::WorldStreamingStateSubHashes sub;
+    std::string world_hash;
+    ComputeWorldHashAndSubHashes(world_hash, sub);
+    out.tick = tick;
+    out.world_hash = std::move(world_hash);
+    out.terrain = std::move(sub.terrain);
+    out.water = std::move(sub.water);
+    out.entities = std::move(sub.entities);
+}
+
 void ServerWorldRunner::CollectAutosave(ServerTickReport& report, bool wait) {
     if (!m_session)
         return;
@@ -2087,12 +2131,17 @@ void ServerWorldRunner::ServiceAutosave(ServerTickReport& report, std::uint64_t 
 std::size_t ServerWorldRunner::SaveFullSnapshot() {
     // write the FULL in-memory streamed-chunk set (not dirty-gated) so
     // a loaded session can adopt exactly this set. Reuses WorldSaveService.
-    if (!m_booted || !m_session || !m_session->GetWorldSystem() ||
-        !m_session->IsSimulationTickBoundary()) {
+    if (!m_booted || !m_session || !m_session->GetWorldSystem()) {
+        LUMINUMBRA_CORE_ERROR("SaveFullSnapshot failed: world unavailable");
+        return 0;
+    }
+    if (!m_session->IsSimulationTickBoundary()) {
+        LUMINUMBRA_CORE_ERROR("SaveFullSnapshot failed: simulation tick in progress");
         return 0;
     }
     const std::filesystem::path save_dir = m_session->GetWorldSaveDir();
     if (save_dir.empty()) {
+        LUMINUMBRA_CORE_ERROR("SaveFullSnapshot failed: no persistent world is open");
         return 0;
     }
     ServerTickReport completed;
@@ -2124,9 +2173,8 @@ std::uint64_t ServerWorldRunner::TickCount() const {
 }
 
 std::string ServerWorldRunner::ComputeEcologySubHash() const {
-    // gate-populated-world-replay: id-ordered hash over the live creature roster
-    // (empty/neutral when none). Pure read over the session registry; no quiesce
-    // needed (creature state is registry-resident, not chunk-derived).
+    // All ecology participants and their identities are registry-resident.
+    // This checkpoint can be read without quiescing chunk streaming.
     if (!m_session) {
         return {};
     }
@@ -2157,7 +2205,7 @@ ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
         // never-edited world writes no chunk snapshot).
         world::WorldStateSaveReport save_report;
         const bool owes_save = !m_session->GetWorldSaveDir().empty();
-        m_shutdownResult.save_failed = !m_session->SaveWorldState(&save_report) && owes_save;
+        m_shutdownResult.save_failed = owes_save && !m_session->SaveWorldState(&save_report);
         if (const auto& fault = m_session->GetRegionSchedulerFault()) {
             m_shutdownResult.fault_message = fault->message;
         }
@@ -2165,10 +2213,11 @@ ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
             *shutdown_save_report = save_report;
         }
         LUMINUMBRA_CORE_INFO(
-            "ServerWorldRunner: shutdown save - {} chunks total, {} dirty, saved={}",
+            "ServerWorldRunner: shutdown save - {} chunks total, {} dirty, saved={}{}",
             save_report.chunks_total,
             save_report.chunks_dirty,
-            save_report.saved);
+            save_report.saved,
+            m_shutdownResult.save_failed ? ", shutdown save failed" : "");
     }
 
     m_replication = {};

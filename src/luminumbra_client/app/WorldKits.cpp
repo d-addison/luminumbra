@@ -6,6 +6,7 @@
 #include "core/Log.h"
 #include "luminumbra_common/authoring/KitJson.h"
 #include "luminumbra_common/core/FilesystemPath.h"
+#include "luminumbra_common/destruction/FractureSet.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/StructurePlacement.h"
 #include "rendering/AtlasEmission.h"
@@ -145,11 +146,49 @@ std::string OverBudget(const Rendering::KitModel& model) {
            " are allowed";
 }
 
+std::map<std::string, const Json*> GlowProfiles(const Json& role, const auto& parts) {
+    std::map<std::string, const Json*> glows;
+    if (role.contains("glow")) {
+        Require(role.at("glow").is_array(), "invalid glow list");
+        for (const auto& profile : role.at("glow")) {
+            const auto id = profile.at("part").get<std::string>();
+            Require(std::ranges::find(parts, id) != parts.end() &&
+                        glows.emplace(id, &profile).second,
+                    "invalid glow part " + id);
+        }
+    }
+    return glows;
+}
+
+// Keep the same geometry, wind, LOD errors and textures. Only the masked
+// material changes, once per level at load time, never per visible plant.
+WorldKitContent::Model DormantPlant(const Rendering::KitModel& plant) {
+    auto result = std::make_shared<Rendering::KitModel>(plant);
+    for (auto& level : result->levels) {
+        auto snapshot = std::make_shared<Rendering::StaticDrawSnapshot>(*level.draws);
+        std::shared_ptr<Rendering::StaticMaterial> dormant;
+        for (auto& draw : snapshot->draws) {
+            if (!draw.material->living_glow)
+                continue;
+            if (!dormant) {
+                dormant = std::make_shared<Rendering::StaticMaterial>(*draw.material);
+                dormant->emissive = {};
+                dormant->landmark_radius = 0;
+                dormant->living_glow = false;
+            }
+            draw.material = dormant;
+        }
+        level.draws = std::move(snapshot);
+    }
+    return result;
+}
+
 void LoadCover(const KitBrowser& browser,
                const Json& role,
                const fs::path& data,
+               const fs::path& pack,
                WorldKitContent& result) {
-    Authoring::KitJson::Fields(role, {"bundle"});
+    Authoring::KitJson::FieldsOptional(role, {"bundle"}, {"surface", "glow"});
     Require(!result.cover, "another installed kit already supplies the ground cover");
     const auto& kit = Bundle(browser, role);
     const auto bindings = LoadBiomeScatterBindings(Read(data / "atlas_content.json"));
@@ -172,19 +211,43 @@ void LoadCover(const KitBrowser& browser,
     }
     Require(!parts.empty(), "the ground cover kit has no part that a biome uses");
     const auto key = role.at("bundle").get<std::string>();
+    const auto glows = GlowProfiles(role, parts);
     for (const auto& id : parts) {
+        const auto glow = glows.find(id);
         auto reason = UnsupportedLod(kit, kit.manifest.parts.at(id));
         if (reason.empty()) {
-            auto model = LoadModel(browser, key, id, nullptr, true);
+            auto model =
+                LoadModel(browser, key, id, glow == glows.end() ? nullptr : glow->second, true);
             reason = OverBudget(*model);
             if (reason.empty()) {
+                if (glow != glows.end()) {
+                    result.glowingPlants.emplace(id, model);
+                    model = DormantPlant(*model);
+                }
                 result.plants.emplace(id, std::move(model));
                 continue;
             }
         }
+        Require(glow == glows.end(), "glowing plant " + id + " cannot be shown: " + reason);
         result.notices.push_back("part " + id + " shows only as ground cover cards: " + reason);
     }
     result.cover = kit.manifest;
+    if (!role.contains("surface"))
+        return; // Cards keep the procedural blade, as before.
+    const auto& surface = role.at("surface");
+    Authoring::KitJson::Fields(surface, {"directory", "sha256"});
+    std::set<std::string> scatter;
+    for (const auto& [id, part] : kit.manifest.parts)
+        if (part.kind == "scatter")
+            scatter.insert(id);
+    const auto directory = Below(pack, surface.at("directory").get<std::string>());
+    auto pages = Rendering::LoadCoverSurface(Read(directory / "surface.json"),
+                                             surface.at("sha256").get<std::string>(),
+                                             scatter,
+                                             directory);
+    for (const auto& page : pages.pages)
+        result.cover->coverSlots.emplace(page.part, pages.slot(page.part));
+    result.coverSurface = std::move(pages);
 }
 
 void LoadTrees(const KitBrowser& browser,
@@ -252,16 +315,7 @@ void LoadRocks(const KitBrowser& browser, const Json& role, WorldKitContent& res
     Require(!parts.empty() && parts.size() <= 64 &&
                 std::set<std::string>(parts.begin(), parts.end()).size() == parts.size(),
             "invalid rock list");
-    std::map<std::string, const Json*> glows;
-    if (role.contains("glow")) {
-        Require(role.at("glow").is_array(), "invalid glow list");
-        for (const auto& profile : role.at("glow")) {
-            const auto id = profile.at("part").get<std::string>();
-            Require(std::ranges::find(parts, id) != parts.end() &&
-                        glows.emplace(id, &profile).second,
-                    "invalid glow part " + id);
-        }
-    }
+    const auto glows = GlowProfiles(role, parts);
     for (const auto& id : parts) {
         const auto glow = glows.find(id);
         result.rocks.push_back(
@@ -317,7 +371,11 @@ void LoadStructures(const KitBrowser& browser,
             auto model = PropModel(browser, kit, key, "structure part", id, nullptr);
             Require(Encloses(*model, *piece),
                     "structure part " + id + " does not cover the stone of " + name);
-            Require(result.structures.emplace(std::pair(type, name), std::move(model)).second,
+            const auto& prop = kit.manifest.parts.at(id).prop;
+            if (!prop || prop->materialId.empty())
+                throw std::invalid_argument("missing structure material " + id);
+            WorldKitContent::Structure structure{std::move(model), prop->materialId};
+            Require(result.structures.emplace(std::pair(type, name), std::move(structure)).second,
                     "another installed kit already supplies " + type + " " + name);
         }
     }
@@ -395,10 +453,61 @@ void LoadCaves(const KitBrowser& browser, const Json& role, WorldKitContent& res
     result.caves = std::move(caves);
 }
 
+// The models of the pieces that the kit has compiled meshes for. World::LoadPropKinds counts the
+// same fragments in the same order. PropDraws makes a box for a piece without a model.
+void LoadPieces(const KitBrowser& browser,
+                const std::string& key,
+                const std::string& id,
+                const Destruction::FractureSet& fractures,
+                std::map<std::string, WorldKitContent::Model>& models) {
+    std::uint64_t piece = 0;
+    for (const auto& fragment : fractures.fragments) {
+        if (fragment.stage != Destruction::FragmentStageClass::Break)
+            continue;
+        const auto name = PropPieceModel(id, ++piece);
+        const auto draws = browser.LoadFragment(key, id, fragment.id);
+        if (!draws)
+            continue;
+        auto center = Rendering::kStaticIdentity;
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            center[12 + axis] = -fragment.collider_center_mm[axis] / 1000.0;
+        auto model =
+            Rendering::KitModel::Make(name,
+                                      {Rendering::PlaceStaticDraws(*draws, name, center, 0)},
+                                      {0.0f},
+                                      false,
+                                      Rendering::PropVariationRanges{});
+        const auto over = OverBudget(*model);
+        Require(over.empty(), over);
+        models.emplace(name, std::move(model));
+    }
+}
+
+// Their collision, masses and pieces are read by World::LoadPropKinds.
+void LoadProps(const KitBrowser& browser, const Json& role, WorldKitContent& result) {
+    Authoring::KitJson::Fields(role, {"bundle", "parts"});
+    const auto& kit = Bundle(browser, role);
+    const auto key = role.at("bundle").get<std::string>();
+    const auto parts = role.at("parts").get<std::vector<std::string>>();
+    Require(!parts.empty() && parts.size() <= 64, "invalid loose prop list");
+    for (const auto& id : parts) {
+        Require(result.props.emplace(id, PropModel(browser, kit, key, "loose prop", id, nullptr))
+                    .second,
+                "loose prop " + id + " is named twice");
+        const auto& prop = kit.manifest.parts.at(id).prop;
+        if (prop && prop->fractureSet)
+            LoadPieces(browser, key, id, *prop->fractureSet, result.props);
+    }
+}
+
 double Unit(std::uint64_t hash) {
     return static_cast<double>(hash >> 40) / 16777216.0;
 }
 } // namespace
+
+std::string PropPieceModel(const std::string& part, std::uint64_t piece) {
+    return part + ":" + std::to_string(piece);
+}
 
 WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs, const fs::path& data) {
     WorldKitContent result;
@@ -407,7 +516,7 @@ WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs, const fs::pa
         try {
             const auto document = Authoring::KitJson::Parse(Read(pack.directory / "kit.json"));
             Authoring::KitJson::FieldsOptional(
-                document, {"schema"}, {"cover", "canopy", "rocks", "structures", "caves"});
+                document, {"schema"}, {"cover", "canopy", "rocks", "structures", "caves", "props"});
             Require(document.at("schema") == "luminumbra.world_kit.v1", "unknown kit.json schema");
             Require(document.size() > 1, "kit.json names no content");
             KitBrowser browser;
@@ -420,7 +529,7 @@ WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs, const fs::pa
             Require(total.kits <= KitResidency::maxKits && total.bytes <= KitResidency::maxBytes,
                     "the installed kits exceed the kit memory limit");
             if (document.contains("cover"))
-                LoadCover(browser, document.at("cover"), data, result);
+                LoadCover(browser, document.at("cover"), data, pack.directory, result);
             if (document.contains("canopy"))
                 LoadTrees(browser, document.at("canopy"), pack.directory, result);
             if (document.contains("rocks"))
@@ -429,14 +538,18 @@ WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs, const fs::pa
                 LoadStructures(browser, document.at("structures"), data, result);
             if (document.contains("caves"))
                 LoadCaves(browser, document.at("caves"), result);
+            if (document.contains("props"))
+                LoadProps(browser, document.at("props"), result);
         } catch (const std::exception& error) {
             throw std::runtime_error("Kit pack " + pack.id + " was refused: " + error.what());
         }
     }
+    std::vector<fs::path> directories;
+    for (const auto& pack : packs)
+        directories.push_back(pack.directory);
+    if (result.trees)
+        result.trunkShapes = World::LoadTrunkShapes(directories);
     if (!result.rocks.empty()) {
-        std::vector<fs::path> directories;
-        for (const auto& pack : packs)
-            directories.push_back(pack.directory);
         result.rockShapes = World::LoadRockShapes(directories);
         Require(result.rockShapes && result.rockShapes->size() == result.rocks.size(),
                 "the rock collision data does not match the rock models");
@@ -475,6 +588,7 @@ void WorldKits::ResetWorld() {
     plants.clear();
     rocksChanged = false;
     structureEye.reset();
+    surfaces.clear();
 }
 
 bool WorldKits::PlaceRock(const glm::vec3& surface) {
@@ -506,7 +620,8 @@ void WorldKits::RemoveRock(const glm::vec3& surface) {
 std::vector<Rendering::KitSite>
 KitPlantSites(const Rendering::FoliagePlacement& placement,
               std::span<const glm::vec4> samples,
-              const std::map<std::string, WorldKitContent::Model>& models) {
+              const std::map<std::string, WorldKitContent::Model>& models,
+              const std::map<std::string, WorldKitContent::Model>& glowing) {
     std::vector<Rendering::KitSite> sites;
     // A phase per column keeps the kept candidates from lining up between columns.
     auto index = static_cast<std::uint32_t>(placement.basis % kPlantStride);
@@ -523,6 +638,12 @@ KitPlantSites(const Rendering::FoliagePlacement& placement,
         Rendering::KitSite site;
         site.id = hash;
         site.model = model->second;
+        // One in eight already accepted mesh sites of an opted-in variant.
+        // Use the stable placement id, independent of camera, LOD and time.
+        if (hash % 8 == 0) {
+            if (const auto lit = glowing.find(card.part); lit != glowing.end())
+                site.model = lit->second;
+        }
         site.ground = {sample.x, sample.y, sample.z};
         site.yaw = 2 * std::numbers::pi * Unit(Rendering::foliage_splitmix64(hash));
         site.scale = Rendering::foliage_size_jitter(hash);
@@ -531,7 +652,20 @@ KitPlantSites(const Rendering::FoliagePlacement& placement,
     return sites;
 }
 
-void WorldKits::UpdatePlants(const Rendering::FoliagePass& pass,
+bool WorldKits::NeedsPlants(const Rendering::FoliagePass& pass,
+                            const Rendering::FoliageScatterInput& column,
+                            const glm::vec3& eye) const {
+    if (content.plants.empty())
+        return false;
+    const auto* cover = pass.enabled() ? pass.cover() : nullptr;
+    if (!cover || !cover->keyed)
+        return false;
+    const auto half = .5f * column.extent_m;
+    const glm::vec2 offset{column.origin.x + half - eye.x, column.origin.z + half - eye.z};
+    return glm::length(offset) <= static_cast<float>(kPlantReach.distance) + 1.5f * half;
+}
+
+void WorldKits::UpdatePlants(Rendering::FoliagePass& pass,
                              std::span<const Rendering::FoliageScatterInput> columns,
                              const glm::vec3& eye) {
     if (content.plants.empty())
@@ -541,9 +675,7 @@ void WorldKits::UpdatePlants(const Rendering::FoliagePass& pass,
     bool changed = false;
     if (cover && cover->keyed) {
         for (const auto& column : columns) {
-            const auto half = .5f * column.extent_m;
-            const glm::vec2 offset{column.origin.x + half - eye.x, column.origin.z + half - eye.z};
-            if (glm::length(offset) > static_cast<float>(kPlantReach.distance) + 1.5f * half)
+            if (!NeedsPlants(pass, column, eye))
                 continue;
             const std::pair key{column.chunk_xz.x, column.chunk_xz.y};
             const auto old = plants.find(key);
@@ -554,8 +686,9 @@ void WorldKits::UpdatePlants(const Rendering::FoliagePass& pass,
                 next.insert(plants.extract(old));
             } else if (samples) {
                 const Rendering::FoliagePlacement placement(column, cover, pass.density_scale());
-                next.insert_or_assign(
-                    key, PlantColumn{version, KitPlantSites(placement, *samples, content.plants)});
+                auto sites =
+                    KitPlantSites(placement, *samples, content.plants, content.glowingPlants);
+                next.insert_or_assign(key, PlantColumn{version, std::move(sites)});
                 changed = true;
             }
         }
@@ -571,8 +704,6 @@ void WorldKits::UpdatePlants(const Rendering::FoliagePass& pass,
 }
 
 void WorldKits::UpdateStructures(const Systems::SHIELD_WorldSystem& world, const glm::vec3& eye) {
-    if (content.structures.empty())
-        return;
     const auto edits = world.collision_edit_revision();
     if (structureEye && glm::distance(*structureEye, eye) < kStructureStep &&
         structureEdits == edits && ++structureAge < kStructureRefresh)
@@ -580,20 +711,38 @@ void WorldKits::UpdateStructures(const Systems::SHIELD_WorldSystem& world, const
     structureEye = eye;
     structureEdits = edits;
     structureAge = 0;
-    const auto reach = static_cast<int>(kStructureReach.distance);
+    // Without a mesh pack only nearby collision boxes are needed for sound.
+    constexpr int audible = 80;
+    const auto reach =
+        content.structures.empty() ? audible : static_cast<int>(kStructureReach.distance);
+    surfaces.clear();
     const int x = static_cast<int>(std::floor(eye.x));
     const int z = static_cast<int>(std::floor(eye.z));
     std::vector<Rendering::KitSite> sites;
     for (const auto& placed :
          world.StructurePieces(x - reach, z - reach, x + reach + 1, z + reach + 1)) {
         const auto model = content.structures.find({placed.pool->type, placed.piece->name});
-        if (!placed.intact || model == content.structures.end())
+        if (!placed.intact)
+            continue;
+        for (const auto& box : placed.piece->boxes) {
+            const auto low = glm::vec3(placed.origin + box.min) - 0.5f;
+            const auto high = low + glm::vec3(box.size);
+            if (glm::distance(eye, glm::clamp(eye, low, high)) > audible)
+                continue;
+            const auto material =
+                model != content.structures.end()
+                    ? std::string_view(model->second.material)
+                    : Audio::GroundMaterialId(static_cast<MaterialType>(box.material));
+            if (!material.empty())
+                surfaces.push_back({placed.id, low, high, std::string(material)});
+        }
+        if (model == content.structures.end())
             continue;
         Rendering::KitSite site;
         site.id = placed.id;
-        site.model = model->second;
+        site.model = model->second.model;
         site.ground = glm::dvec3(placed.origin);
-        site.sink = -model->second->bottom; // The part origin is the piece origin.
+        site.sink = -site.model->bottom; // The part origin is the piece origin.
         sites.push_back(std::move(site));
     }
     draws.SetSites(Rendering::KitChannel::Structure, kStructureReach, std::move(sites));

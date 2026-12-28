@@ -6,20 +6,31 @@
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "app/GaitRig.h"
+#include "luminumbra_common/ai/LifeStage.h"
 #include "rendering/kit/CreatureCoat.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Client {
 
 inline constexpr const char* kWildlifeTablePath = "data/common/creatures/presentation.json";
+// A finished model of one species, installed on this machine and never committed:
+// <root>/game-assets/creatures/<species>/. See docs/character-assets.md.
+inline constexpr const char* kInstalledCreaturesDirectory = "game-assets/creatures";
+// The clips an installed model may add for leaving the ground, by their name in `clips`.
+inline constexpr std::array<std::string_view, 6> kFlightClipNames = {
+    "fold", "unfold", "take_off", "fly", "glide", "land"};
 
 // Paths are relative to the runtime root.
 struct WildlifeModel {
@@ -29,7 +40,29 @@ struct WildlifeModel {
     std::string walk_clip;
     std::string albedo;
     std::string normal;
+    std::string orm;  // occlusion, roughness and metal, optional
     std::string gait; // when the feet land in the walk clip, per species
+    // A model installed for one species rather than shipped: its files may be missing or
+    // unusable, which only costs that species its own model. `clips` are optional flight clips.
+    bool installed = false;
+    std::vector<std::pair<std::string, std::string>> clips; // name in kFlightClipNames, path
+};
+
+// What a species' own model brings, from the `own` entry of its row. The file names are inside
+// kInstalledCreaturesDirectory/<species>/. The scale is the model's own and replaces the
+// shared model's build, which would otherwise be reshaped by `joints`.
+struct WildlifeOwn {
+    std::string mesh;
+    std::string idle_clip;
+    std::string walk_clip;
+    std::string albedo;
+    std::string normal;
+    std::string orm; // optional
+    std::string gait;
+    std::vector<std::pair<std::string, std::string>> clips; // name in kFlightClipNames, file
+    Vec3 scale{1.0f};
+    Vec3 tint{1.0f};
+    float gait_speed = 0.0f; // 0 keeps the species' own gait_speed
 };
 
 // Reshapes one joint, and what hangs from it, on top of every clip.
@@ -47,6 +80,10 @@ struct WildlifeSpecies {
     float gait_speed = 1.0f; // ground speed in m/s at which the walk clip's feet do not slide
     Rendering::SurfaceStateModel::CreatureCoat coat; // "fur", "feathers" or "none"
     std::vector<JointProportion> joints;
+    // Optional: a model of its own. Used when its files are installed; otherwise the species is
+    // drawn with `model` above, built by scale, tint and joints.
+    std::optional<WildlifeOwn> own;
+    std::size_t own_model = static_cast<std::size_t>(-1); // index in models once installed
 };
 
 struct WildlifeTable {
@@ -62,9 +99,20 @@ Rendering::SurfaceStateModel::CreatureCoat WildlifeCoat(const std::filesystem::p
 bool ParseWildlifeTable(std::string_view text,
                         WildlifeTable& table,
                         std::vector<std::string>& errors);
+// Reads the table and adds the models installed for its species (see InstallOwnModels).
 bool ReadWildlifeTable(const std::filesystem::path& root,
                        WildlifeTable& table,
                        std::vector<std::string>& errors);
+
+// For each species with an `own` entry whose files are all in
+// <root>/kInstalledCreaturesDirectory/<species>/, appends that model to `table.models` and sets
+// the species' `own_model`. A species whose files are not there, or are not safe to read, is left
+// on its shared model; a clip that is missing is left out and named in `errors`. Leaves the shared
+// models and every other row as they were, so a machine without the models draws what it always
+// did.
+void InstallOwnModels(const std::filesystem::path& root,
+                      WildlifeTable& table,
+                      std::vector<std::string>& errors);
 
 // A foot whose landing makes a sound.
 struct WildlifeFoot {
@@ -77,9 +125,10 @@ inline constexpr std::string_view kSurfaceSound = "surface";
 
 // One species ready to draw.
 struct WildlifeLook {
-    const GaitRig* rig = nullptr;
+    std::shared_ptr<const GaitRig> rig;
     std::string mesh;
     std::int32_t texture_set = 0; // the model's index in the table
+    bool own_model = false;       // drawn with the species' own installed model
     Vec3 scale{1.0f};
     Vec3 tint{1.0f};
     float gait_speed = 1.0f;
@@ -88,7 +137,14 @@ struct WildlifeLook {
     float centre_height = 0.0f;
     float half_width = 0.0f;
     std::vector<luminumbra::animation::JointPose> proportions; // one per joint, or empty
-    std::vector<WildlifeFoot> feet;                            // empty for a flyer
+    std::vector<WildlifeFoot> feet; // empty for a flyer or without a gait
+    bool flies = false;             // its gait says nothing touches the ground
+    // Species with flight data: it leaves the ground while the simulation has it airborne. The
+    // limits keep the drawn banking and pitch inside what the species can do.
+    bool can_fly = false;
+    float max_bank = 0.0f;  // radians
+    float max_pitch = 0.0f; // radians
+    std::optional<luminumbra::ai::GrowthProfile> growth{};
 };
 
 // Reshapes a sampled pose to the species' build.
@@ -99,9 +155,13 @@ struct WildlifeKind {
     std::uint16_t species_id = 0;
     std::string name;
     Vec3 base_color{1.0f};
+    bool can_fly = false;
+    float max_bank = 0.0f;  // radians
+    float max_pitch = 0.0f; // radians
+    std::optional<luminumbra::ai::GrowthProfile> growth{};
 };
 
-// Animals keep pointers into the library, so it cannot be copied and must outlive them.
+// Each animal retains its look and rig across library replacement.
 class WildlifeLibrary {
 public:
     WildlifeLibrary() = default;
@@ -122,10 +182,10 @@ public:
         return m_looks.empty();
     }
     const WildlifeLook* Find(std::uint16_t species_id) const;
+    std::shared_ptr<const WildlifeLook> Share(std::uint16_t species_id) const;
 
 private:
-    std::vector<GaitRig> m_rigs;
-    std::unordered_map<std::uint16_t, WildlifeLook> m_looks;
+    std::unordered_map<std::uint16_t, std::shared_ptr<const WildlifeLook>> m_looks;
 };
 
 } // namespace Luminumbra::Client

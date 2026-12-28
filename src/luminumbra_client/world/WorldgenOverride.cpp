@@ -187,6 +187,10 @@ CustomPresetResult BuildCustomPreset(const nlohmann::json& base,
         }
     }
 
+    // The advanced panel's Rivers toggle can turn rivers off on a preset whose
+    // terraces are on. Reconcile after every override so the result still loads,
+    // and so a Rivers-on override that follows a wetness knob keeps the terraces.
+    Luminumbra::world::ReconcileRiverTerraces(result.json);
     return result;
 }
 

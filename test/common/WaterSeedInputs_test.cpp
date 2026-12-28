@@ -8,6 +8,7 @@
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/WaterAttribution.h"
 #include "luminumbra_common/core/WaterComponents.h"
+#include "luminumbra_common/core/WaterSeedColumnCache.h"
 #include "luminumbra_common/core/WaterSeedInputs.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
@@ -17,6 +18,7 @@
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "luminumbra_common/world/WaterfallSites.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
 #include <entt/entity/registry.hpp>
@@ -29,6 +31,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
@@ -219,6 +222,161 @@ TEST(WaterSeedInputs, HighCellsMatchOriginalInlineBitsIncludingEditedTerrain) {
             }
         }
     }
+}
+
+// The column cache must never change a value: every column, asked for in any vertical order,
+// equals what the uncached template computes, bit for bit.
+void ExpectColumnsMatchUncached(SHIELD_WorldSystem& world,
+                                const std::vector<IVec3>& columns,
+                                const std::string& label) {
+    const auto scope = world.acquire_worldgen_sample_scope();
+    for (const IVec3& column : columns) {
+        HighWaterSeedInputs expected;
+        ComputeHighWaterSeedInputs(expected, IVec3(column.x, 0, column.z), world);
+        for (const int y : {3, -2, 0, 1, -1, 3, 0}) {
+            HighWaterSeedInputs got;
+            world.ComputeHighWaterSeedColumn(got,
+                                             IVec3(column.x, y, column.z),
+                                             SHIELD_WorldSystem::WaterSeedSite::GenerationJob);
+            ASSERT_TRUE(got.ready.load(std::memory_order_acquire)) << label;
+            EXPECT_EQ(got.resolution, HighWaterSeedInputs::kResolution) << label;
+            for (std::size_t cell = 0; cell < HighWaterSeedInputs::kCells; ++cell) {
+                ASSERT_EQ(std::bit_cast<std::uint32_t>(got.terrain[cell]),
+                          std::bit_cast<std::uint32_t>(expected.terrain[cell]))
+                    << label << " column " << column.x << "," << column.z << " y " << y << " cell "
+                    << cell;
+                ASSERT_EQ(std::bit_cast<std::uint32_t>(got.rest[cell]),
+                          std::bit_cast<std::uint32_t>(expected.rest[cell]))
+                    << label << " column " << column.x << "," << column.z << " y " << y << " cell "
+                    << cell;
+            }
+        }
+    }
+}
+
+TEST(WaterSeedColumnCache, EveryPresetAndSeedMatchesTheUncachedInputsBitForBit) {
+    const std::vector<IVec3> columns{{0, 0, 0}, {-1, 0, -1}, {-7, 0, 3}, {5, 0, -9}, {-33, 0, -40}};
+    const std::filesystem::path presets =
+        std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "worlds/atlas/presets";
+    int checked = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(presets)) {
+        if (entry.path().extension() != ".json")
+            continue;
+        const auto preset = world::LoadTerrainPreset(entry.path());
+        ASSERT_TRUE(preset.ok) << entry.path();
+        auto params = preset.params;
+        params.lakes_enabled = true;
+        for (const int seed : {1337, -91, 424242}) {
+            SHIELD_WorldSystem world(nullptr, nullptr, params, seed);
+            ExpectColumnsMatchUncached(
+                world, columns, entry.path().filename().string() + " seed " + std::to_string(seed));
+            ++checked;
+        }
+    }
+    EXPECT_GE(checked, 27);
+}
+
+TEST(WaterSeedColumnCache, ChangedSeedOrParametersNeverServeTheOldGeneration) {
+    auto params = SeedParams();
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    const std::vector<IVec3> columns{{0, 0, 0}, {-3, 0, 2}};
+    ExpectColumnsMatchUncached(world, columns, "seed 777");
+    const auto before = world.water_seed_terrain_generation();
+    EXPECT_GT(world.water_seed_cache_resident_bytes(), 0u);
+    HighWaterSeedInputs old_column;
+    {
+        const auto scope = world.acquire_worldgen_sample_scope();
+        world.ComputeHighWaterSeedColumn(
+            old_column, IVec3(0, 0, 0), SHIELD_WorldSystem::WaterSeedSite::GenerationJob);
+    }
+    world.set_seed(778);
+    EXPECT_GT(world.water_seed_terrain_generation(), before);
+    EXPECT_EQ(world.water_seed_cache_resident_bytes(), 0u);
+    ExpectColumnsMatchUncached(world, columns, "seed 778");
+    HighWaterSeedInputs new_column;
+    {
+        const auto scope = world.acquire_worldgen_sample_scope();
+        world.ComputeHighWaterSeedColumn(
+            new_column, IVec3(0, 0, 0), SHIELD_WorldSystem::WaterSeedSite::GenerationJob);
+    }
+    EXPECT_NE(old_column.terrain, new_column.terrain);
+
+    params.height_offset += 9.0f;
+    world.set_params(params);
+    ExpectColumnsMatchUncached(world, columns, "shifted height_offset");
+}
+
+TEST(WaterSeedColumnCache, SimultaneousRequestsForOneColumnAgree) {
+    SHIELD_WorldSystem world(nullptr, nullptr, SeedParams(), 777);
+    HighWaterSeedInputs expected;
+    {
+        const auto scope = world.acquire_worldgen_sample_scope();
+        ComputeHighWaterSeedInputs(expected, IVec3(2, 0, -5), world);
+    }
+    constexpr int kThreads = 8;
+    constexpr int kRounds = 6;
+    std::vector<HighWaterSeedInputs> got(kThreads * kRounds);
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            while (!go.load(std::memory_order_acquire)) {}
+            for (int r = 0; r < kRounds; ++r) {
+                const auto scope = world.acquire_worldgen_sample_scope();
+                world.ComputeHighWaterSeedColumn(got[static_cast<std::size_t>(t * kRounds + r)],
+                                                 IVec3(2, r - 3, -5),
+                                                 SHIELD_WorldSystem::WaterSeedSite::GenerationJob);
+            }
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& thread : threads)
+        thread.join();
+    for (const auto& column : got) {
+        ASSERT_TRUE(column.ready.load(std::memory_order_acquire));
+        EXPECT_EQ(column.terrain, expected.terrain);
+        EXPECT_EQ(column.rest, expected.rest);
+    }
+    const auto work = world.water_seed_work();
+    EXPECT_EQ(work.total_requested(), static_cast<std::uint64_t>(kThreads * kRounds));
+    EXPECT_EQ(work.total_computed() + work.total_cache_hits(), work.total_requested());
+    EXPECT_GE(work.total_computed(), 1u);
+    // Once the threads are done nothing contends: the column is served from the cache.
+    HighWaterSeedInputs again;
+    {
+        const auto scope = world.acquire_worldgen_sample_scope();
+        world.ComputeHighWaterSeedColumn(
+            again, IVec3(2, 7, -5), SHIELD_WorldSystem::WaterSeedSite::GenerationJob);
+    }
+    const auto after = world.water_seed_work();
+    EXPECT_EQ(after.total_computed(), work.total_computed());
+    EXPECT_EQ(after.total_cache_hits(), work.total_cache_hits() + 1u);
+    EXPECT_EQ(again.terrain, expected.terrain);
+    EXPECT_EQ(again.rest, expected.rest);
+}
+
+TEST(WaterSeedColumnCache, MemoryStaysWithinTheFixedBoundWhateverIsRequested) {
+    WaterSeedColumnCache cache;
+    EXPECT_EQ(cache.resident_bytes(), 0u);
+    HighWaterSeedInputs inputs;
+    inputs.terrain.fill(1.0f);
+    for (std::int32_t x = -100; x < 100; ++x) {
+        for (std::int32_t z = -100; z < 100; ++z)
+            cache.store(x, z, 5, inputs);
+    }
+    EXPECT_EQ(cache.resident_bytes(), WaterSeedColumnCache::kMaxResidentBytes);
+    EXPECT_EQ(WaterSeedColumnCache::kMaxPayloadBytes, 8u * 1024u * 1024u);
+    EXPECT_LT(WaterSeedColumnCache::kMaxResidentBytes, 8u * 1024u * 1024u + 512u * 1024u);
+    // A stale generation and the saturated sentinel never hit.
+    HighWaterSeedInputs out;
+    cache.store(0, 0, 5, inputs);
+    EXPECT_TRUE(cache.lookup(0, 0, 5, out));
+    EXPECT_FALSE(cache.lookup(0, 0, 6, out));
+    cache.store(0, 0, std::numeric_limits<std::uint64_t>::max(), inputs);
+    EXPECT_FALSE(cache.lookup(0, 0, std::numeric_limits<std::uint64_t>::max(), out));
+    cache.clear();
+    EXPECT_EQ(cache.resident_bytes(), 0u);
+    EXPECT_FALSE(cache.lookup(0, 0, 5, out));
 }
 
 TEST(WaterSeedInputs, ScalarQueriesKeepZMajorXMinorAndRestBeforeTerrainOrder) {
@@ -2743,6 +2901,54 @@ TEST(WaterSeedInputs, BootSurfaceAndGenerationJobsRespectPresetAndResolutionElig
     jobs.shutdown();
 }
 
+// Regional scheduling owns water in every shipped session, and its update returns before the
+// per-chunk initialization that is the only reader of a staged payload. A payload staged there
+// would cost about two thousand samples per column and stay on the chunk for nothing.
+TEST(WaterSeedInputs, RegionalSchedulingStagesNoPayloadAndDoesNoSeedWork) {
+    JobSystem jobs;
+    jobs.startup(2);
+    std::vector<std::string> staged_records;
+    for (const bool regional : {false, true}) {
+        auto params = SeedParams();
+        params.lakes_enabled = true;
+        SHIELD_WorldSystem world(&jobs, nullptr, params, 777);
+        WaterSystem water(&jobs, &world);
+        Systems::PhysicsSystem physics;
+        water.SetSimResolution(16);
+        water.SetRegionalScheduling(regional);
+        ASSERT_EQ(water.regional_scheduling(), regional);
+        world.SetWaterSystem(&water);
+        const std::vector<IVec3> coords{IVec3(10, 0, 10), IVec3(10, -1, 10), IVec3(-3, 0, 5)};
+        world.dispatch_generation_jobs(coords);
+        world.wait_for_streaming_jobs();
+        std::vector<std::string> records;
+        for (const auto& position : coords) {
+            const auto chunk = world.find_streamed_chunk(position);
+            ASSERT_TRUE(chunk);
+            records.push_back(Persistence::SerializeChunkRecordPayloadJson(*chunk));
+        }
+        if (regional) {
+            EXPECT_EQ(records, staged_records);
+        } else {
+            staged_records = std::move(records);
+        }
+        ASSERT_TRUE(world.EnsureSurfaceReadyNear(Vec3(-48.0f, 0.0f, -32.0f), &physics, 0, 0));
+        for (const auto& chunk : world.snapshot_streamed_chunks()) {
+            ASSERT_TRUE(chunk);
+            EXPECT_EQ(chunk->water_seed_inputs() != nullptr, !regional);
+        }
+        const auto work = world.water_seed_work();
+        if (regional) {
+            EXPECT_EQ(work.total_requested(), 0u);
+            EXPECT_EQ(work.total_computed(), 0u);
+            EXPECT_EQ(work.height_samples(), 0u);
+        } else {
+            EXPECT_GT(work.total_requested(), 0u);
+        }
+    }
+    jobs.shutdown();
+}
+
 TEST(WaterSeedInputs, AdoptionDropsInputsFromTheProducingWorld) {
     SeedFixture source;
     auto chunk = source.chunks().begin()->second;
@@ -3576,8 +3782,21 @@ TEST(WaterSeedInputs, GeneratedRiverDepthIsNonnegativeAndBoundedByCarvedBank) {
     params.height_offset = 200.0f;
     params.lakes_enabled = true;
     params.lake_threshold = -2.0f;
+    // A lake stands below the lowest ground on its shore, here a river bed. On level ground that
+    // is the bank offset alone.
+    SHIELD_WorldSystem river_lake(nullptr, nullptr, params, 777);
+    EXPECT_LT(river_lake.WaterLevelAt(0.5f, 0.5f), params.height_offset - params.lake_bank_offset);
+    EXPECT_GT(river_lake.WaterLevelAt(0.5f, 0.5f), SEA_LEVEL);
+    params.rivers_enabled = false;
     SHIELD_WorldSystem lake(nullptr, nullptr, params, 777);
-    EXPECT_EQ(lake.WaterLevelAt(0.5f, 0.5f), params.height_offset - params.lake_bank_offset);
+    int wet = 0;
+    for (float z = 0.5f; z < 1024.0f; z += 32.0f)
+        for (float x = 0.5f; x < 1024.0f; x += 32.0f)
+            if (const float level = lake.WaterLevelAt(x, z); level > SEA_LEVEL) {
+                ++wet;
+                EXPECT_EQ(level, params.height_offset - params.lake_bank_offset);
+            }
+    EXPECT_GT(wet, 0);
 }
 
 TEST(WaterSeedInputs, CanonicalSeedBatchMatchesScalarDepthBitsWithRiversAndHydro) {

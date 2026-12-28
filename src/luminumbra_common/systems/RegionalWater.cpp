@@ -5,9 +5,13 @@
 #include "../persistence/WorldSaveService.h"
 #include "../world/Chunk.h"
 #include "SHIELD_WorldSystem.h"
+#include "WeatherSystem.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cfenv>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -715,7 +719,7 @@ void CaptureWater(const Chunk& original, Chunk& copy) {
     copy.water_mesh_invalidation_version = original.water_mesh_invalidation_version;
 }
 
-void PublishWater(Chunk& destination, Chunk& staged, bool changed) noexcept {
+void PublishWater(Chunk& destination, Chunk& staged, bool changed, bool geometry_changed) noexcept {
     destination.water_depth_mm.swap(staged.water_depth_mm);
     destination.water_bed_mm.swap(staged.water_bed_mm);
     destination.water_edge_flux.swap(staged.water_edge_flux);
@@ -734,6 +738,9 @@ void PublishWater(Chunk& destination, Chunk& staged, bool changed) noexcept {
     destination.water_mesh_invalidation_version = staged.water_mesh_invalidation_version;
     if (changed) {
         destination.publish_water_state();
+    }
+    if (geometry_changed) {
+        destination.bump_water_geometry_revision();
     }
 }
 
@@ -938,6 +945,198 @@ WaterKernels::Result Transaction::StepInterior(ChunkID id,
         entry.mesh_invalidated = entry.mesh_invalidated || result.water_mesh_invalidated;
         entry.interior_stepped = true;
         return result;
+    } catch (...) {
+        Rollback();
+        throw;
+    }
+}
+
+namespace {
+std::size_t InteriorWorkers(JobSystem* jobs,
+                            std::size_t chunks,
+                            std::size_t cells_per_chunk,
+                            const WaterKernels::InteriorInputs& inputs) {
+    // Count funded interior cells only. Allow one lane per two 16x16 grids (eight
+    // 8x8 grids), including the simulation thread. Never split a single grid.
+    constexpr std::size_t cells_per_lane = 512;
+    const auto lanes = std::min(chunks, chunks * cells_per_chunk / cells_per_lane);
+    if (!jobs || lanes < 2 || JobSystem::is_worker_thread() ||
+        (inputs.weather_rain && inputs.weather_scale_mm > 0 &&
+         !inputs.weather_rain->CanSamplePrecipitationInParallel())) {
+        return 0;
+    }
+    const auto stats = jobs->get_runtime_stats();
+    // A busy pool can leave helpers queued after the owner finishes a tick.
+    // Bound the backlog even when all workers are occupied for many ticks.
+    if (!stats.accepting_jobs || stats.high_priority_queue_depth >= stats.worker_count) {
+        return 0;
+    }
+    return std::min(lanes - 1, stats.worker_count - stats.high_priority_queue_depth);
+}
+
+struct InteriorSlot {
+    Chunk* grid = nullptr;
+    WaterKernels::Result result;
+    std::exception_ptr error;
+    bool on_worker = false;
+};
+
+// The owner holds live save ownership, so waiting for queued jobs could deadlock.
+// Only a successful claim permits access to the borrowed slots, grids and samplers.
+// Late helpers only touch the batch itself once every slot is complete.
+struct InteriorBatch {
+    InteriorBatch(std::span<InteriorSlot> work,
+                  SHIELD_WorldSystem& world,
+                  const WaterKernels::InteriorInputs& parameters)
+        : slots(work)
+        , shield(&world)
+        , inputs(parameters)
+        , remaining(work.size()) {}
+
+    const std::span<InteriorSlot> slots;
+    SHIELD_WorldSystem* const shield;
+    const WaterKernels::InteriorInputs inputs;
+    std::fenv_t owner_environment{};
+    std::atomic<std::size_t> next{0};
+    std::atomic<std::size_t> remaining;
+
+    void Drain(bool worker) noexcept {
+        std::size_t finished = 0;
+        for (;;) {
+            const auto index = next.fetch_add(1, std::memory_order_relaxed);
+            if (index >= slots.size()) {
+                break;
+            }
+            auto& slot = slots[index];
+            try {
+                auto& grid = *slot.grid;
+                if (worker && !inputs.finite_hydrology &&
+                    grid.water_src_mm.size() != grid.water_depth_mm.size()) {
+                    // Only a missing river mask samples world generation.
+                    const auto scope = shield->acquire_worldgen_sample_scope();
+                    slot.result = WaterKernels::StepStagedInterior(grid, *shield, inputs);
+                } else {
+                    slot.result = WaterKernels::StepStagedInterior(grid, *shield, inputs);
+                }
+                slot.on_worker = worker;
+            } catch (...) {
+                slot.error = std::current_exception();
+            }
+            ++finished;
+        }
+        if (finished != 0 && remaining.fetch_sub(finished, std::memory_order_acq_rel) == finished) {
+            remaining.notify_one();
+        }
+    }
+
+    void DrainWorker() noexcept {
+        // A different rounding mode can change even a persisted 1 mm delta.
+        // Claim nothing unless we can save and switch environments.
+        if (next.load(std::memory_order_relaxed) >= slots.size()) {
+            return;
+        }
+        std::fenv_t previous{};
+        if (std::fegetenv(&previous) != 0) {
+            return;
+        }
+        if (std::fesetenv(&owner_environment) == 0) {
+            Drain(true);
+        }
+        std::fesetenv(&previous);
+    }
+
+    void Complete() noexcept {
+        Drain(false);
+        auto pending = remaining.load(std::memory_order_acquire);
+        while (pending != 0) {
+            remaining.wait(pending, std::memory_order_acquire);
+            pending = remaining.load(std::memory_order_acquire);
+        }
+    }
+};
+
+void RunInteriors(JobSystem& jobs,
+                  std::size_t workers,
+                  std::span<InteriorSlot> slots,
+                  SHIELD_WorldSystem& shield,
+                  const WaterKernels::InteriorInputs& inputs) {
+    const auto batch = std::make_shared<InteriorBatch>(slots, shield, inputs);
+    if (std::fegetenv(&batch->owner_environment) != 0) {
+        batch->Complete();
+        return;
+    }
+    std::vector<Job> tasks(workers, [batch] { batch->DrainWorker(); });
+    try {
+        jobs.dispatch_many(std::move(tasks), JobPriority::High);
+    } catch (...) {
+        // Queue growth can fail after admitting a prefix. Fence those claims
+        // before rollback releases the private grids.
+        batch->Complete();
+        throw;
+    }
+    batch->Complete();
+}
+} // namespace
+
+Transaction::InteriorTotals Transaction::StepInteriors(std::span<const ChunkID> ids,
+                                                       SHIELD_WorldSystem& shield,
+                                                       const WaterKernels::InteriorInputs& inputs,
+                                                       JobSystem* jobs) {
+    try {
+        if (!pending() || ids.size() > m_entries.size() || inputs.rain_mm < 0 ||
+            inputs.evap_mm < 0 || inputs.weather_scale_mm < 0) {
+            Refuse();
+        }
+        InteriorTotals totals;
+        if (ids.empty()) {
+            return totals;
+        }
+        const auto cells = Grid(ids.front()).water_depth_mm.size();
+        const auto workers = InteriorWorkers(jobs, ids.size(), cells, inputs);
+        std::vector<InteriorSlot> slots;
+        if (workers != 0) {
+            slots.resize(ids.size());
+        }
+        const auto accept = [&](ChunkID id, Entry& entry, const WaterKernels::Result& result) {
+            Account(result, *entry.grid);
+            // Spring targets use the pre-injection baseline after all seams. Other
+            // interiors advance cadence now, before any face can wake an endpoint.
+            const bool defer = m_source_activity && Activity(entry).cells_captured() != 0;
+            if (result.mesh_cadence_due && !defer &&
+                WaterKernels::AdvanceWaterMeshCadence(*entry.grid)) {
+                entry.mesh_invalidated = true;
+            }
+            entry.interior_stepped = true;
+            FinishInterior(id);
+            totals.source_mm += result.source_mm;
+            totals.sink_mm += result.sink_mm;
+        };
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            auto& entry = FindEntry(ids[i]);
+            if ((i != 0 && ids[i - 1] >= ids[i]) || entry.grid->water_depth_mm.size() != cells) {
+                Refuse();
+            }
+            if (workers == 0) {
+                const auto result = WaterKernels::StepStagedInterior(*entry.grid, shield, inputs);
+                accept(ids[i], entry, result);
+            } else {
+                slots[i].grid = entry.grid.get();
+            }
+        }
+        if (workers != 0) {
+            RunInteriors(*jobs, workers, slots, shield, inputs);
+            for (const auto& slot : slots) {
+                if (slot.error) {
+                    std::rethrow_exception(slot.error);
+                }
+                const auto id = slot.grid->get_id();
+                accept(id, FindEntry(id), slot.result);
+                if (slot.on_worker) {
+                    totals.worker_cells += slot.result.cells_visited;
+                }
+            }
+        }
+        return totals;
     } catch (...) {
         Rollback();
         throw;
@@ -1171,6 +1370,7 @@ void Transaction::Publish(SHIELD_WorldSystem* shield,
             ValidateStageGrid(*entry.grid);
             volume = AddVolume(volume, Volume(*entry.grid));
             entry.changed = !entry.live->same_water_state(*entry.grid);
+            entry.geometry_changed = !entry.live->same_water_geometry(*entry.grid);
         }
         if (volume != m_expectedVolume) {
             Refuse();
@@ -1206,7 +1406,7 @@ void Transaction::Publish(SHIELD_WorldSystem* shield,
         // Owner-thread access keeps the prepared additions private until this
         // nonthrowing tail publishes water. Allocation failure removes only new IDs.
         for (auto& entry : m_entries) {
-            PublishWater(*entry.live, *entry.grid, entry.changed);
+            PublishWater(*entry.live, *entry.grid, entry.changed, entry.geometry_changed);
         }
         m_ledger->commit_water_patch(m_patches, m_debts);
         if (shield && authority) {
@@ -1476,9 +1676,7 @@ void WaterSystem::ExecuteRegionalPlan(const RegionalWater::Plan& plan,
     result.residents_visited = plan.residents_visited;
     result.participants_visited = stage.participants_visited();
     result.visits = plan.interiors;
-    for (const auto& chunk : participants) {
-        result.volume_before_qmm += RegionalWater::Volume(*chunk);
-    }
+    result.volume_before_qmm = stage.expected_volume_qmm();
     const auto resolution = static_cast<std::uint64_t>(m_sim_resolution);
     const auto cells = resolution * resolution;
     std::map<world::RegionKey, world::RegionWork> contributions;
@@ -1493,9 +1691,9 @@ void WaterSystem::ExecuteRegionalPlan(const RegionalWater::Plan& plan,
     const auto area = static_cast<std::int64_t>(4 * CHUNK_SIZE_X * CHUNK_SIZE_Z) /
                       static_cast<std::int64_t>(cells);
     for (const auto id : plan.interiors) {
-        const auto before = RegionalWater::Volume(*stage.staged(id));
+        const auto before = stage.expected_volume_qmm();
         stage.PrepareGrid(id, *m_shield_system, m_sim_resolution);
-        result.preparation_volume_qmm += RegionalWater::Volume(*stage.staged(id)) - before;
+        result.preparation_volume_qmm += stage.expected_volume_qmm() - before;
         auto source = std::lower_bound(
             plan.sources.begin(), plan.sources.end(), id, [](const auto& input, ChunkID key) {
                 return input.target < key;
@@ -1504,28 +1702,26 @@ void WaterSystem::ExecuteRegionalPlan(const RegionalWater::Plan& plan,
             stage.Inject(*source);
             injected += source->millimetres;
         }
-        const auto kernel = stage.StepInterior(id,
-                                               *m_shield_system,
-                                               {.finite_hydrology = m_finite_hydrology,
-                                                .rain_mm = m_rain_mm_per_tick,
-                                                .evap_mm = m_evap_mm_per_tick,
-                                                .weather_rain = m_weather_rain,
-                                                .weather_scale_mm = m_weather_rain_scale_mm});
-        result.source_mm += kernel.source_mm;
-        result.sink_mm += kernel.sink_mm;
-        stage.FinishInterior(id);
         contribute(id, cells);
     }
-    result.source_mm += injected;
+    const WaterKernels::InteriorInputs inputs{.finite_hydrology = m_finite_hydrology,
+                                              .rain_mm = m_rain_mm_per_tick,
+                                              .evap_mm = m_evap_mm_per_tick,
+                                              .weather_rain = m_weather_rain,
+                                              .weather_scale_mm = m_weather_rain_scale_mm};
+    const auto interiors =
+        stage.StepInteriors(plan.interiors, *m_shield_system, inputs, m_job_system);
+    result.source_mm = interiors.source_mm + injected;
+    result.sink_mm = interiors.sink_mm;
+    // Shared faces consume post-interior depths. A corner can be updated by
+    // multiple faces, so preserve the plan's order across and within regions.
     int wet_pairs = 0;
     for (const auto& face : plan.faces) {
         wet_pairs += stage.StepFace(face.positive, face.other, face.is_x).wet_pairs;
         contribute(face.positive, resolution);
         contribute(face.other, resolution);
     }
-    for (const auto& chunk : participants) {
-        result.volume_after_qmm += RegionalWater::Volume(*stage.staged(chunk->get_id()));
-    }
+    result.volume_after_qmm = stage.expected_volume_qmm();
     result.source_volume_qmm = result.source_mm * area;
     result.sink_volume_qmm = result.sink_mm * area;
     if (result.volume_before_qmm + result.preparation_volume_qmm + result.source_volume_qmm !=
@@ -1563,6 +1759,7 @@ void WaterSystem::ExecuteRegionalPlan(const RegionalWater::Plan& plan,
     }
     m_dbg_cells_simmed = static_cast<std::size_t>(result.water_cells);
     m_cells_stepped_last_update = static_cast<std::size_t>(result.water_cells);
+    m_regional_worker_cells = interiors.worker_cells;
     std::swap(m_regional_work, result);
     m_last_regional_tick = tick;
 }

@@ -1,0 +1,76 @@
+{
+  "version": 2,
+  "id": "animal",
+  "extends": "base",
+  "focus": "Check anatomy, gait, hearing, sight, responses and contact across terrain.",
+  "steps": [
+    {
+      "id": "motion",
+      "check": "Observe joints, foot contacts, collision and gait transitions."
+    },
+    {
+      "id": "first_use",
+      "check": "Observe first encounter, readable signals and approach distance."
+    },
+    {
+      "id": "controller",
+      "skip": "Autonomous movement."
+    },
+    {
+      "id": "hands",
+      "skip": "No held pose for a free animal."
+    },
+    {
+      "id": "wear",
+      "check": "Show condition, injury, recovery and their audible cues."
+    },
+    {
+      "id": "sketches",
+      "skip": "A creature keeps the look the owner already accepted, so no new directions are drawn."
+    },
+    {
+      "id": "blockout",
+      "skip": "The creature is judged by its parts and by the finished whole."
+    },
+    {
+      "id": "standin",
+      "skip": "The creature is first seen in the world as a finished model."
+    },
+    {
+      "id": "surfaces",
+      "skip": "The part model carries its own surface layers."
+    },
+    {
+      "id": "bake",
+      "skip": "There is no high and low model pair to bake."
+    },
+    {
+      "id": "rig",
+      "skip": "The creature skeleton is made inside the part models for this kind."
+    },
+    {
+      "id": "simulate",
+      "skip": "Nothing about the creature needs cloth, rope, fluid, fire or breaking."
+    },
+    {
+      "id": "light",
+      "skip": "The creature is judged under the game's default light."
+    },
+    {
+      "id": "lod",
+      "skip": "Distance levels come from the shared creature rules."
+    },
+    {
+      "id": "export",
+      "skip": "The game reads the creature from its shared data."
+    },
+    {
+      "id": "wire",
+      "skip": "The creature events are linked in the shared behaviour data."
+    },
+    {
+      "id": "playtest",
+      "skip": "The creature is seen in the first use check."
+    }
+  ]
+}

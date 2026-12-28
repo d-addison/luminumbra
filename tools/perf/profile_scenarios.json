@@ -1,0 +1,102 @@
+{
+  "schema": 1,
+  "comment": "Scenarios are data. A scenario names the binary kind it needs and a list of processes; `{name}` placeholders are filled from `params` (override with --param name=value) and from the run: {root} the process's own server root, {port} a free TCP port shared by the whole scenario, {seed}, {artifact} the process's JSON output, {source} the repository root. See docs/profiling.md.",
+  "defaults": {"frequency_hz": 499, "timeout_s": 240},
+  "scenarios": {
+    "session-host-alone": {
+      "description": "A session host with its own avatar and nobody joining: the steady cost of hosting.",
+      "binary": "server",
+      "params": {"seed": 1337, "ticks": 900},
+      "work": {"ticks": "ticks"},
+      "processes": [
+        {"name": "host", "profile": true,
+         "args": ["--root", "{root}", "--no-audio", "--seed", "{seed}", "--session", "--net-host",
+                  "--port", "{port}", "--avatars", "1", "--clients", "1", "--ticks", "{ticks}",
+                  "--artifact", "{artifact}"]}
+      ]
+    },
+    "session-host-planted": {
+      "description": "The session host of session-host-alone with the deterministic plant roster present, so every tick has plant work to do: the steady cost of hosting plants.",
+      "binary": "server",
+      "params": {"seed": 1337, "ticks": 900},
+      "work": {"ticks": "ticks", "plant_hash": "plant_hash"},
+      "processes": [
+        {"name": "host", "profile": true,
+         "args": ["--root", "{root}", "--no-audio", "--seed", "{seed}", "--session", "--net-host",
+                  "--port", "{port}", "--avatars", "1", "--clients", "1", "--planted-roster",
+                  "--ticks", "{ticks}", "--artifact", "{artifact}"]}
+      ]
+    },
+    "session-host-join": {
+      "description": "A session host plus one joining player: the cost of hosting while a player joins, plays and leaves.",
+      "binary": "server",
+      "params": {"seed": 1337, "ticks": 12000, "guest_ticks": 450},
+      "work": {"ticks": "ticks"},
+      "processes": [
+        {"name": "host", "profile": true,
+         "args": ["--root", "{root}", "--no-audio", "--seed", "{seed}", "--session", "--net-host",
+                  "--port", "{port}", "--avatars", "1", "--clients", "1", "--session-until-empty",
+                  "--ticks", "{ticks}", "--artifact", "{artifact}"]},
+        {"name": "guest", "profile": true,
+         "args": ["--root", "{root}", "--no-audio", "--seed", "{seed}", "--session", "--net-join",
+                  "--host", "127.0.0.1", "--port", "{port}", "--ticks", "{guest_ticks}",
+                  "--artifact", "{artifact}"]}
+      ]
+    },
+    "headless-world": {
+      "description": "The headless smoke world: generation, meshing, streaming and fixed ticks with no network.",
+      "binary": "server",
+      "params": {"seed": 1337, "ticks": 300, "radius": 3},
+      "work": {"ticks": "ticks"},
+      "processes": [
+        {"name": "world", "profile": true,
+         "args": ["--root", "{root}", "--no-audio", "--smoke", "--preset", "default", "--seed", "{seed}",
+                  "--ticks", "{ticks}", "--autosave-ticks", "{ticks}", "--radius", "{radius}",
+                  "--collision-radius", "{radius}", "--artifact", "{artifact}"]}
+      ]
+    },
+    "selftest-planted": {
+      "description": "Self-test program with a planted slow function and a planted periodic hitch.",
+      "binary": "planted",
+      "params": {"seed": 0, "steps": 300, "slowdown": 0},
+      "work": {"steps": "steps", "work_units": "work_units"},
+      "processes": [
+        {"name": "planted", "profile": true, "needs_root": false,
+         "args": ["--steps", "{steps}", "--slowdown-percent", "{slowdown}", "--artifact", "{artifact}"]}
+      ]
+    }
+  },
+  "client_runs": {
+    "client-frames-fly": {
+      "description": "Fly at constant speed through a fresh default world for N seconds with continuous per-frame CPU buckets and per-pass GPU timers (the moving-hitch workload). Frames are as the player sees them: use for 'where do frames go and which are slow'.",
+      "params": {
+        "seconds": "60",
+        "preset": "default"
+      },
+      "args": ["--root", "{root}", "--hidden-window", "--no-audio", "--no-ui", "--auto-create-world", "--auto-enter-world", "--world-preset", "{preset}", "--readiness-timeout", "240", "--profile-fly", "{seconds}", "--frame-attribution-csv", "--gpu-pass-timing", "--save-root", "{out}\\saves"],
+      "collect": ["logs/frame-attribution.csv", "logs/pass-attribution.csv", "logs/gpu-pass-timing.json", "logs/gpu-pass-timing.csv", "logs/gpu-pass-timing-summary.csv"],
+      "read": "frames --logs {out}"
+    },
+    "client-frames-traversal": {
+      "description": "The committed fixed traversal script (one simulation tick per measured frame, so frame counts are exact and runs are comparable) with benchmark schema v3 per-frame rows.",
+      "params": {
+        "script": "tools\\perf\\fixtures\\surface-flight.traversal",
+        "capture": "1920x1080"
+      },
+      "args": ["--root", "{root}", "--hidden-window", "--no-audio", "--no-ui", "--no-menu-backdrop", "--render-benchmark", "{out}\\benchmark.json", "--render-benchmark-schema", "v3", "--capture-size", "{capture}", "--perf-profile", "quality", "--traversal", "{script}", "--render-benchmark-warmup", "60"],
+      "collect": [],
+      "read": "frames --benchmark {out}\\benchmark.json"
+    },
+    "client-frames-fixed-view": {
+      "description": "A fixed camera view for N measured frames (isolates render cost from streaming and movement); benchmark schema v3 per-frame rows.",
+      "params": {
+        "frames": "600",
+        "capture": "1920x1080",
+        "preset": "default"
+      },
+      "args": ["--root", "{root}", "--hidden-window", "--no-audio", "--no-ui", "--no-menu-backdrop", "--render-benchmark", "{out}\\benchmark.json", "--render-benchmark-schema", "v3", "--capture-size", "{capture}", "--perf-profile", "quality", "--world-preset", "{preset}", "--render-benchmark-warmup", "60", "--render-benchmark-frames", "{frames}", "--cam-pos", "8,80,8", "--cam-yaw", "0", "--cam-pitch", "-6"],
+      "collect": [],
+      "read": "frames --benchmark {out}\\benchmark.json"
+    }
+  }
+}

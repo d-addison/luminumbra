@@ -61,6 +61,16 @@ class UploadBudgetWiring(unittest.TestCase):
         cls.terrain = read(RENDERING / "rhi/gl/TerrainPool.cpp")
         cls.main = read(ROOT / "src/luminumbra_client/main_client.cpp")
 
+    def test_profile_flight_declares_its_own_gate_and_not_developer_mode(self):
+        # Without this a --profile-fly run keeps a standing camera and the moving-hitch gate
+        # still passes on its markers. The declaration is its own, so the player's free flight
+        # stays closed without --developer.
+        self.assertIn("DeclareProfileFlight(g_app.capture.profile_fly_seconds > 0.0)", self.main)
+        session = read(ROOT / "src/luminumbra_client/app/LocalBodySession.cpp")
+        self.assertIn("LocalProfileFlightPermitted()", session)
+        developer = re.search(r"DeclareDeveloperMode\(([^;]*)\);", self.main).group(1)
+        self.assertNotIn("profile", developer)
+
     def test_waterfall_survey_observes_baked_sites_and_actual_submissions(self):
         survey = read(RENDERING / "SceneSurvey.cpp")
         self.assertEqual(survey.count("DetectWaterfalls("), 0)
@@ -192,6 +202,19 @@ class UploadBudgetWiring(unittest.TestCase):
                       "entry_presentation_work.phases", accounting)
         self.assertIn("rb_scatter_ms += entry_presentation_work.scatter", accounting)
         self.assertIn("entry-split: total=", loop)
+        # A slow frame names its render step and the far land work from frame 1 on.
+        self.assertLess(loop.index("renderPipeline.take_frame_cpu_steps()"),
+                        loop.index("_wallMs > 12.0"))
+        self.assertIn("render-split: {}", loop)
+        self.assertIn("World presentation timeout: missing={} waited={:.1f}s frames={}", self.main)
+        # A height lookup can bake erosion, so the flight records positions only and looks
+        # the ground up after its last frame.
+        self.assertIn("g_app.profileFly.path.record(", loop)
+        flight = loop.index("g_app.profileFly.path.record(")
+        self.assertNotIn("GetTerrainHeightAt", loop[flight - 200:flight + 300])
+        self.assertLess(loop.index("PROFILEFLY end frames="),
+                        loop.index("g_app.profileFly.path.underground("))
+        self.assertLess(loop.index("far-prepare: tiles="), loop.index("far-session: generation="))
         self.assertIn("Entry readiness: stream_observations=", preload)
         self.assertIn("streaming.frames_observed", preload)
         self.assertIn("legacy_wanted=", preload)
@@ -199,22 +222,46 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("TEST(FrameAttribution, LoadingWorkSubtractsNestedCollectorsExactlyOnce)", native)
 
     def test_authored_uploads_preflight_before_submitting_and_publish_last(self):
-        source = read(RENDERING / "passes/StaticDrawPass.cpp")
+        source = compact(read(RENDERING / "passes/StaticDrawPass.cpp"))
         prepare = body(source, "std::size_t prepare(")
         self.assertIn("mesh_bytes + texture_bytes <= 512ull * 1024 * 1024", prepare)
         render = body(source, "StaticDrawStats StaticDrawPass::Render(")
-        self.assertIn("snapshot->draws.size() <= 65536", render)
+        self.assertIn("source->draws.size() <= 65536", prepare)
+        shadow = body(source, "StaticDrawStats StaticDrawPass::PrepareCasters(")
+        self.assertLess(shadow.index("impl.prepare("), shadow.index(".prepare_static_casters("))
         self.assertLess(render.index("impl.prepare("), render.index(".draw_static(batch)"))
         self.assertLess(render.index(".draw_static(batch)"), render.index("impl.previous = "))
+        store = read(RENDERING / "rhi/StaticStore.h")
+        upload = body(store, "void upload(Gpu gpu,")
+        for call in ("gpu.upload_mesh(", "gpu.upload_texture(", "gpu.upload_sampler("):
+            self.assertLess(upload.index("storage.plan("), upload.index(call))
+        self.assertIn("committed = true", body(store, "void commit()"))
         adapter = read(RENDERING / "rhi/gl/StaticDraw.cpp")
         encode = body(adapter, "bool Gl::draw_static(")
-        self.assertLess(encode.index("storage.prepare("), encode.index("GlState state("))
-        for upload in ("upload_mesh(", "upload_texture(", "upload_sampler("):
-            self.assertLess(encode.index(upload), encode.index("submit(batch,"))
-        self.assertLess(encode.index("submit(batch,"), encode.index("uploads.committed = true"))
+        caster = body(adapter, "void Gl::prepare_static_casters(")
+        for path in (encode, caster):
+            self.assertLess(path.index("uploads.prepare("), path.index("GlState state("))
+            self.assertLess(path.index("GlState state("), path.index("uploads.upload("))
+            self.assertLess(path.index("uploads.upload("), path.index("uploads.commit()"))
+        self.assertLess(encode.index("uploads.upload("), encode.index("submit(batch,"))
+        self.assertLess(encode.index("submit(batch,"), encode.index("uploads.commit()"))
         self.assertIn("AttributedGl::Submit(glDrawElements,", compact(body(adapter, "void submit(")))
         for manifest in ("src/luminumbra_client/sources.cmake", "tools/static_preview/CMakeLists.txt"):
             self.assertEqual(read(ROOT / manifest).count("/rendering/rhi/gl/StaticDraw.cpp"), 1)
+
+    def test_gl_caster_cutout_unit_binds_after_every_throwing_step_and_releases_on_exit(self):
+        source = read(RENDERING / "rhi/gl/StaticDraw.cpp")
+        draw = compact(body(source, "bool Gl::draw_static_casters("))
+        # The instance upload and layout creation may throw. Unit 4 is bound only after them.
+        self.assertNotIn("glBindTextureUnit(4, texture->second.name)", draw)
+        bind = draw.index("glBindTextureUnit(4, cutout_texture);")
+        for step in ("Static caster instance upload failed", "create_caster_layout("):
+            self.assertLess(draw.index(step), bind)
+        self.assertLess(bind, draw.index("glDrawElementsInstanced"))
+        # A guard object releases the unit on a throw, not only on the normal return.
+        self.assertIn("~CutoutUnit() { if (bound) { glBindSampler(4, 0); glBindTextureUnit(4, 0); } }",
+                      draw)
+        self.assertEqual(draw.count("glBindSampler(4, 0)"), 1)
 
     def test_terrain_stream_reuse_requires_completion_or_fresh_storage(self):
         draw = body(self.pipeline, "void RenderPipeline::draw_chunks_mdi(")
@@ -222,7 +269,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("TerrainStreamRing::kSlotCount> frames", self.terrain)
         self.assertIn("Rhi::TerrainStream m_mdi_stream;", self.header)
         ring = read(RENDERING / "TerrainStreamRing.h")
-        self.assertIn("kSubmissionsPerFrame = 5", ring)
+        self.assertIn("kSubmissionsPerFrame = 11", ring)
         self.assertIn("kFramesInFlight = 3", ring)
         self.assertIn("m_live[m_cursor] && !completion_signalled", ring)
         self.assertIn("m_mdi_stream.begin_frame();", body(self.pipeline, "void RenderPipeline::prepare_frame("))
@@ -263,7 +310,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn('"Terrain upload"', submit)
         self.assertIn("terrain_stream_diagnostics() const", self.header)
         regression = read(ROOT / "test/rendering/terrain_stream_ring_test.cpp")
-        self.assertIn("FiveSubmissionsAcrossDelayedFramesNeverOverlapLiveStorage", regression)
+        self.assertIn("EverySubmissionAcrossDelayedFramesNeverOverlapLiveStorage", regression)
         self.assertIn("ReplayRestoresSchedulingButNeverRollsBackLiveOwnership", regression)
         self.assertIn("rendering/terrain_stream_ring_test.cpp", read(ROOT / "test/CMakeLists.txt"))
 
@@ -288,6 +335,16 @@ class UploadBudgetWiring(unittest.TestCase):
                       "cmd.firstIndex != slice.index_offset", "cmd.baseVertex != slice.vertex_offset",
                       "cmd.baseInstance != i", "cmd.instanceCount != 1", "end != running"):
             self.assertLess(submit.index(guard), submit.index("glPushDebugGroup("))
+
+    def test_menu_backdrop_joins_the_far_ground_to_its_own_slice(self):
+        menu = compact(read(ROOT / "src/luminumbra_client/app/MenuScreens.cpp"))
+        anchored = ("const BackdropFarGround far_ground(renderPipeline); "
+                    "renderPipeline.render_frame(gameSession->GetRegistry(),")
+        self.assertEqual(menu.count("renderPipeline.render_frame("), 2)
+        self.assertEqual(menu.count(anchored), 2)
+        guard = menu[menu.index("class BackdropFarGround {"):menu.index("void RenderMenuScreens(")]
+        self.assertIn("Slice::far_inner_radius_m()", guard)
+        self.assertIn("~BackdropFarGround() { m_pipeline.clear_far_lod_preview_anchor(); }", guard)
 
     def test_waterfall_sheets_retire_excavated_crest_and_landing_before_unknown_water(self):
         source = read(RENDERING / "WaterfallDetect.cpp")
@@ -315,7 +372,8 @@ class UploadBudgetWiring(unittest.TestCase):
                         draw.index("if (live < 0.02f)"))
         update = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                               "void WaterfallPass::update_liveness("))
-        self.assertIn("Rendering::LiveWaterFactorAt(world, m_sheet_sites[i])", update)
+        self.assertIn("const auto& site = m_sheet_sites[i];", update)
+        self.assertIn("m_live_factors[i] = Rendering::LiveWaterFactorAt(world, m_sheet_sites[i]);", update)
         self.assertLess(draw.index("continue;"), draw.index("graphics().draw_waterfalls(draw)"))
 
     def test_waterfall_spray_reuses_prepared_site_liveness_before_particle_motion(self):
@@ -356,8 +414,15 @@ class UploadBudgetWiring(unittest.TestCase):
         rebind = compact(body(particles, "void ParticlePass::bind_waterfall_frame("))
         self.assertIn("emitter.waterfall_site = spray.index;", rebind)
         self.assertIn("emitter.spawn_scale = spray.live * intensity / emitter.baked_intensity;", rebind)
-        self.assertIn("particle.alive && retire[particle.emitter_index]", rebind)
-        self.assertIn("release_slot(slot);", rebind)
+        # One sweep of the ring however many sites retire, shared with the anchor path.
+        self.assertIn("retire_emitters_particles(retire);", rebind)
+        sweep = compact(body(particles, "void ParticlePass::retire_emitters_particles("))
+        self.assertIn("particle.alive && retire[particle.emitter_index]", sweep)
+        self.assertIn("release_slot(slot);", sweep)
+        anchors = compact(body(read(RENDERING / "passes/ParticleAnchors.cpp"),
+                               "void ParticlePass::bind_effect_anchors("))
+        self.assertIn("retire_emitters_particles(retire);", anchors)
+        self.assertNotIn("retire_emitter_particles(", anchors)
         self.assertNotIn("spawn_rate =", rebind)
 
     def test_waterfall_roar_consumes_live_selection_gain_and_repositions_on_handoff(self):
@@ -555,8 +620,10 @@ class UploadBudgetWiring(unittest.TestCase):
         prepare = body(self.pipeline, "void RenderPipeline::prepare_frame(")
         self.assertIn("if (chunk.has_terrain_mesh() && found != m_scene.chunks.end())", prepare)
         water = body(self.pipeline, "void RenderPipeline::execute_stage_opaque_snapshot(")
-        self.assertIn("for (const auto& chunk : renderable_chunk_snapshots)", water)
-        self.assertIn("m_frame_water_input.draw_items.push_back(", water)
+        self.assertIn("m_water_draw_preparation.prepare(renderable_chunk_snapshots,", water)
+        assembly = body(read(RENDERING / "DrawPreparation.h"), "void prepare(")
+        self.assertIn("for (const auto& chunk : chunks)", assembly)
+        self.assertIn("m_input.draw_items.push_back(", assembly)
 
     def test_water_only_dispatch_preserves_ready_without_terrain_work(self):
         world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
@@ -633,22 +700,48 @@ class UploadBudgetWiring(unittest.TestCase):
                           dispatch)
         self.assertIn("snapshot.water_depth_mm = water_source.water_depth_mm;", dispatch)
         self.assertIn("MeshingSnapshotBytes(*chunk, terrain_mesh_required, water_source)", dispatch)
-        mesher = compact(body(read(ROOT / "src/luminumbra_common/world/MarchingCubes.cpp"),
-                              "void GenerateWaterMesh("))
+        mesh = read(ROOT / "src/luminumbra_common/world/MarchingCubes.cpp")
+        mesher = compact(body(mesh, "void GenerateWaterMesh("))
+        mask = compact(body(mesh, "WaterSurface CaptureWaterSurface("))
         self.assertIn("chunk.water_mesh_inputs_captured ? chunk : "
                       "world_system.column_water_mesh_source(chunk)", mesher)
-        self.assertIn("const float surface = water_source.water_level_data[cell_index];", mesher)
         self.assertIn("HasCompleteWaterGrid(source, resolution)", mesher)
-        # Waterfall cascades mesh from a projected copy of the column source.
+        self.assertIn("HasCompleteWaterGrid(source, side)", mask)
+        self.assertIn("VisitWaterQuads(world_system, chunk, source, resolution, "
+                      "chunk.water_mesh_min_y, chunk.water_mesh_max_y, emit)", mesher)
+        self.assertIn("VisitWaterQuads(world, source, source, side, -infinity, infinity, capture)",
+                      mask)
+        shared = compact(body(mesh, "void VisitWaterQuads("))
+        self.assertIn("const float surface = water_source.water_level_data[cell_index];", shared)
         self.assertIn("WaterGridView water_source{source.water_level_data, "
-                      "source.water_depth_mm};", mesher)
-        self.assertEqual(mesher.count("SampleChunkWaterLevel(water_source,"), 4)
-        self.assertIn("water_source.water_depth_mm[", mesher)
-        self.assertNotIn("SampleChunkWaterLevel(chunk,", mesher)
+                      "source.water_depth_mm};", shared)
+        self.assertEqual(shared.count("SampleChunkWaterLevel(water_source,"), 4)
+        for helper in ("StandingWaterAt", "BankWaterAt", "ProjectWaterGrid", "LegacyWaterVisible",
+                       "ShorelineOffset", "BankCornerLevel"):
+            self.assertIn(helper + "(", shared)
+        self.assertIn("WaterSurface::indices", mesher)
+        self.assertIn("q[indices[i + 2]]", body(mesh, "float WaterSurface::at("))
+        self.assertIn("depth_mm = grid.water_depth_mm[index];", body(mesh, "StandingWaterAt("))
+        surface = read(RENDERING / "FoliageSurface.cpp")
+        self.assertIn("CaptureWaterSurface(world, *selected)", surface)
+        self.assertIn("selected->water_geometry_revision()", surface)
+        self.assertNotIn("selected->water_revision()", surface)
+        cache_update = compact(body(surface, "FoliageColumnCache::update("))
+        self.assertLess(cache_update.index("if (admit && !admit()) return visible;"),
+                        cache_update.index("TerrainColumn(world, chunk->get_coords())"))
+        self.assertLess(cache_update.index("if (!miss && admit && !admit()) return visible;"),
+                        cache_update.index("entry.water.apply(world, target, column);"))
+        self.assertIn("if (!need_water || need_water(column))", cache_update)
+        self.assertLess(cache_update.index("pending.push_back(&column);"),
+                        cache_update.index("last_complete = true;"))
+        self.assertRegex(compact(self.main),
+                         r"columns\.update\(\s*\*fol_ws, fol_ws->renderable_chunks_view\(\), "
+                         r"admit, need_water\)")
+        self.assertNotIn("SampleChunkWaterLevel(chunk,", shared)
 
     def test_column_owner_filter_partitions_boundaries_and_rejects_nonfinite_samples(self):
         mesher = body(read(ROOT / "src/luminumbra_common/world/MarchingCubes.cpp"),
-                      "void GenerateWaterMesh(")
+                      "void VisitWaterQuads(")
         predicate = re.search(r"if \((!std::isfinite\(surface\).*?)\) \{", mesher,
                               re.S).group(1)
         predicate = compact(predicate).replace("std::isfinite", "math.isfinite")
@@ -660,8 +753,6 @@ class UploadBudgetWiring(unittest.TestCase):
         guard = compact(body(cascade, "void project(")).split("{ return; }")[0]
         self.assertTrue(guard.startswith("if ("), guard)
         self.assertIn("!std::isfinite(level))", guard)
-        predicate = predicate.replace("chunk.water_mesh_min_y", "lower")
-        predicate = predicate.replace("chunk.water_mesh_max_y", "upper")
         predicate = predicate.replace("!", " not ").replace("||", " or ").strip()
         bounds = (-math.inf, -48.0, 16.0, math.inf)
         for surface in (-1000.0, -48.001, -48.0, 0.0, 15.999, 16.0, 17.0, 1000.0,
@@ -736,7 +827,7 @@ class UploadBudgetWiring(unittest.TestCase):
 
     def test_initial_water_presentation_initializes_the_band_before_ring_capture(self):
         world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
-        prepare = compact(body(world, "bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear("))
+        prepare = compact(body(world, "Core::Steps SHIELD_WorldSystem::PresentInitialWaterNear("))
         self.assertIn("if (initialize_capture_water)", prepare)
         initialize = body(prepare, "if (initialize_capture_water)")
         self.assertIn("for (std::size_t index = 0; index < count; ++index)", initialize)
@@ -889,10 +980,28 @@ class UploadBudgetWiring(unittest.TestCase):
                      "DirectWaterSelectionInvalidatesForDryAndInvalidGrids"):
             self.assertIn("TEST(AsyncWaterMeshing, " + name + ")", async_tests)
 
+    def test_only_the_loading_screen_gets_the_long_far_land_slice(self):
+        # Its 50 ms would be a visible hitch in play, where a pump gets 2 ms (#3004).
+        loading = "UploadPresentation::Loading"
+        preload = body(self.main, "auto wait_for_world_presentation =")
+        self.assertEqual(preload.count(loading), 1)
+        screens = ("main_client.cpp", "WorldgenPreview.cpp")  # the second draws the menu's card
+        for path in (ROOT / "src/luminumbra_client").rglob("*.cpp"):
+            passed = len(re.findall(re.escape(loading) + r"\s*\)", read(path)))
+            self.assertEqual(passed, int(path.name in screens), path)
+        pipeline = read(ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp")
+        self.assertIn("const bool loading = presentation == UploadPresentation::Loading;", pipeline)
+        self.assertEqual(len(re.findall(r"controller->Pump\(", pipeline)), 1)
+        self.assertIn("warmup, before_copy, loading);", pipeline)
+        loading_state = self.main.index("case GameState::WORLD_LOADING:")
+        play = self.main.index("case GameState::IN_GAME:")
+        self.assertIn("wait_for_world_presentation()", self.main[loading_state:play])
+        self.assertNotIn("wait_for_world_presentation", self.main[play:])
+
     def test_world_presentation_blocks_both_entry_paths_and_timelapse(self):
         preload = body(self.main, "auto wait_for_world_presentation =")
         self.assertNotIn("world->update(", preload)
-        self.assertIn("PrepareInitialWaterPresentationNear(", preload)
+        self.assertIn("PresentInitialWaterNear(", preload)
         self.assertNotIn("TickSimulation(", preload)
         self.assertIn("ObserveWorldPresentation(", preload)
         self.assertIn("return entry_presentation_gate.waiting();", preload)
@@ -909,7 +1018,10 @@ class UploadBudgetWiring(unittest.TestCase):
         bypass = body(self.main, "if (bypass_loading_ui)")
         self.assertNotIn("GameState::IN_GAME", bypass)
         self.assertNotIn("kTimelapseSettleFrames", self.main)
-        self.assertIn("const bool simulate_frame = !timelapse_waiting &&", compact(self.main))
+        # A held capture does not simulate, except while it waits for its first living animal.
+        self.assertIn("const bool timelapse_held = timelapse_waiting && !seeking_wildlife;",
+                      compact(self.main))
+        self.assertIn("const bool simulate_frame = !timelapse_held &&", compact(self.main))
         self.assertIn("scenario_drive = scenario_runner && !timelapse_waiting ?", compact(self.main))
         for hook in ("onPreRenderWorldSweep();", "onPostRenderCapture(deltaTime);"):
             self.assertRegex(compact(self.main), r"if \(scenario_runner && !timelapse_waiting\) \{ "
@@ -942,10 +1054,13 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("scenario_ready = false;", activation)
         self.assertIn("scenario_ready = false;", body(self.main, "auto finish_world_entry ="))
         preload = body(self.main, "auto wait_for_world_presentation =")
-        self.assertLess(preload.index("PrepareInitialWaterPresentationNear("),
+        self.assertLess(preload.index("PresentInitialWaterNear("),
                         preload.index("renderPipeline.render_frame("))
+        # Half-prepared land is never drawn: nothing between the unfinished part and the draw.
+        self.assertRegex(compact(preload), r"entry_water_prepared = prepared\.value_or\(false\); "
+                         r"// [^\n]*?if \(!prepared \|\| entry_water_prepared\) return true; \}")
         common = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
-        prepare = body(common, "bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(")
+        prepare = body(common, "Core::Steps SHIELD_WorldSystem::PresentInitialWaterNear(")
         self.assertNotIn("update_chunk_activation(", prepare)
         self.assertNotIn("TickSimulation(", prepare)
         self.assertIn("InitializeGeneratedWater(presentation)", prepare)
@@ -1021,10 +1136,13 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("timelapse_mode_preparation_failed", self.main)
         self.assertIn("timelapse_presentation_timeout", self.main)
         self.assertLess(self.main.index("PrepareInitialWaterPresentationNear(", reset), render)
-        water_start = self.main.index("PrepareInitialWaterPresentationNear(", reset)
-        water_call = self.main[water_start:self.main.index(";", water_start)]
-        self.assertIn("gameSession->GetMetadata().spawnPoint", water_call)
-        self.assertNotIn("g_camera->Position", water_call)
+        # The spawn band counts only while the camera stands in it; a camera elsewhere is
+        # judged by the water around itself.
+        prepare = compact(body(self.main, "const auto prepare_timelapse_water ="))
+        self.assertIn("const auto spawn = gameSession->GetMetadata().spawnPoint;", prepare)
+        self.assertLess(prepare.index("CameraInSpawnBand("), prepare.index("prepare_band(spawn)"))
+        self.assertLess(prepare.index("prepare_band(spawn)"),
+                        prepare.index("prepare_band(g_camera->Position)"))
         self.assertIn("timelapse_mode_prepared || !timelapse_presentation_gate.waiting()",
                       compact(self.main))
 
@@ -1615,7 +1733,7 @@ class UploadBudgetWiring(unittest.TestCase):
                         "kPackedMinY", "kPackedMaxY", "neighbour->has_terrain_authority()",
                         "neighbour->voxel_revision() != 0", "kFullSdfLattice", "kHeightmapCells"):
             self.assertIn(refusal, capture)
-        boot = body(world, "bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(")
+        boot = body(world, "Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(")
         self.assertLess(boot.index("chunk->near_terrain_snapshot.store({}"),
                         boot.index("chunk->mesh_version++"))
         boot_publish = body(boot, "for (const auto& built : chunks_to_build) {\n        const auto& chunk")
@@ -1943,7 +2061,7 @@ class UploadBudgetWiring(unittest.TestCase):
                          r"if \(before_copy\) before_copy\(\); const auto error = copy_published\(")
         self.assertLess(prepare.index("quiesce_streaming_jobs_for_save()"), prepare.index("->Pump("))
         pump = body(read(RENDERING / "FarWorldSessionController.cpp"),
-                    "FarWorldSessionController::Phase FarWorldSessionController::Pump(")
+                    "FarWorldSessionController::Pump(")
         self.assertRegex(compact(pump), r"pump_capture\(.*?, before_copy\)")
         waiting = body(pump, "else if (phase_ == Phase::Waiting)")
         self.assertIn("FarWorldHandoffTargetReady", waiting)
@@ -2020,7 +2138,10 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("state.host.prepare(state.host.context, stream_wait_requested)", prepare)
         self.assertIn("state.controller->Request(state.wanted)", prepare)
         self.assertIn("state.host.benchmark_warmup && state.host.benchmark_warmup()", prepare)
-        self.assertIn("state.controller->Pump(m_far_world_frame + 1, warmup,", prepare)
+        self.assertIn("state.controller->Pump(m_far_world_frame + 1, warmup, before_copy, "
+                      "loading);", prepare)
+        # Loading frames are cut short by time, benchmark warmup only by operations.
+        self.assertIn("const bool loading = presentation == UploadPresentation::Loading;", prepare)
         frame = body(self.pipeline, "void RenderPipeline::render_frame(")
         self.assertLess(frame.index("prepare_far_world_session(world_system, camera, presentation)"),
                         frame.index("select_frame_far_world("))
@@ -2090,8 +2211,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("if (!receipt_pending)", record)
         self.assertIn("receipt_pending = false;", record)
         for field in ("reads", "columns", "members", "compressed_bytes", "decoded_bytes",
-                      "source_ops", "planning_ops", "admission_ops", "height_samples",
-                      "density_samples", "water_samples", "source_frames",
+                      "source_ops", "planning_ops", "admission_ops", "admission_records",
+                      "height_samples", "density_samples", "water_samples", "source_frames",
                       "preparation_frames", "elapsed_ticks", "refusal", "source_error",
                       "capture_error"):
             self.assertIn(field + "={}", record)
@@ -2099,7 +2220,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertLess(refused.index("impl_->Record("), refused.index("impl_->plan.Cancel()"))
         cancel = body(controller, "void FarWorldSessionController::Cancel(")
         self.assertLess(cancel.index("impl_->Record("), cancel.index("impl_->plan.Cancel()"))
-        pump = body(controller, "FarWorldSessionController::Phase FarWorldSessionController::Pump(")
+        pump = body(controller, "FarWorldSessionController::Pump(")
         self.assertRegex(pump, r"if \(phase_ == Phase::Complete\)\s*state.Record\(")
         session = read(ROOT / "src/luminumbra_common/world/GameSession.cpp")
         boundary = body(session, "bool GameSession::PumpFarWorldAuthorityCapture(")
@@ -2148,7 +2269,10 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertNotIn("BindFixture(", preview)
 
     def test_save_fence_preserves_current_world_until_quit_save_succeeds(self):
-        quit_action = body(self.main, '} else if (act == "quit")')
+        callback = body(self.main, "WirePauseMenu(window, *g_uiManager, [&]")
+        visitor = body(callback, "if (gameSession.visiting())")
+        self.assertNotIn("SaveWorld()", visitor)
+        quit_action = body(callback, "} else {")
         save = quit_action.index("if (!gameSession->SaveWorld())")
         fence = "renderPipeline.wait_for_accepted_far_tile_writes();"
         self.assertIn(fence, quit_action[:save])
@@ -2290,19 +2414,104 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("EXPECT_EQ(state_.live, 0u);", driver)
 
     def test_shutdown_joins_entry_worker_before_first_destructive_drain(self):
-        shutdown = self.main.split('trace_shutdown("query_cleanup_started");', 1)[1]
-        cancel = shutdown.index("world_entry.cancel();")
-        advance = shutdown.index("world_entry.advance(run_entry_stage, drain_entry);")
-        first_swap = shutdown.index("renderPipeline.prepare_world_swap();")
+        masked = re.sub(
+            r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+            lambda match: " " * len(match.group()), self.main, flags=re.S,
+        )
+        loop_open = masked.index("{", masked.index("while (!glfwWindowShouldClose(window))"))
+        depth = 1
+        pos = loop_open + 1
+        while depth:
+            depth += (masked[pos] == "{") - (masked[pos] == "}")
+            pos += 1
+        post_loop = self.main[pos:]
+        prep_join_pos = post_loop.index("if (entry_preparation.busy())")
+        prep_join = body(post_loop, "if (entry_preparation.busy())")
+        self.assertIn("entry_save_allowed = false;", prep_join)
+        self.assertLess(prep_join.index("entry_stop.request_stop();"),
+                        prep_join.index("entry_preparation.finish();"))
+        # Ownership restoration precedes diagnostics, rollback, saving and teardown.
+        profile_diag = post_loop.index("PROFILEFLY end")
+        scenario_diag = post_loop.index("scenario_runner->onShutdown();")
+        cancel = post_loop.index("world_entry.cancel();")
+        advance = post_loop.index("world_entry.advance(run_entry_stage, drain_entry);")
+        first_swap = post_loop.index("renderPipeline.prepare_world_swap();")
+        save_guard = post_loop.index("if (entry_save_allowed)")
+        save_call = post_loop.index("SaveSessionOnExit(")
+        world_clear = post_loop.index("world_system->clear_world(")
+        teardown = post_loop.index("startup.teardown_client(")
+        self.assertLess(prep_join_pos, profile_diag)
+        self.assertLess(prep_join_pos, scenario_diag)
+        self.assertLess(prep_join_pos, cancel)
         self.assertLess(cancel, advance)
         self.assertLess(advance, first_swap)
-        self.assertLess(advance, shutdown.index("DrainBackgroundWorldScan(jobSystem);"))
-        self.assertLess(advance, shutdown.index("DrainWorldDressing("))
+        self.assertLess(advance, post_loop.index("DrainBackgroundWorldScan(jobSystem);"))
+        self.assertLess(advance, post_loop.index("DrainWorldDressing("))
+        self.assertLess(advance, save_guard)
+        self.assertLess(save_guard, save_call)
+        self.assertLess(save_call, world_clear)
+        self.assertLess(world_clear, teardown)
         drain = body(self.main, "auto drain_entry =")
+        self.assertLess(drain.index("entry_stop.request_stop();"),
+                        drain.index("entry_preparation.poll()"))
+        self.assertLess(drain.index("entry_preparation.poll()"),
+                        drain.index("jobSystem.wait(entry_cpu_job);"))
         self.assertLess(drain.index("jobSystem.wait(entry_cpu_job);"),
                         drain.index("prepare_world_entry();"))
         self.assertLess(drain.index("jobSystem.wait(entry_cpu_job);"),
                         drain.index("renderPipeline.cancel_waterfall_adoption();"))
+        self.assertLess(drain.index("world->clear_world("),
+                        drain.index("entry_artifacts.rollback()"))
+        native = read(ROOT / "test/client/world_entry_test.cpp")
+        self.assertIn(
+            "TEST(WorldEntry, ShutdownWhilePreparationPendingStopsRestoresOwnershipBeforeRollbackAndTeardown)",
+            native)
+
+    def test_background_preparation_preserves_held_item_preload_cache(self):
+        prep = read(ROOT / "src/luminumbra_client/world/WorldEntryPreparation.h")
+        present = compact(body(prep, "bool session_present() const"))
+        self.assertEqual(present, "return static_cast<bool>(m_active) || busy();")
+        preload_pos = self.main.index("heldDraws.Preload(readItemModels);")
+        clear_pos = self.main.index("heldDraws.Clear();", preload_pos)
+        section = self.main[preload_pos:clear_pos]
+        self.assertIn("else if (!entry_preparation.session_present())", section)
+        self.assertNotIn("else if (!gameSession)", section)
+        kit_test = read(ROOT / "test/client/kit_browser_test.cpp")
+        self.assertIn("TEST(KitBrowser, ItemPreloadSurvivesBackgroundWorldEntryPreparation)",
+                      kit_test)
+
+    def test_hydraulic_erosion_counts_actual_loop_iterations_and_pins_full_reference(self):
+        erosion = read(ROOT / "src/luminumbra_common/world/HydraulicErosion.cpp")
+        self.assertNotIn("thermal_side * thermal_side", erosion)
+        self.assertNotIn("hydraulic_side * hydraulic_side", erosion)
+        thermal = body(erosion, "for (int z = thermal; z < m - thermal; ++z)")
+        hydraulic = body(erosion, "for (int z = hydraulic; z < m - hydraulic; ++z)")
+        self.assertIn("++visits;", thermal)
+        self.assertIn("++visits;", hydraulic)
+        self.assertLess(hydraulic.index("++visits;"), hydraulic.index("continue;"))
+        native = read(ROOT / "test/common/HydraulicErosion_test.cpp")
+        self.assertIn("ReferenceFullSweepBakeHydraulicErosion(", native)
+        self.assertIn("TEST(HydraulicErosion, CroppedSweepsSaveWorkAndMatchFullSweepReferenceBitForBit)",
+                      native)
+        self.assertIn("common/HydraulicErosion_test.cpp", read(ROOT / "test/CMakeLists.txt"))
+
+    def test_render_smoke_loading_drain_uses_deterministic_upload_clock(self):
+        manage = compact(body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources("))
+        self.assertIn("if (m_upload_elapsed_clock) return m_upload_elapsed_clock();", manage)
+        peer = read(ROOT / "test/rendering/TerrainCullingTestPeer.h")
+        self.assertIn("static void SetUploadClock(", peer)
+        smoke = read(ROOT / "test/rendering/render_smoke_test.cpp")
+        reuse_test = body(smoke, "TEST(RenderSmokeTest, DrawPreparationMatchesRebuildThroughWorldAndResourceChanges)")
+        self.assertIn("TerrainCullingTestPeer::SetUploadClock(pipeline,", reuse_test)
+        self.assertLess(reuse_test.index("TerrainCullingTestPeer::SetUploadClock(pipeline,"),
+                        reuse_test.index("UploadPresentation::Loading"))
+        self.assertIn(
+            "TEST(RenderSmokeTest, LoadingUploadSettlementUsesDeterministicClockAndBoundsDelayedDrain)",
+            smoke)
+        refinement_test = read(ROOT / "test/rendering/NearTerrainRefinement_test.cpp")
+        yield_test = body(refinement_test,
+                          "TEST(NearTerrainUpload, LoadingLanesYieldAfterTheTimeBudgetAndResumeInOrder)")
+        self.assertIn("drain_terrain_uploads(", yield_test)
 
     def test_live_regeneration_retires_far_results_and_rebuilds_waterfalls(self):
         viewer = read(ROOT / "src/luminumbra_client/debug/WorldGenViewer.cpp")
@@ -2565,7 +2774,13 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertTrue(arguments[6].endswith("DiagnosticCapturePolicy::Complete"))
         self.assertEqual(arguments[7], "sky_publication")
         self.assertEqual(arguments[3], "settling_benchmark_uploads || "
-                         "settling_capture_uploads ? 0.0f : deltaTime")
+                         "settling_capture_uploads ? 0.0f : effect_step")
+        # The step is the frame time; only a falling-weather timelapse fixes it.
+        self.assertEqual(re.findall(r"effect_step = ([^;]*);", source),
+                         ["deltaTime", "settled_one ? 1.0f / 20.0f : 0.0f"])
+        self.assertLess(source.index("float effect_step = deltaTime;"),
+                        source.index("falling = g_app.capture.timelapse_falling; !falling.empty()"))
+        self.assertLess(source.index("!falling.empty()"), source.index("effect_step = settled_one"))
         self.assertEqual(arguments[5], "settling_benchmark_uploads || "
                          "settling_capture_uploads "
                          "? Luminumbra::Rendering::UploadPresentation::Settled "
@@ -2580,19 +2795,31 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("m_scene.upload_water_mesh(", body(self.pipeline, "void RenderPipeline::upload_water_mesh("))
         water = body(self.storage, "void SceneStorage::upload_water_mesh(")
         self.assertIn("WaterRenderData data;", water)
-        self.assertLess(water.index("if (!vertex_uploaded"), water.index("it->second = std::move(data);"))
+        self.assertIn("it->second = std::move(data);", body(water, "const auto publish = "))
+        self.assertEqual(water.count("publish();"), 2)
+        self.assertLess(water.index("if (!vertex_uploaded"), water.rindex("publish();"))
+        # Another device stages the same way.
+        other = body(water, "if (device) {")
+        refused = body(other, "if (!data.geometry")
+        self.assertIn("!device->write(data.geometry,", other)
+        self.assertIn("delete_water_slot(data);", refused)
+        self.assertIn("return;", refused)
+        self.assertLess(other.index("if (!data.geometry"), other.index("publish();"))
         self.assertIn("!vertex_uploaded || !index_uploaded || !attributes_valid", water)
         failure = body(water, "if (!vertex_uploaded")
         self.assertIn("delete_water_slot(data);", failure)
         self.assertIn("return;", failure)
-        self.assertLess(water.index("if (!vertex_uploaded"), water.index("water.try_emplace("))
+        self.assertEqual(water.count("water.try_emplace("), 1)
+        self.assertIn("water.try_emplace(", body(water, "const auto publish = "))
         recycle = body(self.storage, "void SceneStorage::recycle_water(")
         self.assertLess(recycle.index("Resources::renew_geometry(registry_, data.geometry)"),
                         recycle.index("free_water_.push_back("))
         refresh = body(read(RENDERING / "rhi/gl/Resources.h"), "static void renew_geometry(")
         self.assertIn("registry.m_imports->replace(handle, slot->object)", refresh)
         draw = body(self.pipeline, "void RenderPipeline::execute_stage_opaque_snapshot(")
-        self.assertIn("PresentedLadderWaterEligible(", draw)
+        self.assertIn("m_water_draw_preparation.prepare(renderable_chunk_snapshots,", draw)
+        assembly = body(read(RENDERING / "DrawPreparation.h"), "void prepare(")
+        self.assertIn("PresentedLadderWaterEligible(", assembly)
         self.assertIn("water_data.SetPresentedLadderWaterUpload(", self.pipeline)
         presentation = body(self.storage_header, "void SetPresentedLadderWaterUpload(")
         self.assertIn("SetLadderWaterUpload(upload, mesh_version, enabled)", presentation)
@@ -2785,7 +3012,7 @@ class UploadBudgetWiring(unittest.TestCase):
         pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
         allocation = body(pool, "u32 TerrainPool::allocate_with_reclaim(")
         self.assertLess(allocation.index("block_index == kInvalid)\n            return kInvalid"),
-                        allocation.index("std::memcpy("))
+                        allocation.index("m_storage->write("))
 
     def test_terrain_diagnostic_refusal_clears_before_batched_fallback(self):
         attributed = body(self.terrain, "void SubmitDiagnosticTerrainBucket(")
@@ -2850,15 +3077,20 @@ class UploadBudgetWiring(unittest.TestCase):
         for check in ("resident.index >= m_allocations.size()", "!alloc.live",
                       "resident.generation != alloc.geometry_generation",
                       "resident.geometry != m_blocks[alloc.block_index].geometry",
-                      "!m_storage->mappings.find(resident.geometry)"):
+                      "!m_storage->resident(resident.geometry)"):
             self.assertIn(check, resolve)
+        self.assertIn("return mappings.find(block) || PassResources::owner(block);",
+                      body(pool, "bool resident(GeometryHandle block)"))
         for name, mutation in (("update", "allocate_with_reclaim("), ("free", "alloc.live = false")):
             method = compact(body(pool, "TerrainPool::" + name + "("))
             self.assertLess(method.index("if (!resolve(resident))"), method.index(mutation))
         add = compact(body(pool, "u32 TerrainPool::add_block("))
         self.assertLess(add.index("!mapping->vertex_ptr || !mapping->index_ptr"),
                         add.index("m_storage->mappings.insert("))
-        self.assertLess(add.index("m_storage->mappings.insert("), add.index("m_blocks.push_back("))
+        self.assertLess(add.index("m_storage->mappings.insert("), add.rindex("return keep();"))
+        self.assertEqual(add.count("m_blocks.push_back("), 1)
+        self.assertIn("m_blocks.push_back(", body(add, "const auto keep = "))
+        self.assertIn("return block.geometry ? keep() : kInvalid;", add)
 
     def test_terrain_geometry_generation_covers_both_upload_paths_and_never_resets(self):
         pool = read(RENDERING / "rhi/gl/TerrainPool.cpp")
@@ -2875,9 +3107,9 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertIn("const u64 geometry_generation = next_geometry_generation();", upload)
             self.assertIn("if (geometry_generation == 0) { return kInvalid; }", upload)
             self.assertLess(upload.index("if (geometry_generation == 0)"),
-                            upload.index("std::memcpy("))
+                            upload.index("m_storage->write("))
             self.assertIn("alloc.geometry_generation = geometry_generation;", upload)
-            self.assertLess(upload.rindex("std::memcpy("),
+            self.assertLess(upload.rindex("m_storage->write("),
                             upload.index("alloc.geometry_generation = geometry_generation;"))
         for signature in ("void TerrainPool::free(", "void TerrainPool::clear()",
                           "void TerrainPool::destroy()"):
@@ -3090,16 +3322,23 @@ class UploadBudgetWiring(unittest.TestCase):
         for decision in ("fits(alloc.vertex_offset,", "fits(alloc.index_offset,",
                          "!complete_for_reuse(m_storage->reuse[alloc.block_index], block.submitted)"):
             self.assertIn(decision, reuse)
-            self.assertLess(reuse.index(decision), reuse.index("std::memcpy("))
+            self.assertLess(reuse.index(decision), reuse.index("m_storage->write("))
         self.assertIn("block.vertex_capacity) || !fits(alloc.index_offset,", reuse)
         self.assertIn("block.index_capacity) || !complete_for_reuse(m_storage->reuse[alloc.block_index], block.submitted)", reuse)
-        self.assertEqual(reuse.count("std::memcpy("), 2)
+        self.assertEqual(reuse.count("m_storage->write("), 1)
+        # The mapped stores have nothing fallible between them.
+        mapped = compact(body(body(pool, "bool write(GeometryHandle block,"),
+                              "if (const auto* mapping = mappings.find(block))"))
+        self.assertEqual(mapped.count("std::memcpy("), 2)
+        self.assertTrue(mapped.endswith("return true;"), mapped)
+        self.assertNotRegex(mapped, r"\bgl[A-Z]|\bif\b|return false")
         for mutation in ("alloc.vertex_slot =", "alloc.index_slot =", "alloc.vertex_count =",
                          "alloc.index_count =", "block.vertex_high_water +=",
                          "block.index_high_water +="):
-            self.assertLess(reuse.rindex("std::memcpy("), reuse.index(mutation))
-        # No fallible operation is allowed between the first write and publication.
-        commit = reuse[reuse.index("std::memcpy("):]
+            self.assertLess(reuse.index("m_storage->write("), reuse.index(mutation))
+        # A refused write changes no record. After it nothing may fail before publication.
+        written, commit = reuse[reuse.index("m_storage->write("):].split("return kInvalid;", 1)
+        self.assertNotIn(";", written)
         self.assertNotRegex(commit, r"\bgl[A-Z]|return kInvalid|allocate\(|push_back|emplace_back")
         self.assertIn("alloc.vertex_count = vertex_count;", commit)
         self.assertIn("alloc.index_count = index_count;", commit)
@@ -3469,6 +3708,7 @@ class UploadBudgetWiring(unittest.TestCase):
     def test_parity_captures_refuse_frame_errors_before_allocations_can_consume_them(self):
         adapter = read(RENDERING / "rhi/gl/ParityTargets.cpp")
         self.assertEqual(compact(body(adapter, "bool ParityTargets::clean(")),
+                         "if (without_opengl()) return current_device().loss().empty(); "
                          "return glGetError() == GL_NO_ERROR;")
         allocation = body(adapter, "TargetHandle ParityTargets::create_rgba(")
         self.assertLess(allocation.index("!clean()"), allocation.index("resources_.create_texture("))
@@ -3678,9 +3918,16 @@ class SkyLutContinuity(unittest.TestCase):
     def test_lever_sweep_keeps_the_water_pass_live_with_a_fixed_dry_input(self):
         pipeline = read(RENDERING / "RenderPipeline.cpp")
         snapshot = compact(body(pipeline, "void RenderPipeline::execute_stage_opaque_snapshot("))
-        self.assertIn("m_frame_water_input.draw_items.clear(); if (!PerfLeverProbe::current && "
-                      "m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)) {",
+        self.assertIn("bool dry_water = true;", read(RENDERING / "PerfLeverProbe.h"))
+        self.assertIn(".enabled = (!PerfLeverProbe::current || !PerfLeverProbe::current->dry_water) "
+                      "&& m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)",
                       snapshot)
+        self.assertIn("m_water_draw_preparation.prepare(renderable_chunk_snapshots, m_scene, "
+                      "inputs,", snapshot)
+        builder = read(RENDERING / "DrawPreparation.h")
+        self.assertIn("m_input.draw_items.clear();", body(builder, "void reset("))
+        self.assertIn("reset(); if (inputs.enabled) { for (const auto& chunk : chunks)",
+                      compact(body(builder, "void prepare(")))
         water = compact(body(pipeline, "void RenderPipeline::execute_stage_water("))
         self.assertIn("m_water_pass->execute(", water)
         self.assertNotIn("PerfLeverProbe::current", water)
@@ -3744,8 +3991,10 @@ class SkyLutContinuity(unittest.TestCase):
         self.assertNotIn("Rhi::read_", draw)
         backend = read(RENDERING / "rhi/gl/ReadPixels.cpp")
         self.assertEqual(compact(body(backend, "void clear_capture_frame(")),
+                         "if (auto* client = ClientBackend::current()) return client->clear({}); "
                          "glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);")
         self.assertEqual(compact(body(backend, "bool capture_error(")),
+                         "if (without_opengl()) return !current_device().loss().empty(); "
                          "return glGetError() != GL_NO_ERROR;")
         runner = compact(read(ROOT / "src/luminumbra_client/core/ScenarioRunnerCapture.cpp"))
         self.assertIn("if (scenario_config.perf_lever_timing() && scenario_ready && "
@@ -4157,10 +4406,15 @@ class SkyAppearanceWiring(unittest.TestCase):
         self.assertIn("glVertexAttribIFormat(3, 1, GL_UNSIGNED_INT, "
                       "offsetof(InstanceRecord, atlas_layer))", setup)
         self.assertIn("glVertexAttribBinding(3, 0)", setup)
-        # Only the biome motes ask for the dust tag by name.
+        # Only biome motes and the short-lived dust from cave and foot contacts use this tag.
         self.assertEqual({path.name for path in (ROOT / "data/common/particles").glob("*.json")
                           if '"lit_dust"' in read(path)},
-                         {"biome_dust.json", "biome_frost.json", "biome_pollen.json"})
+                         {"biome_dust.json", "biome_frost.json", "biome_pollen.json",
+                          "ground_dust.json"})
+        dust = json.loads(read(ROOT / "data/common/particles/ground_dust.json"))
+        self.assertGreater(dust["spawn_rate"], 0)
+        self.assertLessEqual(dust["lifetime"], 1)
+        self.assertLessEqual(max(dust["color_a_curve"]), 0.5)
         # The magical fixture and the authored ambient descriptor keep layer 0.
         for filename in ("ambient_motes.json", "fixture_sparkle.json"):
             self.assertRegex(read(ROOT / "data/common/particles" / filename),
@@ -4265,8 +4519,11 @@ class SkyAppearanceWiring(unittest.TestCase):
             seed ^= seed >> 16u;
             return float(seed >> 8u) * (1.0 / 16777216.0);
         """))
-        stars = compact(body(shader, "vec3 renderStars("))
-        self.assertIn("vec3 p = viewDir * 320.0;", stars)
+        layers = compact(body(shader, "vec3 renderStars("))
+        self.assertIn("vec3 p = viewDir * 320.0;", layers)
+        self.assertIn("starLayer(p, visibility, column)", layers)
+        self.assertIn("starLayer(2.0 * p +", layers)
+        stars = compact(body(shader, "vec3 starLayer("))
         self.assertIn("uint seed = starCellSeed(ivec3(floor(p)));", stars)
         self.assertIn("float brightness = starRandom(seed);", stars)
         for salt in ("0x9e3779b9u", "0x85ebca6bu", "0xc2b2ae35u"):
@@ -4310,7 +4567,8 @@ class SkyAppearanceWiring(unittest.TestCase):
         stars = compact(body(shader, "vec3 renderStars("))
         self.assertIn("nightIntensity < 0.1 || viewDir.y <= 0.0", stars)
         self.assertIn("float horizonFade = smoothstep(0.0, 0.1, viewDir.y);", stars)
-        self.assertIn("* nightIntensity * horizonFade;", stars)
+        self.assertIn("float visibility = nightIntensity * horizonFade;", stars)
+        self.assertIn("* visibility;", compact(body(shader, "vec3 starLayer(")))
         # Stars use one path after LUT/fallback selection, rather than a capture override.
         main = body(shader, "void main()")
         self.assertGreater(main.index("skyColor += renderStars("),
@@ -4318,7 +4576,7 @@ class SkyAppearanceWiring(unittest.TestCase):
 
     def test_stars_use_compact_radial_profiles_without_grid_noise_thresholds(self):
         shader = read(ROOT / "res/shaders/skybox.frag")
-        stars = compact(body(shader, "vec3 renderStars("))
+        stars = compact(body(shader, "vec3 starLayer("))
         self.assertIn("starProfile(length(fract(p) - centre))", stars)
         self.assertIn("* 0.5 + 0.25;", stars)
         self.assertNotIn("noise(", stars)
@@ -4487,7 +4745,7 @@ class NightLightingSourceTests(unittest.TestCase):
     def test_forward_and_deferred_keys_use_the_scaled_radiance(self):
         for filename in ('lighting_pass.frag', 'foliage.frag'):
             source = (ROOT / 'res/shaders' / filename).read_text(encoding='utf-8')
-            self.assertIn('const float kMoonKeyScale = 0.16;', source)
+            self.assertIn('const float kMoonKeyScale = 0.26;', source)
             self.assertIn('u_moonRadiance *', source)
             self.assertIn('kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE', source)
             self.assertNotIn('const vec3 kMoonColor', source)

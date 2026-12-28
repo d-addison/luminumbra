@@ -27,6 +27,7 @@
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 
 namespace Luminumbra::Client::Input {
@@ -113,19 +114,72 @@ struct StickValue {
 StickValue ApplyRadialDeadzone(float x, float y, float deadzone);
 float ApplyTriggerDeadzone(float value, float deadzone);
 
+// What the controller has out. Some actions work only while their tool is out, so that one
+// button can swing in one and plant or dig in another.
+enum class PadTool : std::uint8_t {
+    Hands,
+    Seeds,
+    Spade
+};
+
+[[nodiscard]] constexpr PadTool ToolOf(InputAction action) {
+    switch (action) {
+        case InputAction::FarmPlant:
+        case InputAction::FarmCycleSpecies:
+            return PadTool::Seeds;
+        case InputAction::TerrainDig:
+        case InputAction::TerrainFill:
+            return PadTool::Spade;
+        default:
+            return PadTool::Hands;
+    }
+}
+
+// Only these actions can yield their button to a tool. In particular, cycling, vertical
+// motion and the uses promised by a world prompt must work in every tool.
+[[nodiscard]] constexpr bool ToolMayReplace(InputAction action) {
+    return ToolOf(action) != PadTool::Hands || action == InputAction::Use ||
+           action == InputAction::Aim || action == InputAction::Reload ||
+           action == InputAction::Jump || action == InputAction::Pack ||
+           action == InputAction::PutAway;
+}
+
+[[nodiscard]] constexpr bool CameraOnly(InputAction action) {
+    return action == InputAction::ToggleFreeCamera || action == InputAction::Screenshot;
+}
+
+[[nodiscard]] constexpr bool CameraMotion(InputAction action) {
+    return action == InputAction::NoclipUp || action == InputAction::NoclipDown ||
+           action == InputAction::Sprint;
+}
+
+// How long View is held to put the held thing away.
+inline constexpr double kPadHoldSeconds = 0.5;
+
+// What the game tells the controller about this frame.
+struct PadModeContext {
+    double seconds = 0.0;           // a clock that only increases
+    bool put_away_possible = false; // a held thing and a container in reach
+    bool noclip = false;
+    bool swimming = false; // ascent takes precedence over a shared tool button
+};
+
+struct PadBinding {
+    GamepadButton button{};
+    std::optional<GamepadButton> modifier;
+    bool operator==(const PadBinding&) const = default;
+};
+
 // Rebindable action to button map. Several actions may share a button.
 //
 // An action may also be bound as a chord: a modifier button held while the action button
-// goes down. A chord is held while both buttons are held, and pressed only when its action
-// button goes down while the modifier is already held. While a modifier is held, a plain
-// binding on a button that also completes a chord with that modifier is shadowed, and so is
-// the modifier's own plain binding while one of its chords (or the analog lean) is engaged.
-// A shadowed binding that becomes visible again reports held without a new press, so
-// releasing a modifier never replays a press.
+// goes down. The most recently pressed matching modifier wins. Releasing it ends the
+// chord, but the primary cannot start another action until it too is released.
 class GamepadBindings {
 public:
     GamepadBindings();
     static GamepadBindings Defaults();
+    bool operator==(const GamepadBindings&) const = default;
     // Binds a plain button, clearing any chord modifier.
     void Bind(InputAction action, GamepadButton button);
     // Binds a chord. A modifier equal to the button binds a plain button.
@@ -133,6 +187,9 @@ public:
     void Unbind(InputAction action);
     std::optional<GamepadButton> Get(InputAction action) const;
     std::optional<GamepadButton> Modifier(InputAction action) const;
+    [[nodiscard]] bool Same(InputAction a, InputAction b) const {
+        return Get(a) == Get(b) && Modifier(a) == Modifier(b);
+    }
 
 private:
     static constexpr std::uint8_t kUnbound = 0xff;
@@ -146,6 +203,15 @@ private:
 struct GamepadGate {
     bool gameplay_allowed = true;
     std::uint64_t revision = 0;
+    bool free_camera = false;
+};
+
+struct CameraSticks {
+    StickValue move;
+    StickValue look;
+    bool up = false;
+    bool down = false;
+    bool fast = false;
 };
 
 struct GamepadFrame {
@@ -169,6 +235,15 @@ struct GamepadFrame {
     // Actions whose bound button is held, and the subset that went down in this poll.
     GamepadActionSet held;
     GamepadActionSet pressed;
+
+    // Discard stale controls on a gate change without fabricating a disconnect.
+    [[nodiscard]] GamepadFrame ConnectionOnly() const {
+        GamepadFrame frame;
+        frame.connected = connected;
+        frame.connected_event = connected_event;
+        frame.disconnected_event = disconnected_event;
+        return frame;
+    }
 };
 
 class GamepadInput {
@@ -177,17 +252,38 @@ public:
                           GamepadConfig config = {},
                           GamepadBindings bindings = GamepadBindings::Defaults());
 
-    // Polls the backend once. Call once per frame, before the player update.
-    GamepadFrame Poll(const GamepadGate& gate);
+    // Query live reach only at the start of a shared Pack gesture. Without a
+    // query, use the availability supplied in the mode context.
+    GamepadFrame Poll(const GamepadGate& gate, const std::function<bool()>& can_put_away = {});
 
     // UI-only edges from the same sample as Poll. Never part of the player
     // frame. Buttons held across an ownership or device change are not edges.
     GamepadButtonSet NavigationPresses() const {
         return m_navigationPressed;
     }
+    // Physical buttons (including digital triggers) down at the last poll.
+    GamepadButtonSet NavigationHeld() const {
+        return m_navigationHeld;
+    }
     bool NavigationPressed(InputAction action) const;
-    GamepadBindings& Bindings() {
-        return m_bindings;
+    void SetBindings(const GamepadBindings& bindings);
+    void SetModeContext(const PadModeContext& context);
+    [[nodiscard]] PadTool Tool() const {
+        return m_tool;
+    }
+    // A separate sample for the detached camera. Never sent to the body.
+    [[nodiscard]] CameraSticks CameraInput(std::uint64_t revision) const {
+        return revision == m_seenRevision ? m_camera : CameraSticks{};
+    }
+    void CycleTool();
+    void ResetTool() {
+        m_tool = PadTool::Hands;
+        m_nextTap.reset();
+        m_holdSince.reset();
+    }
+    // The pause binding went down in the last poll, in play or on a screen.
+    [[nodiscard]] bool MenuPressed() const {
+        return m_menuPressed;
     }
     const GamepadBindings& Bindings() const {
         return m_bindings;
@@ -211,12 +307,47 @@ private:
     std::uint64_t m_seenRevision = 0;
     bool m_haveRevision = false;
     GamepadButtonSet m_triggerDown;
-    GamepadButtonSet m_previous;
+    GamepadButtonSet m_pressure; // includes partial squeezes that can already lean
+
+    struct ButtonClaim {
+        std::uint64_t since = 0; // poll when the press began, zero while up
+        std::optional<GamepadButton> modifier;
+        bool consumed = false; // the plain action is suppressed until release
+
+        [[nodiscard]] bool Owns(std::optional<GamepadButton> required) const {
+            return since != 0 && (required ? modifier == required : !consumed);
+        }
+    };
+    std::array<ButtonClaim, kGamepadButtonCount> m_claims{};
+    std::uint64_t m_poll = 0;
     // Physical buttons (including digital triggers) down at the previous poll, kept across
     // blocked polls so UI navigation reacts to a fresh press only.
     GamepadButtonSet m_navigationHeld;
     GamepadButtonSet m_navigationPressed;
     GamepadButtonSet m_quarantined;
+    GamepadButtonSet m_navigationBlocked;
+    CameraSticks m_camera;
+    std::optional<GamepadButton> m_nextTap;
+    void ApplyHold(GamepadFrame& frame,
+                   const GamepadButtonSet& down,
+                   const std::function<bool()>& can_put_away);
+    [[nodiscard]] bool InScope(InputAction action, const GamepadGate& gate) const;
+    void ClaimButtons(const GamepadGate& gate,
+                      const GamepadButtonSet& down,
+                      const GamepadButtonSet& pressure);
+    void ResolveButtons(GamepadFrame& frame,
+                        const GamepadButtonSet& down,
+                        const GamepadButtonSet& pressed,
+                        const GamepadGate& gate) const;
+    void ChangeTool(PadTool tool, const GamepadButtonSet& already_down);
+    [[nodiscard]] bool CanCycleTool() const;
+    void RestoreHandsIfStranded();
+    void ApplyTool(GamepadFrame& frame);
+
+    PadModeContext m_context;
+    PadTool m_tool = PadTool::Hands;
+    std::optional<double> m_holdSince; // a press on the pack button that may become a hold
+    bool m_menuPressed = false;
     bool m_leftStickQuarantined = false;
     bool m_rightStickQuarantined = false;
 };

@@ -12,7 +12,7 @@
 namespace luminumbra::core {
 
 // Revisions are immutable: retain old tables when introducing a new revision.
-inline constexpr std::uint32_t kGraphicsPresetRevision = 5;
+inline constexpr std::uint32_t kGraphicsPresetRevision = 6;
 enum class GraphicsPreset : std::uint8_t {
     Low,
     Medium,

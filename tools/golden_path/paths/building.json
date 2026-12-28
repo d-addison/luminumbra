@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "id": "building",
+  "extends": "base",
+  "focus": "A building: blockout to scale, surfaces, light, levels of detail, placement and reactions, then the wiring check.",
+  "steps": [
+    {
+      "id": "rig",
+      "skip": "A building has no joints or hand poses."
+    },
+    {
+      "id": "hands",
+      "skip": "A building has no joints or hand poses."
+    },
+    {
+      "id": "controller",
+      "skip": "A building has no joints or hand poses."
+    }
+  ],
+  "tracks": [
+    "game"
+  ]
+}

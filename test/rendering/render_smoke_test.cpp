@@ -5,6 +5,7 @@
 #include "DisplayProbe.h"
 #include "TerrainCullingTestPeer.h"
 #include "core/JobSystem.h"
+#include "luminumbra_client/app/ActiveSession.h"
 #include "luminumbra_client/app/ClientAppContext.h"
 #include "luminumbra_client/app/GpuPassTiming.h"
 #include "luminumbra_client/app/RenderMeasurement.h"
@@ -68,6 +69,7 @@
 #include "luminumbra_client/rendering/passes/WaterPass.h"
 #include "luminumbra_client/rendering/passes/WaterfallPass.h"
 #include "luminumbra_client/rendering/rhi/ParityTargets.h"
+#include "luminumbra_client/rendering/rhi/gl/Compute.h"
 #include "luminumbra_client/rendering/rhi/gl/FarVolumeGlBackend.h"
 #include "luminumbra_client/rendering/rhi/gl/FrameBuffers.h"
 #include "luminumbra_client/rendering/rhi/gl/LegacyResources.h"
@@ -79,8 +81,10 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/NearTerrainMeshSnapshot.h"
 #include "luminumbra_common/world/WorldgenDependencySnapshot.h"
 #include "pass_resource_probe.h"
+#include "pipeline_program_specs.h"
 #include "rendering/rhi/WindowHost.h"
 #include "rhi_8_fixture.h"
 #include "rhi_program_probe.h"
@@ -494,13 +498,6 @@ TEST(RenderSmokeTest, LadderImpostorsRequireConfirmedTerrainCoverage) {
         StaticPropSubmission::Refused);
 }
 
-struct ShaderProgramSpec {
-    const char* name;
-    const char* vertex;
-    const char* fragment;
-    const char* geometry = nullptr;
-};
-
 struct ShaderSourceInventoryEntry {
     std::string file;
     std::string stage;
@@ -903,60 +900,6 @@ GLuint LinkProgram(const ShaderProgramSpec& spec) {
     }
 
     return program;
-}
-
-std::vector<ShaderProgramSpec> PipelineProgramSpecs() {
-    // Also consumed by the offline GLSL linker. Keep entries literal so additions
-    // cannot escape its exhaustive registry parser and permutation coverage check.
-    return {
-        {"basic", "basic.vert", "basic.frag"},
-        {"g_buffer", "g_buffer.vert", "g_buffer.frag"},
-        {"instanced_mesh_gbuffer", "instanced_mesh.vert", "g_buffer.frag"},
-        {"skinned_mesh_gbuffer", "skinned_mesh.vert", "g_buffer.frag"},
-        {"lighting_pass", "lighting_pass.vert", "lighting_pass.frag"},
-        {"skybox", "skybox.vert", "skybox.frag"},
-        {"shadow_map", "shadow_map.vert", "shadow_map.frag"},
-        {"ssao", "ssao.vert", "ssao.frag"},
-        {"post", "ssao.vert", "post.frag"},
-        {"ssao_blur", "ssao.vert", "ssao_blur.frag"},
-        {"water", "water.vert", "water.frag"},
-        {"water_motion", "water_motion.vert", "water_motion.frag"},
-        {"rml_ui", "rml.vert", "rml.frag"},
-        {"loading_hologram", "loading_hologram.vert", "loading_hologram.frag"},
-        {"loading_visual", "loading_visual.vert", "loading_visual.frag"},
-        {"volumetric_lighting", "volumetric_lighting.vert", "volumetric_lighting.frag"},
-        {"magical_particles",
-         "magical_particles.vert",
-         "magical_particles.frag",
-         "magical_particles.geom"},
-        {"foliage", "foliage.vert", "foliage.frag"},
-        // Render-optimization (cloud-raymarch-optimization, ): the depth-masked
-        // upsample compositing the reduced-res sky dome into the lighting FBO.
-        {"cloud_composite", "ssao.vert", "cloud_composite.frag"},
-        // Render-optimization (ssao-gtao): XeGTAO horizon-slice AO variant.
-        {"ssao_gtao", "ssao.vert", "ssao_gtao.frag"},
-        // Render-optimization (ssao-gtao ): joint-bilateral AO upsample.
-        {"ssao_bilateral_upsample", "ssao.vert", "ssao_bilateral_upsample.frag"},
-        // Fidelity: screen-space crepuscular rays (god rays).
-        {"god_rays", "ssao.vert", "god_rays.frag"},
-        {"tree_impostor", "tree_impostor.vert", "tree_impostor.frag"},
-        {"static_asset", "static_asset.vert", "static_asset.frag"},
-        {"shadow_tint", "shadow_tint.vert", "shadow_tint.frag"},
-        {"plant_procgen", "plant_procgen.vert", "plant_procgen.frag"},
-        {"waterfall", "basic.vert", "waterfall.frag"},
-        {"caustics_generator", "lighting_pass.vert", "caustics_generator.frag"},
-        {"taau_resolve", "ssao.vert", "taau_resolve.frag"},
-        {"glass_oit", "glass_oit.vert", "glass_oit.frag"},
-        {"glass_oit_resolve", "volumetric_lighting.vert", "glass_oit_resolve.frag"},
-        {"aerial_perspective", "ssao.vert", "volumetric_lighting.frag"},
-        {"lightning_overlay", "lightning_overlay.vert", "lightning_overlay.frag"},
-        {"weather_overlay", "ssao.vert", "weather_system.frag"},
-        {"debug_view", "fullscreen_tri.vert", "debug_view.frag"},
-        {"decal_box", "decal_box.vert", "decal_box.frag"},
-        {"scent_decal", "fullscreen_tri.vert", "scent_decal.frag"},
-        // The live particle path omits geometry; retain both registered pipelines.
-        {"magical_particles_billboards", "magical_particles.vert", "magical_particles.frag"},
-    };
 }
 
 // The offline linker's program manifest (tools/ci/compile_shaders.py reads the same file).
@@ -2128,7 +2071,7 @@ TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink) {
             glDeleteProgram(gl_program);
         }
     }
-    EXPECT_EQ(linked, 76u);
+    EXPECT_EQ(linked, 80u);
     EXPECT_TRUE(DrainGlErrors().empty());
 }
 
@@ -4414,9 +4357,13 @@ TEST(RenderSmokeTest, AmbientDustWarmsOnlySunlitShafts) {
             // Subtract an uncovered pixel on the same half-float target.
             return glm::vec3(pixels[16] - pixels[0]);
         };
+    // The motes are fainter than at first (peak 0.26, not 0.42), so the backdrop is bright enough
+    // for their colours to differ by three half-float steps, and the sum still stays below 1.
+    const float peak_alpha = peak("color_a_curve");
+    const float backdrop = 0.84f;
     for (int alpha_batch : {0, 1}) {
         glUniform1i(glGetUniformLocation(program, "u_alphaBlendBatch"), alpha_batch);
-        const auto delta = contribution(1, 1, 1, 0.435f);
+        const auto delta = contribution(1, 1, 1, backdrop);
         const auto rgb =
             (testing::Message() << delta.r << ", " << delta.g << ", " << delta.b).GetString();
         RecordProperty(alpha_batch ? "alpha_rgb" : "additive_rgb", rgb);
@@ -4426,21 +4373,21 @@ TEST(RenderSmokeTest, AmbientDustWarmsOnlySunlitShafts) {
         EXPECT_GT(delta.r, delta.g + kMargin);
         EXPECT_GT(delta.g, delta.b + kMargin);
         EXPECT_GT(delta.b, 0.0f);
-        EXPECT_LE(delta.r, 0.435f * 0.42f) << "stay inside the original peak gain";
+        EXPECT_LE(delta.r, backdrop * peak_alpha) << "stay inside the peak gain";
         // At UV radius 0.25 the sprite mask is still full but the core has faded.
         glVertexAttrib3f(0, kCenter + 0.5f * peak("size_curve"), 0, -1.5f);
-        const auto rim = contribution(1, 1, 1, 0.435f);
+        const auto rim = contribution(1, 1, 1, backdrop);
         EXPECT_GT(delta.r, rim.r + kMargin);
         EXPECT_GT(rim.r, 0.7f * delta.r) << "only a faint core";
         glVertexAttrib3f(0, kCenter, 0, -1.5f);
-        EXPECT_EQ(contribution(1, 0, 1, 0.435f), glm::vec3(0)) << "occluded mote";
+        EXPECT_EQ(contribution(1, 0, 1, backdrop), glm::vec3(0)) << "occluded mote";
         EXPECT_EQ(contribution(1, 1, 0, 0.135f), glm::vec3(0)) << "shaded ground";
-        EXPECT_EQ(contribution(0, 1, 1, 0.435f), glm::vec3(0)) << "ambient alone";
+        EXPECT_EQ(contribution(0, 1, 1, backdrop), glm::vec3(0)) << "ambient alone";
     }
     probe.texture(2, {glm::vec4(0.5f, 0, 0, 0)}); // Back-facing ground.
-    EXPECT_EQ(contribution(1, 1, 1, 0.435f), glm::vec3(0));
+    EXPECT_EQ(contribution(1, 1, 1, backdrop), glm::vec3(0));
     glUniform3f(glGetUniformLocation(program, "u_sunDirection"), 0, 0.8f, -0.6f);
-    EXPECT_EQ(contribution(1, 1, 1, 0.435f), glm::vec3(0)) << "sun below horizon";
+    EXPECT_EQ(contribution(1, 1, 1, backdrop), glm::vec3(0)) << "sun below horizon";
     glUniform3f(glGetUniformLocation(program, "u_sunDirection"), 0, -0.8f, -0.6f);
     probe.texture(2, {glm::vec4(0.5f, 1, 0, 0)});
     probe.texture(3, {glm::vec4(0)});
@@ -4628,102 +4575,6 @@ void main() {
     glDeleteProgram(program);
 }
 
-TEST(RenderSmokeTest, GrassAndTerrainSampleTheSameProjectedCloudShadow) {
-    HiddenGlContext context;
-    if (!context.ready())
-        GTEST_SKIP() << context.error();
-    std::array<GLuint, 2> programs{};
-    for (int path = 0; path < 2; ++path) {
-        const std::string source = ReadTextFile(SourceRoot() / "res/shaders" /
-                                                (path ? "foliage.frag" : "lighting_pass.frag"));
-        const auto begin = source.find(path ? "float fol_cloud_hash" : "float cloud_hash");
-        const auto end = source.find(path ? "void main()" : "// ---: exposure", begin);
-        ASSERT_NE(begin, std::string::npos);
-        ASSERT_NE(end, std::string::npos);
-        // Compile the actual production sampling functions, exposing their numerical result
-        // before the different terrain/blade BRDFs and tone curves obscure spatial agreement.
-        std::string probe = R"(#version 450 core
-out vec4 FragColor;
-uniform int u_cloudShadowEnabled;
-uniform vec2 u_cloudScrollOffset;
-uniform float u_cloudCoverageAmount, u_cloudBiomeVariation;
-uniform float u_cloudPlaneHeight, u_cloudShadowStrength;
-uniform vec3 u_cloudSunDir, u_probeOrigin;
-)";
-        probe += source.substr(begin, end - begin);
-        probe += "\nvoid main() { float shadow = ";
-        probe += path ? "fol_cloudShadow" : "cloudShadow";
-        probe += R"((u_probeOrigin + vec3(gl_FragCoord.x * 137.0, 0, gl_FragCoord.x * 71.0));
-FragColor = vec4(shadow, shadow, shadow, 1); })";
-        GLuint fragment = glCreateShader(GL_FRAGMENT_SHADER);
-        const char* text = probe.c_str();
-        glShaderSource(fragment, 1, &text, nullptr);
-        glCompileShader(fragment);
-        GLint compiled = GL_FALSE;
-        glGetShaderiv(fragment, GL_COMPILE_STATUS, &compiled);
-        ASSERT_EQ(compiled, GL_TRUE) << GetShaderInfoLog(fragment);
-        const GLuint vertex =
-            CompileShader(SourceRoot() / "res/shaders/ssao.vert", GL_VERTEX_SHADER);
-        programs[static_cast<std::size_t>(path)] = glCreateProgram();
-        glAttachShader(programs[static_cast<std::size_t>(path)], vertex);
-        glAttachShader(programs[static_cast<std::size_t>(path)], fragment);
-        glLinkProgram(programs[static_cast<std::size_t>(path)]);
-        glDeleteShader(vertex);
-        glDeleteShader(fragment);
-        GLint linked = GL_FALSE;
-        glGetProgramiv(programs[static_cast<std::size_t>(path)], GL_LINK_STATUS, &linked);
-        ASSERT_EQ(linked, GL_TRUE) << GetProgramInfoLog(programs[static_cast<std::size_t>(path)]);
-    }
-    FullscreenFloatProbe probe;
-    float largest_shadow = 0, largest_difference = 0;
-    for (float coverage : {0.2f, 0.7f, 1.0f}) {
-        for (const glm::vec2 scroll : {glm::vec2(0), glm::vec2(1837, -729)}) {
-            for (int condition = 0; condition < 4; ++condition) {
-                std::array<std::array<glm::vec4, FullscreenFloatProbe::width>, 2> samples{};
-                for (int path = 0; path < 2; ++path) {
-                    const GLuint program = programs[static_cast<std::size_t>(path)];
-                    glUseProgram(program);
-                    glUniform1i(glGetUniformLocation(program, "u_cloudShadowEnabled"),
-                                condition != 1);
-                    glUniform2f(
-                        glGetUniformLocation(program, "u_cloudScrollOffset"), scroll.x, scroll.y);
-                    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
-                    glUniform1f(glGetUniformLocation(program, "u_cloudBiomeVariation"), 0.1f);
-                    glUniform1f(glGetUniformLocation(program, "u_cloudPlaneHeight"), 900);
-                    glUniform1f(glGetUniformLocation(program, "u_cloudShadowStrength"), 0.8f);
-                    glUniform3f(glGetUniformLocation(program, "u_cloudSunDir"),
-                                -0.6f,
-                                condition == 2 ? 0.0f : -0.8f,
-                                0);
-                    glUniform3f(glGetUniformLocation(program, "u_probeOrigin"),
-                                -2500,
-                                condition == 3 ? 950.0f : 17.0f,
-                                -1400);
-                    samples[static_cast<std::size_t>(path)] = probe.draw();
-                }
-                for (int i = 0; i < FullscreenFloatProbe::width; ++i) {
-                    largest_difference =
-                        std::max(largest_difference,
-                                 std::abs(samples[0][static_cast<std::size_t>(i)].r -
-                                          samples[1][static_cast<std::size_t>(i)].r));
-                    largest_shadow =
-                        std::max(largest_shadow, samples[0][static_cast<std::size_t>(i)].r);
-                    if (condition != 0) {
-                        EXPECT_FLOAT_EQ(samples[0][static_cast<std::size_t>(i)].r, 0);
-                        EXPECT_FLOAT_EQ(samples[1][static_cast<std::size_t>(i)].r, 0);
-                    }
-                }
-            }
-        }
-    }
-    EXPECT_GT(largest_shadow, 0.3f) << "the comparison must sample actual cloud cores";
-    EXPECT_LT(largest_difference, 0.002f)
-        << "grass and terrain must share shadow position and penumbra";
-    EXPECT_EQ(glGetError(), GL_NO_ERROR);
-    for (GLuint program : programs)
-        glDeleteProgram(program);
-}
-
 // Returns the text of `name` up to `next` in a production shader, or an empty string.
 std::string ShaderSpan(const std::string& file, const char* name, const char* next) {
     const std::string source = ReadTextFile(SourceRoot() / "res/shaders" / file);
@@ -4753,15 +4604,191 @@ void CompileSkyProbeSource(const std::string& probe, GLuint& program) {
     ASSERT_EQ(linked, GL_TRUE) << GetProgramInfoLog(program);
 }
 
+TEST(RenderSmokeTest, GrassAndTerrainSampleTheSameProjectedCloudShadow) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    LightingPass lighting;
+    lighting.init_shader(SourceRoot());
+    const glm::vec3 eye(-512, 36, 200);
+    CloudRenderState cloud;
+    cloud.sun_travel_dir = {-0.6f, -0.8f, 0};
+    cloud.biome_variation = 0.1f;
+    cloud.shadow_strength = 0.8f;
+    EXPECT_FALSE(lighting.prepare_cloud_shadows(cloud, eye).texture);
+    cloud.enabled = cloud.shadow_enabled = true;
+
+    // Compare the real compute texture at lattice centers to an independent
+    // five-tap projection through the shipping sky density function.
+    std::string source = R"(#version 450 core
+out vec4 FragColor;
+uniform vec2 u_cloudScrollOffset;
+uniform float u_cloudCoverageAmount, u_cloudBiomeVariation, u_height;
+#define cloudCoverageAt skyCoverage
+)";
+    source += ShaderSpan("skybox.frag", "float hash(vec2 p)", "// sample the sky-view LUT");
+    source += "\n#undef cloudCoverageAt\n";
+    source += ReadTextFile(SourceRoot() / "res/shaders/cloud_shadow.glsl");
+    source += R"(
+void main() {
+    vec2 cell = vec2(87.5, 106.5) + floor(gl_FragCoord.x) * vec2(11, 7);
+    vec2 hit = u_cloudFieldMap.xy + cell * 70.0;
+    vec3 receiver = vec3(hit.x - 0.75 * (900.0 - u_height), u_height, hit.y);
+    vec2 x = vec2(70, 0), z = vec2(0, 70);
+    float expected = 0.40 * skyCoverage(hit)
+        + 0.15 * (skyCoverage(hit + x) + skyCoverage(hit - x)
+                + skyCoverage(hit + z) + skyCoverage(hit - z));
+    FragColor = vec4(cloudShadow(receiver), expected * 0.8, 0, 1);
+})";
+    GLuint program = 0;
+    CompileSkyProbeSource(source, program);
+    ASSERT_NE(program, 0u);
+    FullscreenFloatProbe probe;
+    float peak = 0.0f;
+    for (float coverage : {0.2f, 0.7f, 1.0f}) {
+        cloud.coverage_amount = coverage;
+        for (const glm::vec2 scroll : {glm::vec2(0), glm::vec2(1837, -729)}) {
+            cloud.scroll_offset = scroll;
+            const auto field = lighting.prepare_cloud_shadows(cloud, eye);
+            ASSERT_TRUE(field.texture);
+            EXPECT_FLOAT_EQ(field.map.z, 1.0f / 35840);
+            const auto texture =
+                Rhi::Gl::sampled_image_name(field.texture, Rhi::ViewDimension::Image2D);
+            ASSERT_NE(texture, 0u);
+            GLint filter = 0;
+            glGetTextureParameteriv(texture, GL_TEXTURE_MAG_FILTER, &filter);
+            EXPECT_EQ(filter, GL_LINEAR);
+            cloud.scroll_offset.x += 3.5f;
+            const auto reused = lighting.prepare_cloud_shadows(cloud, eye, true);
+            EXPECT_EQ(reused.texture, field.texture);
+            EXPECT_FLOAT_EQ(reused.map.x, field.map.x - 3.5f);
+            EXPECT_FALSE(lighting.prepare_cloud_shadows(cloud, eye + glm::vec3(800), true).texture);
+
+            glBindTextureUnit(15, texture);
+            glUseProgram(program);
+            const auto loc = [&](const char* name) {
+                return glGetUniformLocation(program, name);
+            };
+            glUniform3fv(loc("u_cloudFieldMap"), 1, glm::value_ptr(field.map));
+            glUniform2f(loc("u_cloudScrollOffset"), scroll.x, scroll.y);
+            glUniform1f(loc("u_cloudCoverageAmount"), coverage);
+            glUniform1f(loc("u_cloudBiomeVariation"), cloud.biome_variation);
+            glUniform1f(loc("u_cloudPlaneHeight"), cloud.plane_height);
+            glUniform1f(loc("u_cloudShadowStrength"), cloud.shadow_strength);
+            for (int condition = 0; condition < 4; ++condition) {
+                glUniform1i(loc("u_cloudShadowEnabled"), condition != 1);
+                glUniform3f(loc("u_cloudSunDir"), -0.6f, condition == 2 ? 0.0f : -0.8f, 0);
+                glUniform1f(loc("u_height"), condition == 3 ? 950.0f : 17.0f);
+                for (const auto sample : probe.draw()) {
+                    EXPECT_NEAR(sample.r, condition == 0 ? sample.g : 0.0f, 0.002f);
+                    peak = std::max(peak, sample.r);
+                }
+            }
+        }
+    }
+    EXPECT_GT(peak, 0.3f);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, MovingEyeReproducesFrozenGrassWavesAndBillboards) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    GLuint vao = 0, buffer = 0;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &buffer);
+    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buffer);
+    glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 8 * sizeof(float), nullptr, GL_STREAM_READ);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+    glEnable(GL_RASTERIZER_DISCARD);
+    for (const std::string file : {"foliage.vert", "water_motion.vert", "tree_impostor.vert"}) {
+        SCOPED_TRACE(file);
+        const bool water = file == "water_motion.vert";
+        const bool tree = file == "tree_impostor.vert";
+        const GLuint vertex = CompileShader(SourceRoot() / "res/shaders" / file, GL_VERTEX_SHADER);
+        ASSERT_NE(vertex, 0u);
+        const GLuint program = glCreateProgram();
+        glAttachShader(program, vertex);
+        const char* varyings[]{tree    ? "vCurrClip"
+                               : water ? "VS_OUT.world_pos"
+                                       : "VS_OUT.currClip",
+                               tree    ? "vPrevClip"
+                               : water ? "VS_OUT.prev_wave_world_pos"
+                                       : "VS_OUT.prevClip"};
+        glTransformFeedbackVaryings(program, 2, varyings, GL_INTERLEAVED_ATTRIBS);
+        glLinkProgram(program);
+        glDeleteShader(vertex);
+        GLint linked = 0;
+        glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        ASSERT_TRUE(linked) << GetProgramInfoLog(program);
+        glUseProgram(program);
+        const auto loc = [&](const char* name) {
+            return glGetUniformLocation(program, name);
+        };
+        // Identity projections isolate deformation. Keep model, vertex and time fixed.
+        for (const auto* name : {"u_model",
+                                 "u_view",
+                                 "u_projection",
+                                 "u_proj",
+                                 "u_unjittered_view_proj",
+                                 "u_current_view_proj",
+                                 "u_prev_view_proj"})
+            SetMat4Identity(program, name);
+        if (tree) {
+            const glm::mat4 model(1);
+            for (int i = 0; i < 4; ++i)
+                glVertexAttrib4fv(static_cast<GLuint>(i), glm::value_ptr(model[i]));
+            glUniform1f(loc("u_radius"), 2);
+        } else if (water) {
+            glVertexAttrib3f(0, 0, 0, 0);
+            glVertexAttrib3f(1, 0, 1, 0);
+            glUniform1f(loc("u_wave_scale"), 1);
+        } else {
+            glVertexAttrib3f(0, 0, 0, 0);
+            glVertexAttrib2f(1, 0.1f, 1);
+            glVertexAttrib4f(2, 1, 1, 1, 1);
+            glVertexAttrib2f(3, 0.3f, 0.1f);
+            glUniform1f(loc("u_swayAmplitude"), 1);
+            glUniform1f(loc("u_fadeStart"), 60);
+            glUniform1f(loc("u_fadeEnd"), 140);
+        }
+        glUniform3f(loc(water ? "u_prev_camera_pos" : "u_prevCameraPos"), 0, 0, 40);
+        const auto capture = [&](float x, float z) {
+            glUniform3f(loc(water ? "u_camera_pos" : "u_cameraPos"), x, 0, z);
+            glBeginTransformFeedback(GL_POINTS);
+            glDrawArrays(GL_POINTS, 2, 1);
+            glEndTransformFeedback();
+            std::array<float, 8> pair{};
+            glGetNamedBufferSubData(buffer, 0, (water ? 6 : 8) * sizeof(float), pair.data());
+            return pair;
+        };
+        const auto first = capture(0, 40);
+        const auto next = capture(120, 0);
+        float change = 0;
+        for (std::size_t i = 0; i < 3; ++i) {
+            EXPECT_NEAR(first[i], next[i + (water ? 3u : 4u)], 1e-5f);
+            change = std::max(change, std::abs(first[i] - next[i]));
+        }
+        EXPECT_GT(change, 0.001f);
+        glDeleteProgram(program);
+    }
+    glDisable(GL_RASTERIZER_DISCARD);
+    glDeleteBuffers(1, &buffer);
+    glDeleteVertexArrays(1, &vao);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 // Compiles the production sky dome noise (hash, noise, fbm, cloudCoverageAt) and aurora,
-// the two other copies of the cloud field hash, and a probe main() into one program
+// the compute copy of the cloud field hash, and a probe main() into one program
 // drawn by FullscreenFloatProbe.
 void CompileSkyDomeProbe(const std::string& probeMain, GLuint& program) {
-    const std::array<std::string, 4> spans = {
+    const std::array<std::string, 3> spans = {
         ShaderSpan("skybox.frag", "float hash(vec2 p)", "// sample the sky-view LUT"),
         ShaderSpan("skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient"),
-        ShaderSpan("lighting_pass.frag", "float cloud_hash(vec2 p)", "float cloud_noise("),
-        ShaderSpan("foliage.frag", "float fol_cloud_hash(vec2 p)", "float fol_cloud_noise(")};
+        ShaderSpan("cloud_shadow.comp", "float cloud_hash(vec2 p)", "float cloud_noise(")};
     std::string probe = R"(#version 450 core
 out vec4 FragColor;
 const float PI_SKY = 3.14159265359;
@@ -4879,7 +4906,7 @@ TEST(RenderSmokeTest, SkyCloudFieldHashDependsOnlyOnTheLatticeCell) {
 void main() {
     float pixel = floor(gl_FragCoord.x);
     vec2 corner = vec2(pixel * 131.0 + u_probe.x, pixel * -97.0 + u_probe.y);
-    FragColor = vec4(hash(corner), cloud_hash(corner), fol_cloud_hash(corner),
+    FragColor = vec4(hash(corner), cloud_hash(corner), cloud_hash(corner + u_probe.zw),
                      hash(corner + u_probe.zw));
 })",
                         program);
@@ -5089,6 +5116,88 @@ void SetSkyProbeSun(GLuint program, float degrees) {
         Luminumbra::Rendering::NightSkyRadianceGain(Luminumbra::Rendering::SkyTwilightGlow(sun_y)));
 }
 
+TEST(RenderSmokeTest, SkyDomeRollsOffLutExposureAtSunset) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    WorldPos = vec3(0, 0, -1);
+    skyDomeMain();
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    SkyDomeProbe probe;
+    probe.texture(0, {glm::vec4(.01f)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0);
+    // Hold illumination fixed and look across the sun so neither the disc
+    // nor twilight contributes to the measured brightness.
+    const auto across_sun = [&](float degrees) {
+        SetSkyProbeSun(program, degrees);
+        glUniform1f(glGetUniformLocation(program, "u_skyDayFactor"), 1);
+        return SkyProbeLuma(glm::vec3(probe.drawSky().front()));
+    };
+    const float high = across_sun(55);
+    const float rising = across_sun(7);
+    const float horizon = across_sun(0);
+    EXPECT_GT(high, rising);
+    EXPECT_GT(rising, horizon);
+    EXPECT_GT(high - horizon, .04f);
+    glUniform1f(glGetUniformLocation(program, "u_skyExposure"), 26);
+    EXPECT_NEAR(horizon, across_sun(55), .001f);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, NightDetailAddsFaintStarsWithWarmAndCoolCores) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    // Sample equal solid angles across a hemisphere above the horizon fade.
+    vec4 counts = vec4(0.0);
+    float y = 0.1 + 0.9 * gl_FragCoord.x / 32.0;
+    float radius = sqrt(1.0 - y * y);
+    for (int i = 0; i < 2048; ++i) {
+        float az = (float(i) + 0.5) * (2.0 * PI_SKY / 2048.0);
+        vec3 rgb = renderStars(vec3(radius * cos(az), y, radius * sin(az)), 1.0);
+        if (rgb.r > 1.1 * rgb.b) counts.r += 1.0;
+        if (rgb.b > 1.1 * rgb.r) counts.b += 1.0;
+        if (rgb.g > 0.00001 && rgb.g < 0.1) counts.g += 1.0;
+        if (rgb.g > 0.2) counts.a += 1.0;
+    }
+    FragColor = counts;
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    const auto sample = [&](int detail) {
+        glUniform1i(glGetUniformLocation(program, "u_nightDetail"), detail);
+        glm::vec4 counts(0);
+        for (const auto& row : probe.draw())
+            counts += row;
+        return counts;
+    };
+    const auto base = sample(0);
+    const auto fine = sample(1);
+    EXPECT_GT(base.g, 0);
+    EXPECT_GT(fine.g, base.g);
+    EXPECT_GT(fine.r, 10);
+    EXPECT_GT(fine.b, 10);
+    EXPECT_GT(fine.a, 0);
+    EXPECT_LE(fine.a, base.a);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, SkyDomeClearSkyAndLitCloudContrast) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -5140,6 +5249,62 @@ void main() {
             }
         }
     }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, CloudDeckSeenFromBelowWithinAndAboveTheSlab) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    float az = gl_FragCoord.x * (2.0 * PI_SKY / 32.0);
+    float y = u_probe.x;
+    float r = sqrt(1.0 - y * y);
+    vec3 ray = vec3(r * cos(az), y, r * sin(az));
+    FragColor = vec4(renderClouds(ray, vec3(0.0), u_skyDayFactor), 1.0);
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 0);
+    SetSkyProbeSun(program, 55.f);
+    glUniform1f(glGetUniformLocation(program, "u_cloudPlaneHeight"), 900.f);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 1.f);
+    const auto observe = [&](float height, float elevation, bool visible) {
+        SCOPED_TRACE(::testing::Message() << "height=" << height << " y=" << elevation);
+        glUniform3f(glGetUniformLocation(program, "u_cloudEye"), 70, height, 45);
+        glUniform4f(glGetUniformLocation(program, "u_probe"), elevation, 0, 0, 0);
+        for (const auto& pixel : probe.draw()) {
+            const float luma = SkyProbeLuma(glm::vec3(pixel));
+            EXPECT_TRUE(std::isfinite(luma));
+            if (visible) {
+                EXPECT_GT(luma, .01f);
+            } else {
+                EXPECT_EQ(luma, 0.f);
+            }
+        }
+    };
+    for (float height : {500.f, 900.f}) {
+        observe(height, .6f, true);
+        observe(height, -.6f, false);
+        observe(height, 0.f, false);
+    }
+    for (float elevation : {-1.f, -.00001f, 0.f, .00001f, 1.f})
+        observe(1110.f, elevation, true);
+    observe(1319.f, -.6f, true);
+    for (float height : {1320.f, 1500.f}) {
+        observe(height, -1.f, true);
+        observe(height, -.6f, true);
+        observe(height, 0.f, false);
+        observe(height, .6f, false);
+    }
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0.f);
+    observe(1500.f, -1.f, false);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glUseProgram(0);
     glDeleteProgram(program);
@@ -5329,6 +5494,39 @@ glm::vec3 MeanOfRows(const std::array<glm::vec3, FullscreenFloatProbe::width>& r
     return total;
 }
 
+TEST(RenderSmokeTest, DaylightDomeContinuesHorizonAirBelowEyeLevel) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    SkyDomeProbe probe;
+    // A ground observer's lookup has open air over a dark planet. Linear filtering
+    // also pulls the dark hemisphere into the sample at exactly zero elevation.
+    constexpr int height = Luminumbra::Rendering::SkyAtmosphereLut::kSkyViewHeight;
+    std::vector<glm::vec4> lookup(height, glm::vec4(0));
+    std::fill_n(lookup.begin(), height / 2, glm::vec4(.04f, .06f, .07f, 1));
+    probe.texture(0, lookup, height);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0);
+    SetSkyHorizonSun(program, 59.f);
+    const auto rows = SkyHorizonRowMeans(program, probe, -.04f, .002f, 0, glm::two_pi<float>(), 8);
+    const auto air = rows.back();
+    ASSERT_GT(SkyProbeLuma(air), .5f);
+    for (const auto& row : rows) {
+        EXPECT_NEAR(SkyProbeLuma(row), SkyProbeLuma(air), 1.f / 255.f);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 // The previous isolated-step rule misses a smooth but very steep dark band.
 // One sample spans about one row in the 180-high, 45 degree grove capture.
 TEST(RenderSmokeTest, FullMoonHorizonLimitsAbsoluteRowSlope) {
@@ -5353,6 +5551,24 @@ TEST(RenderSmokeTest, FullMoonHorizonLimitsAbsoluteRowSlope) {
     RecordProperty("row_step", std::to_string(worst));
     EXPECT_LE(worst, 6.f);
     EXPECT_GT(SkyProbeLuma(rows[20]), .28f); // still a lit sky
+    // Across from the high moon the upper dome should fall away rapidly.
+    // Keep any aurora out of the measurement, leaving the actual star field.
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 0);
+    const auto upper = [&] {
+        return MeanOfRows(SkyHorizonRowMeans(program, probe, .70f, .005f, -.6f, 1.2f, 32));
+    };
+    const auto full = upper();
+    glUniform1f(glGetUniformLocation(program, "u_moonSkyLight"), 0);
+    glUniform1f(glGetUniformLocation(program, "u_moonIllum"), 0);
+    const auto dark = upper();
+    const auto skyline = SkyHorizonRowMeans(program, probe, 0, .005f, 0, glm::two_pi<float>(), 32);
+    EXPECT_GT(255 * SkyProbeLuma(skyline.front()), 24);
+    EXPECT_LT(255 * SkyProbeLuma(skyline.front()), 30);
+    EXPECT_LT(SkyProbeLuma(full), .14f);
+    EXPECT_GT(SkyProbeLuma(full), SkyProbeLuma(dark) + .01f);
+    EXPECT_LT(SkyProbeLuma(dark), .062f);
+    EXPECT_GT(dark.b, 1.5f * dark.g);
+    EXPECT_GT(dark.g, dark.r);
     glDeleteProgram(program);
 }
 
@@ -5420,7 +5636,7 @@ void main() {
             const auto samples = probe.draw();
             int run = 0;
             for (std::size_t row = 0; row < samples.size(); ++row) {
-                const bool green = samples[row].g > .035f;
+                const bool green = samples[row].g > .020f;
                 lit += green ? 1 : 0;
                 run = column > 0 && green != previous[row] ? run + 1 : 0;
                 longest = std::max(longest, run);
@@ -5515,7 +5731,7 @@ TEST(RenderSmokeTest, SkyDomeHorizonBandStaysAtTheNightFloorBelowAstronomicalTwi
             // Detector self-check: the CPU twilight uniforms the shader would receive from a
             // leaking model must be visible to this measurement at -28 degrees.
             SetSkyHorizonSun(program, -28.0f);
-            glUniform1f(glGetUniformLocation(program, "u_skyTwilight"), 0.25f);
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilight"), 0.55f);
             glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"), 0.0f);
             const float leaked = SkyProbeLuma(
                 MeanOfRows(SkyHorizonRowMeans(program, probe, 0.0f, 0.005f, 0.0f, 6.2831853f, 64)));
@@ -5784,6 +6000,7 @@ void main() {
     glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 1.0f);
     glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0.2f);
     float largest_step = 0, brightest = 0;
+    float peak_time = 0, peak_offset = 0;
     for (const float time : {0.0f, 37.0f, 123.0f, 400.0f, 911.0f, 2750.0f}) {
         glUniform1f(glGetUniformLocation(program, "u_time"), time);
         float first = 0, previous = 0;
@@ -5794,7 +6011,11 @@ void main() {
             const auto pixels = probe.draw();
             for (std::size_t i = 0; i < pixels.size(); ++i) {
                 const float luma = SkyProbeLuma(glm::vec3(pixels[i]));
-                brightest = std::max(brightest, luma);
+                if (luma > brightest) {
+                    brightest = luma;
+                    peak_time = time;
+                    peak_offset = static_cast<float>(offset);
+                }
                 if (offset == 0 && i == 0) {
                     first = luma;
                 } else {
@@ -5806,9 +6027,21 @@ void main() {
         largest_step = std::max(largest_step, std::abs(first - previous));
     }
     EXPECT_GT(brightest, 0.02f);
-    // CPU evaluation of the base shader gives 0.00203411 at time 400,
-    // column 3302/4096; periodic noise and panels give a CPU maximum of 0.00153877.
+    EXPECT_LT(brightest, .105f) << "a curtain overwhelms the mid-dome sky";
     EXPECT_LT(largest_step, 0.0019f) << "adjacent-column aurora luma step";
+    // Revisit the brightest panel. Each gate alone must put it out.
+    glUniform1f(glGetUniformLocation(program, "u_time"), peak_time);
+    glUniform4f(glGetUniformLocation(program, "u_probe"), peak_offset, 0, 0, 0);
+    const auto closed = [&](float strength, float cloud, float storm) {
+        glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), strength);
+        glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), cloud);
+        glUniform1f(glGetUniformLocation(program, "u_stormSkyFloor"), storm);
+        for (const auto& pixel : probe.draw())
+            EXPECT_EQ(glm::vec3(pixel), glm::vec3(0));
+    };
+    closed(0, .2f, 0);
+    closed(1, .8f, 0);
+    closed(1, .2f, 1);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glUseProgram(0);
     glDeleteProgram(program);
@@ -6345,12 +6578,26 @@ TEST(RenderSmokeTest, WaterCausticsRetainPatternInNormalizedTarget) {
 }
 
 TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround) {
-    using Luminumbra::Rendering::WaterPass;
+    using namespace Luminumbra::Rendering;
     HiddenGlContext context;
     if (!context.ready())
         GTEST_SKIP() << context.error();
-    const GLuint program = LinkProgram({"water", "water.vert", "water.frag"});
+    // An empty draw sets the shipping material uniforms. Only the scene, camera
+    // and light inputs come from the probe.
+    RenderResourceRegistry resources;
+    WaterPass water;
+    water.init_shader(SourceRoot());
+    ASSERT_TRUE(water.shader() && water.shader()->IsValid());
+    RenderContext ctx;
+    ctx.registry = &resources;
+    ctx.screen_width = FullscreenFloatProbe::width;
+    ctx.screen_height = 1;
+    ctx.sun.direction = {0, -1, 0};
+    ctx.sun.color = glm::vec3(1);
+    water.execute(ctx, {}, Camera{});
+    const GLuint program = RenderProbe::Program(water.shader()->handle());
     ASSERT_NE(program, 0u);
+    glDisable(GL_CULL_FACE);
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
     FullscreenFloatProbe probe;
     glDisableVertexAttribArray(1);
@@ -6369,7 +6616,7 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     probe.texture(3, {glm::vec4(0.5f, 0.5f, 0.0f, 0.0f)});
     probe.texture(4, {glm::vec4(0.0f)});
     probe.texture(5, {glm::vec4(0.0f)});
-    const auto projection =
+    auto projection =
         Luminumbra::Rendering::ReversedZPerspective(glm::radians(60.0f), 1.0f, 0.1f, 3200.0f);
     auto view = glm::lookAt(glm::vec3(0, 1200, 0), glm::vec3(0), glm::vec3(0, 0, -1));
     const auto model = glm::scale(
@@ -6388,10 +6635,6 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     glUniform3f(glGetUniformLocation(program, "u_sun_direction"), 0, -1, 0);
     glUniform3f(glGetUniformLocation(program, "u_sun_color"), 1, 1, 1);
     glUniform3f(glGetUniformLocation(program, "u_sky_color"), 0.4f, 0.6f, 0.9f);
-    glUniform3f(glGetUniformLocation(program, "u_shallow_color"), 0.3f, 0.8f, 0.7f);
-    glUniform3f(glGetUniformLocation(program, "u_deep_color"), 0.02f, 0.18f, 0.34f);
-    glUniform1f(glGetUniformLocation(program, "u_water_depth_scaler"), 0.2f);
-    glUniform1f(glGetUniformLocation(program, "u_reflection_power"), 0.7f);
     const auto bed = [&](float height) {
         const auto clip = projection * view * glm::vec4(0, height, 0, 1);
         probe.texture(1, {glm::vec4(clip.z / clip.w)});
@@ -6446,9 +6689,20 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     const auto dim = pond(3.f, grey, .4f);
     RecordProperty("sky_response", std::to_string(body.b - dim.b));
     RecordProperty("pond_blue_minus_red", std::to_string(body.b - body.r));
-    EXPECT_GT(body.b - dim.b, .012f) << "absorption must not extinguish surface reflection";
+    EXPECT_GT(body.b - dim.b, .031f) << "absorption must not extinguish surface reflection";
     EXPECT_GT(body.b - body.r, .14f) << "submerged neutral bed needs a depth tint";
     EXPECT_GT(pond(3.f, grey + .1f, .9f).g - body.g, .01f) << "bed detail must transmit";
+    // A dark bed isolates the water tint. A neutral step measures how much of
+    // a stone's contrast survives refraction and the final straight-alpha blend.
+    const auto shallows = pond(.45f, glm::vec3(0), .9f);
+    RecordProperty("dark_shallows_green", std::to_string(shallows.g));
+    EXPECT_LT(shallows.g, .14f) << "shallow water paints a bright cyan layer over dark stone";
+    const auto stone = pond(1.5f, grey, .9f);
+    const auto lit_stone = pond(1.5f, grey + .1f, .9f);
+    RecordProperty("stone_contrast_green", std::to_string(lit_stone.g - stone.g));
+    RecordProperty("stone_contrast_blue", std::to_string(lit_stone.b - stone.b));
+    EXPECT_GT(lit_stone.g - stone.g, .039f) << "the shallow riverbed lost its contrast";
+    EXPECT_GT(lit_stone.b - stone.b, .045f);
     // Strong red soil under cool sky light. Measure after blending so an
     // extra copy of the unfiltered bank cannot hide in the alpha channel.
     const auto rim = pond(.45f, {.45f, .12f, .30f}, .9f);
@@ -6478,12 +6732,14 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
         glUniform1f(glGetUniformLocation(program, "u_time"), 0.f);
         return brightest;
     };
-    const float rim_foam = foam(.05f), bank_foam = foam(.2f);
+    const float rim_foam = foam(.05f), edge_foam = foam(.10f), bank_foam = foam(.2f);
     for (std::size_t i = 0; i < tints.size(); ++i)
         glUniform3fv(glGetUniformLocation(program, tints[i]), 1, &tint_values[i][0]);
     RecordProperty("rim_foam", std::to_string(rim_foam));
+    RecordProperty("edge_foam", std::to_string(edge_foam));
     RecordProperty("bank_foam", std::to_string(bank_foam));
     EXPECT_GT(rim_foam, .05f) << "the waterline lost its foam";
+    EXPECT_LT(edge_foam, .001f) << "quiet water ten centimetres deep still carries surf";
     EXPECT_LT(bank_foam, .01f) << "foam blobs cover the shelving bank";
     // The sun at five degrees: its intensity is still near full, its light is not.
     const auto sunset = [&](const glm::vec3& sun, float up, const glm::vec3& ambient, float power) {
@@ -6515,11 +6771,75 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     const float thin = bed(-1.f).a;
     glVertexAttrib3f(1, 1, 1, 0);
     const float film = bed(-1.f).a;
+    glVertexAttrib3f(1, 0, 0, 1);
     EXPECT_GT(open, .9f);
     EXPECT_NEAR(thin, open * .5f, .02f);
     EXPECT_LT(film, .01f) << "a thin film paints a slab over the ground";
+
+    // The underwater tint enters with depth. Switched on at one metre, it drew that depth
+    // line down the river at dusk.
+    glUniform3f(glGetUniformLocation(program, "u_incident_light"), .15f, .15f, .15f);
+    probe.texture(5, {glm::vec4(5.f, 28.f, 48.f, 255.f) / 255.f});
+    const auto above_line = bed(-.98f), below_line = bed(-1.02f);
+    RecordProperty("one_metre_step", std::to_string(below_line.b - above_line.b));
+    EXPECT_LT(std::abs(below_line.b - above_line.b), .008f) << "a border runs along the river";
+    probe.texture(5, {glm::vec4(0.0f)});
+    glUniform3fv(glGetUniformLocation(program, "u_incident_light"), 1, &full[0]);
+
+    // Along the river, 70 to 400 m away and seen from 15 m up: ripples too small to resolve
+    // must not leave dark lines. The camera lies on its side, so the row of pixels runs
+    // from far to near.
+    projection = Luminumbra::Rendering::ReversedZPerspective(glm::radians(10.f), 1.f, .1f, 3200.f);
+    view = glm::lookAt(glm::vec3(0, 15, 0), glm::vec3(0, 0, -120), glm::vec3(1, 0, 0));
+    matrix("u_view", view);
+    matrix("u_projection", projection);
+    matrix("u_inverse_view", glm::inverse(view));
+    matrix("u_inverse_projection", glm::inverse(projection));
+    matrix("u_view_projection", projection * view);
+    glUniform3f(glGetUniformLocation(program, "u_camera_pos"), 0, 15, 0);
+    glUniform3f(glGetUniformLocation(program, "u_sun_color"), 0, 0, 0);
+    probe.texture(1, {glm::vec4(.0002f)}); // the bed lies far behind the water
+    float widest = 0;
+    for (const float time : {0.f, 1.3f, 2.9f, 4.7f}) {
+        glUniform1f(glGetUniformLocation(program, "u_time"), time);
+        glClear(GL_COLOR_BUFFER_BIT);
+        const auto pixels = probe.draw();
+        for (std::size_t i = 1; i < 32; ++i) {
+            ASSERT_GT(pixels[i].a, 0.f);
+            widest = std::max(widest, std::abs(pixels[i].g - pixels[i - 1].g) / pixels[i].g);
+        }
+    }
+    RecordProperty("ripple_line_contrast", std::to_string(widest));
+    EXPECT_LT(widest, .12f) << "far ripples alias into dark stripes";
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
-    glDeleteProgram(program);
+}
+
+// The live river hands over to the far sheet, which the lighting pass shades. Any
+// difference between the two is a seam across the river.
+TEST(RenderSmokeTest, TheFarSheetHasTheColourOfTheLiveWater) {
+    const auto text = [](const char* name) {
+        std::ifstream in(std::string(LUMINUMBRA_SOURCE_ROOT) + "/res/shaders/" + name);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const auto shared = [](const std::string& source) {
+        const auto from = source.find("// --- Distant water,");
+        const auto to = source.find("// --- end of distant water ---");
+        return from == std::string::npos || to == std::string::npos
+                   ? std::string()
+                   : source.substr(from, to - from);
+    };
+    const auto live = text("water.frag"), far = text("lighting_pass.frag");
+    ASSERT_FALSE(shared(live).empty());
+    EXPECT_EQ(shared(live), shared(far));
+    std::ifstream in(std::string(LUMINUMBRA_SOURCE_ROOT) +
+                     "/src/luminumbra_client/rendering/passes/WaterPass.cpp");
+    const std::string pass(std::istreambuf_iterator<char>(in), {});
+    for (const char* color : {"vec3(0.06, 0.16, 0.13)", "vec3(0.015, 0.065, 0.095)"}) {
+        EXPECT_NE(far.find(color), std::string::npos) << color;
+        EXPECT_NE(pass.find(color), std::string::npos) << color;
+    }
+    EXPECT_NE(far.find("WATER_REFLECTION = 0.92;"), std::string::npos);
+    EXPECT_NE(pass.find("setFloat(\"u_reflection_power\", 0.92f)"), std::string::npos);
 }
 
 TEST(RenderSmokeTest, AerialHazeContinuesAcrossDistantTerrainAndLeavesOnlySkyClear) {
@@ -6585,7 +6905,7 @@ TEST(RenderSmokeTest, AerialHazeContinuesAcrossDistantTerrainAndLeavesOnlySkyCle
 }
 
 // A low sun leaves almost pure red. Scaling that hue to keep the luminance of HDR
-// sky light, behind mist that may hide 90% of the ground, painted dusk neon yellow.
+// sky light behind dense mist painted dusk neon yellow.
 TEST(RenderSmokeTest, LowSunMistStaysDimAndMutedOverTheGround) {
     HiddenGlContext context;
     if (!context.ready())
@@ -6630,7 +6950,10 @@ TEST(RenderSmokeTest, LowSunMistStaysDimAndMutedOverTheGround) {
             const float luma = glm::dot(glm::vec3(veil), glm::vec3(0.2126f, 0.7152f, 0.0722f));
             const float peak = std::max({veil.r, veil.g, veil.b});
             // The shader thins mist as the sun climbs, so only the lowest sun is dense.
-            EXPECT_GT(veil.a, height < 0.15f ? 0.8f : 0.15f) << "the scene must exercise mist";
+            EXPECT_GT(veil.a, 0.15f) << "the scene must exercise mist";
+            if (height < 0.3f) {
+                EXPECT_NEAR(veil.a, .55f, .001f) << "only the valley contribution is capped";
+            }
             EXPECT_GT(luma, 0.05f) << "lit mist must not turn black";
             EXPECT_LT(peak, 0.6f) << "mist outshines the ground, sun path green " << sun_path.g
                                   << ", sun height " << height;
@@ -7545,11 +7868,31 @@ TEST(RenderSmokeTest, RoughAmbientReflectionMatchesIntegratedGgx) {
     const auto grazing_gloss = render(0.05f, 0.0f);
     EXPECT_GT(grazing_gloss.r, 0.8f);
     EXPECT_LE(grazing_gloss.r, 1.0f);
-    for (const float ndv : {1.0f, 0.1f}) {
-        const auto matte_water = render(1.0f, ndv, 200);
-        EXPECT_FLOAT_EQ(matte_water.r, 4.0f / 255.0f);
-        EXPECT_FLOAT_EQ(matte_water.g, 4.0f / 255.0f);
-        EXPECT_FLOAT_EQ(matte_water.b, 4.0f / 255.0f);
+    // Far water continues the live water, so it keeps that look and not a matte sheet. The probe
+    // has no sun, so no glint, and the shader has the default sky and light of the live surface.
+    const auto far_water = [&](float up) {
+        const glm::vec3 shallow(0.06f, 0.16f, 0.13f), deep(0.015f, 0.065f, 0.095f);
+        const glm::vec3 sky(0.45f, 0.68f, 0.95f);
+        const auto smooth = [](float edge, float x) {
+            const float t = std::clamp(x / edge, 0.0f, 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+        };
+        const float haze = 1.2f * glm::dot(sky, glm::vec3(0.2126f, 0.7152f, 0.0722f));
+        const auto above = glm::mix(glm::vec3(haze), sky, smooth(1.0f, up));
+        const auto mirrored = glm::mix(deep, above, glm::mix(0.45f, 1.0f, smooth(0.5f, up)));
+        const float fresnel = glm::mix(0.08f, 0.95f, std::pow(1.0f - up, 3.0f));
+        const auto linear = glm::mix(glm::mix(shallow, deep, 0.6f), mirrored * 0.92f, fresnel);
+        return display.pixel(glm::vec4(linear, 1.0f));
+    };
+    for (const float ndv : {1.0f, 0.5f, 0.1f}) {
+        SCOPED_TRACE(::testing::Message() << "far water N.V=" << ndv);
+        const auto expected = far_water(ndv);
+        for (const float roughness : {0.2f, 1.0f}) {
+            const auto water = render(roughness, ndv, 200);
+            EXPECT_NEAR(water.r, expected.r, 0.01);
+            EXPECT_NEAR(water.g, expected.g, 0.01);
+            EXPECT_NEAR(water.b, expected.b, 0.01);
+        }
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glDeleteProgram(program);
@@ -11564,6 +11907,20 @@ public:
         glViewport(0, 0, 1, 1);
         return glGetError() == GL_NO_ERROR;
     }
+    // Where the depth buffer puts a drawn point. The corners are pushed back by the bias along
+    // their own view rays, as (p, r / (r + bias)); the last component is interpolated between.
+    glm::vec3 RasterPoint(const glm::vec3& point, double bias) const {
+        glm::dvec3 weights =
+            glm::inverse(glm::dmat3(view_corners_[0], view_corners_[1], view_corners_[2])) *
+            glm::dvec3(point);
+        weights /= weights.x + weights.y + weights.z;
+        double shortening = 0;
+        for (int i = 0; i < 3; ++i) {
+            const double radius = glm::length(view_corners_[i]);
+            shortening += weights[i] * radius / (radius + bias);
+        }
+        return glm::vec3(glm::dvec3(point) / shortening);
+    }
     Pixel Draw(const Camera& camera,
                const glm::vec3& relative,
                float bias,
@@ -11654,6 +12011,10 @@ public:
             FarTileVertex encoded;
             ASSERT_TRUE(
                 EncodeFarTileVertex({local.x, local.y, local.z}, {0, 0, 1}, 1, 512, encoded));
+            const auto drawn = DecodeFarTilePosition(encoded, 512);
+            view_corners_[mesh.vertices.size()] =
+                glm::dmat3(rotation) *
+                (glm::dvec3(drawn.x, drawn.y, drawn.z) - glm::dvec3(256) + glm::dvec3(relative));
             mesh.vertices.push_back(encoded);
         }
         mesh.indices = {0, 1, 2};
@@ -11950,6 +12311,7 @@ private:
     bool ordinary_input_ = false;
     GLuint ordinary_vbo_ = 0;
     glm::dvec3 geometry_origin_{};
+    std::array<glm::dvec3, 3> view_corners_{};
     // Alternate vertex layouts require individually mutable VAOs.
     FarVolumeGlDriver attribute_driver_{FarVolumeGlPoolConfig{0, 0, 0}};
     std::unique_ptr<FarVolumeGpuAllocation> allocation_;
@@ -11990,7 +12352,9 @@ TEST(RenderSmokeTest, FarWorldRayDepthBothPlanesAwayDirectionAndTierPriority) {
                     static_cast<float>(Luminumbra::World::FarWantedRadiusMeters(tier));
                 const auto pixel = probe.Draw(camera, relative, bias, outer);
                 EXPECT_NEAR(pixel.depth,
-                            RayDepthExpected(unbiased.position, bias, camera.GetFarPlane()),
+                            RayDepthExpected(probe.RasterPoint(unbiased.position, bias),
+                                             0,
+                                             camera.GetFarPlane()),
                             1e-9);
                 EXPECT_NEAR(
                     glm::length(pixel.position) - glm::length(unbiased.position), bias, .005);
@@ -12025,7 +12389,8 @@ TEST(RenderSmokeTest, FarWorldRayBiasElevatedPitchedUnbiasedClipsAndJitterMotion
         const glm::vec2 jitter(.03f, -.02f);
         const auto unbiased = probe.Draw(camera, relative, 0, 1040, jitter);
         const auto biased = probe.Draw(camera, relative, 32, 1040, jitter);
-        EXPECT_NEAR(biased.depth, RayDepthExpected(unbiased.position, 32, 17408), 1e-9);
+        const auto raster_point = probe.RasterPoint(unbiased.position, 32);
+        EXPECT_NEAR(biased.depth, RayDepthExpected(raster_point, 0, 17408), 1e-9);
         EXPECT_NEAR(glm::length(biased.position) - glm::length(unbiased.position), 32, .001);
         EXPECT_EQ(biased.albedo, unbiased.albedo);
         EXPECT_NEAR(biased.motion.x, 0, 1e-5);
@@ -12038,7 +12403,7 @@ TEST(RenderSmokeTest, FarWorldRayBiasElevatedPitchedUnbiasedClipsAndJitterMotion
         EXPECT_NEAR(clip.y / clip.w, 0, 1e-5);
         const auto reconstructed = glm::inverse(projection) * glm::vec4(0, 0, biased.depth, 1);
         EXPECT_NEAR(
-            glm::length(glm::vec3(reconstructed) / reconstructed.w - biased.position), 0, .002);
+            glm::length(glm::vec3(reconstructed) / reconstructed.w - raster_point), 0, .002);
         const auto shifted_unbiased =
             probe.Draw(camera, relative, 0, 1040, jitter, 0, true, true, camera.Right * 20.0f);
         const auto shifted_biased =
@@ -13682,16 +14047,18 @@ void CheckDirectFarWorldReload(bool prepare_first) {
                 uniforms.Reset();
             }
             EXPECT_EQ(ReadIntUniform(program, "u_farWorldLadder"), 0);
-            EXPECT_EQ(PreprocessedLinkedFragment(shader.handle()).find("gl_FragDepth =") !=
-                          std::string::npos,
-                      ladder_variant);
+            const auto linked = PreprocessedLinkedFragment(shader.handle());
+            EXPECT_EQ(linked.find("depthPosition") != std::string::npos, ladder_variant);
+            EXPECT_EQ(linked.find("gl_FragDepth ="), std::string::npos);
             EXPECT_EQ(glGetError(), GL_NO_ERROR);
         }
     }
 }
 } // namespace
 
-TEST(RenderSmokeTest, FarWorldLegacyLinkedProgramsHaveNoDepthWritesAndLadderVariantsDo) {
+// Assigning the fragment depth anywhere in a linked program turns off the early depth test for
+// everything that program draws, near land included.
+TEST(RenderSmokeTest, FarWorldLandProgramsNeverAssignFragmentDepth) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
     GBufferPass pass;
@@ -13704,34 +14071,147 @@ TEST(RenderSmokeTest, FarWorldLegacyLinkedProgramsHaveNoDepthWritesAndLadderVari
                                      pass.skinned_mesh_shader(mode).get()}) {
             ASSERT_TRUE(shader->IsValid()) << shader->Diagnostic();
             const auto source = PreprocessedLinkedFragment(shader->handle());
-            if (mode == FarWorldMode::Legacy) {
-                EXPECT_EQ(source.find("gl_FragDepth"), std::string::npos);
-                EXPECT_EQ(source.find("u_farRayBiasMeters"), std::string::npos);
-                EXPECT_EQ(source.find("depthPosition"), std::string::npos);
-                EXPECT_EQ(source.find("nearDepthUpperBound"), std::string::npos);
-            } else {
-                EXPECT_NE(source.find("gl_FragDepth = gl_FragCoord.z;"), std::string::npos);
-                EXPECT_NE(source.find("gl_FragDepth = biasedDepth;"), std::string::npos);
-                const auto bound = source.find(
-                    "float nearDepthUpperBound = uintBitsToFloat(floatBitsToUint(1.0) + 1u);");
-                const auto correction =
-                    source.find("if (biasedDepth > 1.0 && biasedDepth <= nearDepthUpperBound)\n"
-                                "            biasedDepth = 1.0;");
-                const auto guard = source.find(
-                    "if (isnan(biasedDepth) || isinf(biasedDepth) || biasedDepth < 0.0 || "
-                    "biasedDepth > 1.0)\n            discard;");
-                ASSERT_NE(bound, std::string::npos);
-                ASSERT_NE(correction, std::string::npos);
-                ASSERT_NE(guard, std::string::npos);
-                EXPECT_LT(bound, correction);
-                EXPECT_LT(correction, guard);
-                EXPECT_LT(guard, source.find("gl_FragDepth = biasedDepth;"));
-            }
+            EXPECT_EQ(source.find("gl_FragDepth"), std::string::npos);
+            const bool ladder = mode == FarWorldMode::Ladder;
+            EXPECT_EQ(source.find("u_farRayBiasMeters") != std::string::npos, ladder);
+            EXPECT_EQ(source.find("depthPosition") != std::string::npos, ladder);
         }
     }
     pass.destroy_instanced_static_mesh();
     pass.destroy_skinned_mesh();
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// The vertex stage biases the corners of a triangle. Inside it, the raster depth must still lie
+// one bias behind the drawn surface, on real cell sizes, up close, from above and at a grazing
+// angle. The position output carries the bias exact to the pixel.
+TEST(RenderSmokeTest, FarWorldRasterDepthKeepsTheBiasInsideEveryTriangle) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    constexpr int size = 128, cells = 48;
+    Shader shader((SourceRoot() / "res/shaders/g_buffer.vert").string().c_str(),
+                  (SourceRoot() / "res/shaders/g_buffer.frag").string().c_str(),
+                  {},
+                  {"LUMINUMBRA_FAR_WORLD_LADDER 1"});
+    ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+    const GLuint program = RenderProbe::Program(shader.handle());
+    const auto at = [&](const char* name) {
+        return glGetUniformLocation(program, name);
+    };
+    std::array<GLuint, 2> images{};
+    GLuint framebuffer = 0, vertices = 0, array = 0;
+    glGenFramebuffers(1, &framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glGenTextures(2, images.data());
+    glBindTexture(GL_TEXTURE_2D, images[0]);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32F, size, size);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, images[0], 0);
+    glBindTexture(GL_TEXTURE_2D, images[1]);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT32F, size, size);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, images[1], 0);
+    ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    glGenVertexArrays(1, &array);
+    glBindVertexArray(array);
+    glGenBuffers(1, &vertices);
+    glBindBuffer(GL_ARRAY_BUFFER, vertices);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glVertexAttrib4f(1, 0, 0, 0, 0);
+    glVertexAttribI1ui(2, 1);
+    glVertexAttribI1ui(8, 0);
+    glUseProgram(program);
+    // Array and plain samplers must not share a unit.
+    glUniform1i(at("u_materialLUT"), 0);
+    for (const char* sampler :
+         {"u_terrainTextures", "u_terrainNormals", "u_terrainRoughness", "u_skinnedTextures"})
+        glUniform1i(at(sampler), 1);
+    glUniform1i(at("u_farWorldLadder"), 1);
+    glUniform1f(at("u_farTileEdge"), 32768); // Positions below are in metres, height in quarters.
+    glUniform1f(at("u_farOuterRadius"), 1e6f);
+    glViewport(0, 0, size, size);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glEnable(GL_CLIP_DISTANCE0);
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_GREATER);
+    glDepthMask(GL_TRUE);
+    glClearDepth(0);
+    for (std::size_t tier = 1; tier <= Luminumbra::World::kFarTierCount; ++tier) {
+        const auto dimensions = Luminumbra::World::FarTierAt(tier);
+        ASSERT_TRUE(dimensions);
+        if (!dimensions)
+            return;
+        const float spacing = static_cast<float>(dimensions->sample_spacing_meters);
+        const float bias = spacing / 2;
+        // From the inner edge of the tier, and right behind the near guard, where a coarse tile
+        // stands in for finer ones that have not arrived.
+        for (const float start : {std::max(128 * spacing, 176.0f), 176.0f}) {
+            for (const float height : {2.0f, 60.0f, 900.0f}) {
+                SCOPED_TRACE(::testing::Message()
+                             << "tier " << tier << " start " << start << " height " << height);
+                std::vector<glm::vec3> grid;
+                const auto corner = [&](int x, int z) {
+                    const float hill = std::sin(x * 1.7f) * std::cos(z * 2.3f) * spacing * .3f;
+                    return glm::vec3(
+                        (x - cells / 2) * spacing, (hill - height) / 4, -start - z * spacing);
+                };
+                for (int z = 0; z < cells; ++z)
+                    for (int x = 0; x < cells; ++x)
+                        for (const auto& [dx, dz] :
+                             {std::pair{0, 0}, {1, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 1}})
+                            grid.push_back(corner(x + dx, z + dz));
+                glBufferData(GL_ARRAY_BUFFER,
+                             static_cast<GLsizeiptr>(grid.size() * sizeof(glm::vec3)),
+                             grid.data(),
+                             GL_STATIC_DRAW);
+                const float aim = start + spacing * 4;
+                Camera camera({0, 0, 0}, {0, 1, 0}, -90, -glm::degrees(std::atan2(height, aim)));
+                camera.SelectFarWorldPlane(FarWorldMode::Ladder);
+                // About eight cells across, so that land seen edge-on still covers many pixels.
+                camera.Zoom = glm::degrees(std::atan2(8 * spacing, start));
+                const auto view = camera.GetViewMatrix();
+                const auto projection = camera.GetProjectionMatrix(size, size);
+                glUniformMatrix4fv(at("view"), 1, GL_FALSE, &view[0][0]);
+                glUniformMatrix4fv(at("projection"), 1, GL_FALSE, &projection[0][0]);
+                glUniform1f(at("u_farRayBiasMeters"), bias);
+                glClearColor(0, 0, 0, 0);
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(grid.size()));
+                std::vector<glm::vec4> positions(size * size);
+                std::vector<float> depths(size * size);
+                glReadPixels(0, 0, size, size, GL_RGBA, GL_FLOAT, positions.data());
+                glReadPixels(0, 0, size, size, GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
+                int drawn = 0;
+                double worst = 0;
+                for (std::size_t i = 0; i < depths.size(); ++i) {
+                    if (depths[i] <= 0)
+                        continue;
+                    ++drawn;
+                    // depth = (P22 z + P32) / -z along the pixel's ray.
+                    const double z = -static_cast<double>(projection[3][2]) /
+                                     (static_cast<double>(depths[i]) + projection[2][2]);
+                    const glm::dvec3 exact(positions[i]);
+                    worst = std::max(worst, std::abs(z / exact.z - 1) * glm::length(exact));
+                }
+                EXPECT_GT(drawn, 100);
+                // Whole cells at their own distance are far finer than this. The bound is for
+                // the coarsest cell, 64 m, seen from 176 m.
+                EXPECT_LT(worst, bias * (start > 176 || tier == 1 ? .01 : .05));
+                RecordProperty("worst_bias_error_tier_" + std::to_string(tier) + "_" +
+                                   std::to_string(static_cast<int>(start)) + "_" +
+                                   std::to_string(static_cast<int>(height)),
+                               std::to_string(worst / bias));
+            }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDisable(GL_CLIP_DISTANCE0);
+    glUseProgram(0);
+    glDeleteBuffers(1, &vertices);
+    glDeleteVertexArrays(1, &array);
+    glDeleteTextures(2, images.data());
+    glDeleteFramebuffers(1, &framebuffer);
 }
 
 TEST(RenderSmokeTest, FarWorldProductionDefineInjectionHandlesHeadersAndReload) {
@@ -13807,7 +14287,7 @@ TEST(RenderSmokeTest, FarWorldProductionDefineInjectionHandlesHeadersAndReload) 
                 EXPECT_EQ(RenderProbe::LinkedSource(shader.handle(), GL_FRAGMENT_SHADER), expected);
                 const auto check_variant = [&] {
                     const auto preprocessed = PreprocessedLinkedFragment(shader.handle());
-                    EXPECT_EQ(preprocessed.find("gl_FragDepth") != std::string::npos, ladder);
+                    EXPECT_EQ(preprocessed.find("depthPosition") != std::string::npos, ladder);
                     // An active linked bias uniform proves the compiler saw the
                     // define outside the leading/trailing comments.
                     EXPECT_EQ(glGetUniformLocation(RenderProbe::Program(shader.handle()),
@@ -16647,12 +17127,15 @@ TEST(RenderSmokeTest, AllocationLedgerPipelineReconcilesTexturesAtEachRenderScal
                                 "terrain_normal",
                                 "terrain_roughness",
                                 "skinned_array",
+                                "skinned_normal",
                                 "taau_history_0",
                                 "taau_history_1",
                                 "shadow_tint_cascades"}) {
             EXPECT_GT(LedgerBytes(ledger, name), 0u) << name;
         }
         EXPECT_EQ(LedgerBytes(ledger, "terrain_roughness"), 27962020u);
+        EXPECT_EQ(LedgerBytes(ledger, "skinned_array"), 349524u);
+        EXPECT_EQ(LedgerBytes(ledger, "skinned_normal"), 349524u);
         EXPECT_EQ(LedgerBytes(ledger, "taau_history_0"), 32u * 24u * 8u);
         EXPECT_EQ(LedgerBytes(ledger, "taau_history_1"), 32u * 24u * 8u);
         EXPECT_EQ(LedgerBytes(ledger, "taau_depth_0"), 32u * 24u * 4u);
@@ -16694,6 +17177,7 @@ TEST(RenderSmokeTest, TexturePoolResizeReconcilesLiveMipStorageAndReturnsToBasel
                                 "terrain_normal",
                                 "terrain_roughness",
                                 "skinned_array",
+                                "skinned_normal",
                                 "material_lut"}) {
             const auto entry = std::find_if(
                 ledger.begin(), ledger.end(), [&](const auto& row) { return row.name == name; });
@@ -16836,6 +17320,292 @@ TEST(RenderSmokeTest, SettledPreparationHasNoScratchAllocationsAndPreservesSubmi
         EXPECT_EQ(read_albedo(), expected_albedo);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
+}
+
+TEST(RenderSmokeTest, DrawPreparationTracksReorderingPruningAndInvalidWater) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto switches = PerfLeverSwitches::Parse("");
+    const PerfLeverProbe::Queries ids{};
+    PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
+    const auto owner = [](int x) {
+        auto chunk = std::make_unique<Luminumbra::Chunk>(Luminumbra::IVec3{x, 0, 0});
+        chunk->mesh_vertices.resize(3);
+        chunk->mesh_indices = {0, 1, 2};
+        return chunk;
+    };
+    const auto first = owner(0);
+    const auto second = owner(1);
+    const auto replacement = owner(0);
+    RenderPipeline pipeline;
+    const auto check = [&](const std::vector<Luminumbra::Chunk*>& chunks,
+                           std::size_t terrain,
+                           std::size_t rebuilt,
+                           bool skip,
+                           std::size_t failures = 0) {
+        EXPECT_EQ(TerrainCullingTestPeer::PrepareInventory(pipeline, chunks), terrain);
+        const auto& counts = pipeline.get_last_render_pass_stats().preparation;
+        EXPECT_EQ(counts.snapshots_rebuilt, rebuilt);
+        EXPECT_EQ(counts.snapshots_reused + counts.snapshots_rebuilt, chunks.size());
+        EXPECT_EQ(counts.water_scans_skipped, skip ? 1u : 0u);
+        EXPECT_EQ(pipeline.get_last_mesh_upload_stats().water_upload_failures, failures);
+    };
+    check({first.get(), second.get()}, 2, 2, false);
+    check({first.get(), second.get()}, 2, 0, true);
+    check({second.get(), first.get()}, 2, 2, false);
+    check({second.get(), replacement.get()}, 2, 1, false);
+    replacement->mesh_indices.clear();
+    check({second.get(), replacement.get()}, 1, 1, true);
+    replacement->mesh_vertices.clear();
+    check({second.get(), replacement.get()}, 1, 1, true);
+    check({second.get()}, 1, 0, false);
+    // Unequal empty/nonempty arrays must be retried even on a snapshot hit.
+    second->water_mesh_vertices.resize(3);
+    check({second.get()}, 1, 1, false, 1);
+    check({second.get()}, 1, 0, false, 1);
+    second->water_mesh_vertices.clear();
+    check({second.get()}, 1, 1, false);
+    check({second.get()}, 1, 0, true);
+    check({}, 0, 0, false);
+}
+
+TEST(RenderSmokeTest, DrawPreparationMatchesRebuildThroughWorldAndResourceChanges) {
+    using namespace Luminumbra::Rendering;
+    using namespace Luminumbra::Client::ScenarioHarness;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    struct Frame {
+        std::vector<std::byte> commands, origins, color, motion, output;
+        std::vector<glm::mat4> models;
+        std::vector<std::uint32_t> elements;
+        glm::vec2 jitter{};
+    };
+    const auto make_chunk = [](int x) {
+        auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3{x, 0, 0});
+        chunk->set_state(Luminumbra::ChunkState::Ready);
+        chunk->mesh_vertices = {{{0, 4, 0}, {0, 1, 0}, 3u},
+                                {{0, 4, 16}, {0, 1, 0}, 3u},
+                                {{16, 4, 0}, {0, 1, 0}, 3u},
+                                {{16, 4, 16}, {0, 1, 0}, 3u}};
+        chunk->mesh_indices = {0u, 1u, 2u, 2u, 1u, 3u};
+        chunk->water_mesh_vertices = chunk->mesh_vertices;
+        for (auto& vertex : chunk->water_mesh_vertices) {
+            vertex.position.y = 6.0f;
+            vertex.material_id = 0;
+        }
+        chunk->water_mesh_indices = chunk->mesh_indices;
+        chunk->mesh_version.store(1u);
+        chunk->water_mesh_version.store(1u);
+        return chunk;
+    };
+    const auto sequence = [&](bool reuse, std::vector<Frame>& frames) {
+        const auto switches = PerfLeverSwitches::Parse(reuse ? "" : "draw_preparation_reuse");
+        ASSERT_TRUE(switches.Error().empty());
+        const PerfLeverProbe::Queries ids{};
+        PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
+        arm.dry_water = false;
+        RenderPipeline pipeline;
+        pipeline.enable_static_model_content(false);
+        ASSERT_TRUE(pipeline.startup(64, 64, SourceRoot()));
+        TerrainCullingTestPeer::SetUploadClock(pipeline, [] { return 0.0; });
+        pipeline.set_far_world_mode(FarWorldMode::Legacy);
+        pipeline.set_far_lod_enabled(false);
+        pipeline.set_taau_enabled(true);
+        pipeline.set_time_of_day(0.25f);
+        pipeline.set_time_of_day_hold(true);
+        Luminumbra::Systems::SHIELD_WorldSystem world(
+            nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+        const auto first = make_chunk(0);
+        ASSERT_TRUE(world.adopt_streamed_chunk(first));
+        entt::registry registry;
+        Camera camera({14, 18, 8}, {0, 1, 0}, -90, -89);
+        const auto read = [&](GLuint texture, GLenum format, std::size_t channels) {
+            std::vector<std::byte> result(pipeline.internal_width() * pipeline.internal_height() *
+                                          channels * sizeof(float));
+            glGetTextureImage(
+                texture, 0, format, GL_FLOAT, static_cast<GLsizei>(result.size()), result.data());
+            return result;
+        };
+        const auto draw =
+            [&](std::size_t water_count, std::size_t changed, bool rebuild_list, bool skip_scan) {
+                SCOPED_TRACE(frames.size());
+                // The injected zero-elapsed upload clock keeps two-chunk loading settlement
+                // deterministic regardless of host scheduling pauses.
+                pipeline.render_frame(
+                    registry, world, camera, 0.0f, false, UploadPresentation::Loading);
+                ASSERT_TRUE(pipeline.render_uploads_settled());
+                const auto& stats = pipeline.get_last_render_pass_stats();
+                const auto& counts = stats.preparation;
+                ASSERT_GT(stats.terrain_draws, 0u);
+                EXPECT_EQ(stats.water_draws, water_count);
+                EXPECT_EQ(counts.snapshots_rebuilt + counts.snapshots_reused, stats.snapshot_count);
+                EXPECT_EQ(stats.snapshot_count, world.renderable_chunks_view().size());
+                EXPECT_EQ(counts.snapshots_rebuilt, reuse ? changed : stats.snapshot_count);
+                EXPECT_EQ(counts.water_lists_rebuilt, (!reuse || rebuild_list) ? 1u : 0u);
+                EXPECT_EQ(counts.water_lists_reused, (reuse && !rebuild_list) ? 1u : 0u);
+                EXPECT_EQ(counts.water_scans_skipped, (reuse && skip_scan) ? 1u : 0u);
+
+                auto& frame = frames.emplace_back();
+                const auto commands = pipeline.terrain_command_bytes();
+                ASSERT_FALSE(commands.empty());
+                frame.commands.assign(commands.begin(), commands.end());
+                const auto origins = std::as_bytes(pipeline.terrain_origins());
+                frame.origins.assign(origins.begin(), origins.end());
+                // Handles are scoped to each registry. Check exact generations against
+                // that arm's resident records, then compare logical draws across arms.
+                const auto draws = pipeline.prepared_water_draws();
+                ASSERT_EQ(draws.size(), water_count);
+                if (water_count != 0) {
+                    for (const auto* owner : world.renderable_chunks_view()) {
+                        if (owner->water_mesh_indices.empty()) {
+                            continue;
+                        }
+                        ASSERT_LT(frame.models.size(), draws.size());
+                        const auto& item = draws[frame.models.size()];
+                        EXPECT_EQ(item.geometry,
+                                  TerrainCullingTestPeer::WaterGeometry(pipeline, owner->get_id()));
+                        EXPECT_EQ(item.element_count, owner->water_mesh_indices.size());
+                        frame.models.push_back(item.model);
+                        frame.elements.push_back(item.element_count);
+                    }
+                    EXPECT_EQ(frame.models.size(), water_count);
+                }
+                const auto& lit = pipeline.lighting_fbo();
+                const auto& gbuffer = pipeline.gbuffer();
+                frame.color = read(RenderProbe::Name(lit, lit.scene.color), GL_RGBA, 4);
+                frame.motion = read(RenderProbe::Name(gbuffer, gbuffer.motion()), GL_RG, 2);
+                frame.jitter = pipeline.taau_jitter_ndc();
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+                frame.output.resize(64 * 64 * 4);
+                glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, frame.output.data());
+                ASSERT_EQ(glGetError(), GL_NO_ERROR);
+            };
+        draw(1, 1, true, false);
+        camera.Position.x += 0.5f;
+        draw(1, 0, false, false);
+        camera.Position.x += 0.25f;
+        draw(1, 0, false, true);
+        const auto second = make_chunk(1);
+        ASSERT_TRUE(world.adopt_streamed_chunk(second));
+        // Insertion may reorder the entire world view.
+        const auto& streamed = world.renderable_chunks_view();
+        ASSERT_EQ(streamed.size(), 2u);
+        draw(2, streamed.front() == first.get() ? 1u : 2u, true, false);
+        first->mesh_vertices.back().position.y += 1.0f;
+        ++first->mesh_version;
+        draw(2, 1, false, false);
+        first->near_terrain_snapshot.store(
+            std::make_shared<Luminumbra::World::NearTerrainMeshSnapshot>());
+        draw(2, 1, false, true);
+        first->mark_voxel_data_dirty();
+        draw(2, 1, false, true);
+        first->water_mesh_vertices.back().position.y += 0.5f;
+        ++first->water_mesh_version;
+        draw(2, 1, true, false);
+        pipeline.set_isolation_config({.layer_mask = IsolationLayer::All & ~IsolationLayer::Water,
+                                       .backdrop = BackdropMode::Scene});
+        draw(0, 0, true, false);
+        pipeline.set_isolation_config({});
+        draw(2, 0, true, true);
+        // Shading quality is live but does not change world-space draw items.
+        pipeline.set_ssao_quality(1);
+        draw(2, 0, false, true);
+        pipeline.clear_all_chunk_data();
+        draw(2, 2, true, false);
+        second->water_mesh_vertices.clear();
+        second->water_mesh_indices.clear();
+        ++second->water_mesh_version;
+        draw(1, 1, true, false);
+        pipeline.shutdown();
+    };
+
+    std::vector<Frame> reference, cached;
+    ASSERT_NO_FATAL_FAILURE(sequence(false, reference));
+    ASSERT_NO_FATAL_FAILURE(sequence(true, cached));
+    ASSERT_EQ(cached.size(), 13u);
+    ASSERT_EQ(reference.size(), cached.size());
+    EXPECT_NE(reference.at(1).jitter, reference.at(2).jitter);
+    EXPECT_NE(reference.at(1).motion, reference.at(2).motion);
+    EXPECT_NE(reference.at(7).color, reference.at(8).color);
+    for (std::size_t i = 0; i < reference.size(); ++i) {
+        SCOPED_TRACE(i);
+        const auto& expected = reference.at(i);
+        const auto& actual = cached.at(i);
+        EXPECT_EQ(actual.commands, expected.commands);
+        EXPECT_EQ(actual.origins, expected.origins);
+        EXPECT_EQ(actual.models, expected.models);
+        EXPECT_EQ(actual.elements, expected.elements);
+        EXPECT_EQ(actual.jitter, expected.jitter);
+        EXPECT_EQ(actual.motion, expected.motion);
+        EXPECT_EQ(actual.color, expected.color);
+        EXPECT_EQ(actual.output, expected.output);
+    }
+}
+
+TEST(RenderSmokeTest, LoadingUploadSettlementUsesDeterministicClockAndBoundsDelayedDrain) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    RenderPipeline pipeline;
+    pipeline.enable_static_model_content(false);
+    ASSERT_TRUE(pipeline.startup(64, 64, SourceRoot()));
+    pipeline.set_far_world_mode(FarWorldMode::Legacy);
+    pipeline.set_far_lod_enabled(false);
+    pipeline.set_taau_enabled(false);
+    Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    const auto make_chunk = [](int x) {
+        auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3{x, 0, 0});
+        chunk->set_state(Luminumbra::ChunkState::Ready);
+        chunk->mesh_vertices = {{{0, 4, 0}, {0, 1, 0}, 3u},
+                                {{0, 4, 16}, {0, 1, 0}, 3u},
+                                {{16, 4, 0}, {0, 1, 0}, 3u},
+                                {{16, 4, 16}, {0, 1, 0}, 3u}};
+        chunk->mesh_indices = {0u, 1u, 2u, 2u, 1u, 3u};
+        chunk->water_mesh_vertices = chunk->mesh_vertices;
+        for (auto& vertex : chunk->water_mesh_vertices) {
+            vertex.position.y = 6.0f;
+            vertex.material_id = 0;
+        }
+        chunk->water_mesh_indices = chunk->mesh_indices;
+        chunk->mesh_version.store(1u);
+        chunk->water_mesh_version.store(1u);
+        return chunk;
+    };
+    ASSERT_TRUE(world.adopt_streamed_chunk(make_chunk(0)));
+    ASSERT_TRUE(world.adopt_streamed_chunk(make_chunk(1)));
+    entt::registry registry;
+    Camera camera({16, 18, 8}, {0, 1, 0}, -90, -89);
+
+    // An elapsed time beyond the 16 ms loading budget allows exactly one progress
+    // upload per lane per frame, deferring the second chunk without drawing early.
+    double injected_elapsed_ms = kLoadingUploadLimits.milliseconds + 4.0;
+    TerrainCullingTestPeer::SetUploadClock(pipeline, [&] { return injected_elapsed_ms; });
+    pipeline.clear_all_chunk_data();
+    pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Loading);
+    EXPECT_FALSE(pipeline.render_uploads_settled());
+    EXPECT_EQ(pipeline.get_last_mesh_upload_stats().terrain_budget.attempts, 1u);
+    EXPECT_EQ(pipeline.get_last_mesh_upload_stats().water_budget.attempts, 1u);
+    EXPECT_EQ(pipeline.get_last_mesh_upload_stats().terrain_uploads_deferred, 1u);
+    EXPECT_EQ(pipeline.get_last_mesh_upload_stats().water_uploads_deferred, 1u);
+    EXPECT_TRUE(pipeline.frame_stage_trace().empty());
+
+    // The second loading frame finishes both remaining uploads even while still over budget.
+    pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Loading);
+    ASSERT_TRUE(pipeline.render_uploads_settled());
+    EXPECT_FALSE(pipeline.frame_stage_trace().empty());
+    EXPECT_EQ(pipeline.get_last_render_pass_stats().terrain_draws, 2u);
+    EXPECT_EQ(pipeline.get_last_render_pass_stats().water_draws, 2u);
+
+    // With a zero-elapsed deterministic clock, clearing both chunks settles in one frame.
+    injected_elapsed_ms = 0.0;
+    pipeline.clear_all_chunk_data();
+    pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Loading);
+    ASSERT_TRUE(pipeline.render_uploads_settled());
+    EXPECT_EQ(pipeline.get_last_render_pass_stats().terrain_draws, 2u);
+    EXPECT_EQ(pipeline.get_last_render_pass_stats().water_draws, 2u);
+    pipeline.shutdown();
 }
 
 TEST(RenderSmokeTest, WaterOnlyOwnerSubmitsWaterAndTracksTerrainPresence) {
@@ -17598,7 +18368,7 @@ TEST(RenderSmokeTest, FullMoonIsCompactAndBrightWhenInFrame) {
     capture.Init(false);
     ASSERT_FALSE(HasFatalFailure());
     const auto sun = ComputeSunGeometry(.5f, -kSeasonalTiltAmplitude);
-    const auto toward = -ComputeMoonGeometry(sun.angleRad, sun.tiltZ, sun.direction).direction;
+    const auto toward = -ComputeMoonGeometry(sun.direction).direction;
     // Even in winter (the lowest midnight moon), its lower limb is above
     // both default timelapse frusta. Include the full five-degree soft limb.
     for (const auto& view : {Luminumbra::TimelapseVista::GroveFraming(glm::vec3(0)),
@@ -17613,16 +18383,22 @@ TEST(RenderSmokeTest, FullMoonIsCompactAndBrightWhenInFrame) {
     capture.camera.updateCameraVectors();
     constexpr int width = ControlledSkyCapture::width, height = ControlledSkyCapture::height;
     for (const bool lut : {false, true}) {
+        capture.moon_illumination = 0;
+        const auto dark = capture.Draw(.5f, -kSeasonalTiltAmplitude, 0, lut);
+        ASSERT_EQ(dark.size(), ControlledSkyCapture::channels);
+        capture.moon_illumination = 1;
         const auto image = capture.Draw(.5f, -kSeasonalTiltAmplitude, 0, lut);
         ASSERT_EQ(image.size(), ControlledSkyCapture::channels);
-        int core = 0, ring = 0;
+        int core = 0, ring = 0, dark_core = 0;
         for (int y = -24; y <= 24; ++y) {
             for (int x = -24; x <= 24; ++x) {
                 const auto i =
                     static_cast<std::size_t>((height / 2 + y) * width + width / 2 + x) * 3;
                 const double luma = .2126 * image[i] + .7152 * image[i + 1] + .0722 * image[i + 2];
+                const int r2 = x * x + y * y;
+                if (r2 <= 64 && dark[i + 1] >= 190)
+                    ++dark_core;
                 if (luma >= 190) {
-                    const int r2 = x * x + y * y;
                     core += r2 <= 64 ? 1 : 0;
                     ring += r2 >= 324 ? 1 : 0;
                 }
@@ -17631,6 +18407,7 @@ TEST(RenderSmokeTest, FullMoonIsCompactAndBrightWhenInFrame) {
         RecordProperty(lut ? "lut_core" : "fallback_core", core);
         EXPECT_GT(core, 150);
         EXPECT_LT(ring, 12);
+        EXPECT_LT(dark_core, 3);
     }
 }
 
@@ -18770,7 +19547,8 @@ TEST(RenderSmokeTest, TimedScenarioPublicHookPublishesSiblingBundlesAndKeepsLega
     auto camera = std::make_unique<Camera>(glm::vec3(8, 12, 8), glm::vec3(0, 1, 0), -90.0f, -89.0f);
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
-    auto session = std::make_unique<Luminumbra::world::GameSession>();
+    Luminumbra::Client::ActiveSession session;
+    session = std::make_unique<Luminumbra::world::GameSession>();
     session->SetJobSystem(&jobs);
     const auto root = SourceRoot();
     const auto root_text = root.string();
@@ -18916,7 +19694,8 @@ TEST(RenderSmokeTest, TimedScenarioLegacyWaterCoverageRequiresCurrentEvidenceOnl
     auto camera = std::make_unique<Camera>(glm::vec3(8, 12, 8), glm::vec3(0, 1, 0), -90.0f, -89.0f);
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
-    auto session = std::make_unique<Luminumbra::world::GameSession>();
+    Luminumbra::Client::ActiveSession session;
+    session = std::make_unique<Luminumbra::world::GameSession>();
     session->SetJobSystem(&jobs);
     const auto root = SourceRoot();
     const auto root_text = root.string();
@@ -19604,6 +20383,63 @@ TEST(RenderSmokeTest, HeldItemSubmissionsShareTheViewBudgetAcrossScheduledShadow
     EXPECT_EQ(pair.main_trimmed, 0u);
     EXPECT_EQ(pair.omitted_draws, 0u);
     EXPECT_EQ(pair.submitted(), 147'600u);
+
+    // Compare a complete rotation with and without one animated triangle in
+    // each near cascade. Count actual submissions as well as the per-layer detail.
+    constexpr auto paths =
+        std::to_array<const char*>({"procgen://bush_0", "procgen://bush_0.lod2"});
+    for (const auto* path : paths) {
+        pass.register_cached_mesh(
+            path,
+            MeshLoader::CreateFromArrays({{{-.3f, -.3f, 0}, {0, 0, 1}, {0, 0}},
+                                          {{.3f, -.3f, 0}, {0, 0, 1}, {1, 0}},
+                                          {{0, .4f, 0}, {0, 0, 1}, {.5f, 1}}},
+                                         {0, 2, 1}));
+    }
+    const auto bush = spawn("procgen://bush_0");
+    shadow.set_tree_casters_enabled(true);
+    shadow.set_cascade_update_intervals({4, 4, 4, 4});
+    depth.bush_casters = &pass;
+    const auto rotation = [&](bool enabled) {
+        const auto switches = PerfLeverSwitches::Parse(enabled ? "" : "bush_shadows");
+        EXPECT_TRUE(switches.Error().empty());
+        const PerfLeverProbe::Queries queries{};
+        PerfLeverProbe probe(switches, queries, [](std::uint32_t) {});
+        std::array<std::array<std::uint64_t, ShadowMap::CASCADE_COUNT>, 5> submitted{};
+        for (std::size_t frame = 0; frame < submitted.size(); ++frame) {
+            depth.frame_index = frame;
+            ctx.time_seconds = .1f * static_cast<float>(frame);
+            pass.prepare_shadow_casters(ctx, entities, false);
+            EXPECT_TRUE(pass.prepare_held_items(ctx, entities));
+            ModelDetailFrame detail;
+            depth.cascade_detail = detail.shadow_cascades;
+            const auto generated = count([&] { shadow.execute_external(ctx, depth); });
+            std::uint64_t total = 0;
+            for (std::size_t layer = 0; layer < detail.shadow_cascades.size(); ++layer) {
+                const auto trianglesDrawn = detail.shadow_cascades[layer].submitted_triangles;
+                const auto foliage = enabled && layer < kTreeCasterCascades ? 1u : 0u;
+                if (layer < kTreeCasterCascades) {
+                    EXPECT_EQ(pass.bush_casters(layer).size(), foliage);
+                }
+                EXPECT_GE(trianglesDrawn, foliage);
+                submitted[frame][layer] = trianglesDrawn - foliage;
+                total += trianglesDrawn;
+            }
+            EXPECT_EQ(total, generated);
+            const auto stats = pass.execute(ctx, entities, input);
+            EXPECT_EQ(stats.held_items.main_triangles, 120'000u);
+            EXPECT_EQ(stats.held_items.shadow_triangles + (enabled ? 2u : 0u), generated);
+        }
+        return submitted;
+    };
+    const auto withoutBushes = rotation(false);
+    EXPECT_EQ(withoutBushes[1], std::to_array<std::uint64_t>({0, 24'000, 0, 0}));
+    EXPECT_EQ(rotation(true), withoutBushes);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    entities.destroy(bush);
+    depth.bush_casters = nullptr;
+    shadow.set_tree_casters_enabled(false);
+    shadow.set_cascade_update_intervals(ShadowCascadeSchedule::kEveryFrame);
 
     const auto third = spawn("hero.lmesh");
     const auto crowded = render(GraphicsPreset::Medium, false);

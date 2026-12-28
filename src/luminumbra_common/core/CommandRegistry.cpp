@@ -273,6 +273,10 @@ TickResults Registry::RestartTicks(std::uint64_t completed_tick) {
     return batch;
 }
 TickResults Registry::ApplyTick(std::uint64_t tick) {
+    return ApplyTick(tick, {});
+}
+TickResults Registry::ApplyTick(std::uint64_t tick,
+                                const std::function<bool(std::uint64_t)>& active) {
     if (!m_ticksEnabled || m_callbacks != 0 || tick == 0 || tick != m_completedTick + 1) {
         return {};
     }
@@ -280,7 +284,9 @@ TickResults Registry::ApplyTick(std::uint64_t tick) {
     batch.entries.reserve(m_pending.size());
     for (auto& pending : m_pending) {
         Result result{Status::Unavailable, "Command module unloaded"};
-        if (pending.definition != kCancelled) {
+        if (pending.context.actor && (!active || !active(pending.context.actor))) {
+            result = {Status::Unavailable, "The player can no longer act"};
+        } else if (pending.definition != kCancelled) {
             const auto& definition = m_definitions[pending.definition];
             result = CheckAvailability(definition);
             if (result.status == Status::Ok) {

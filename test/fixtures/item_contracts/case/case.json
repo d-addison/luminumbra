@@ -1,0 +1,279 @@
+{
+  "schema": "item_contract.v1",
+  "version": 1,
+  "id": "case",
+  "profile": "glb",
+  "source": "Original bench case",
+  "licence": "MIT",
+  "design": [
+    {
+      "file": "design.txt",
+      "sha256": "b251a685aa2f95de8f4b220981fc5cd141ba8e5aa788c2654fd8c52aa5791f9a"
+    }
+  ],
+  "inputs": {
+    "model": "case.glb",
+    "actor": "bench.glb",
+    "manifest": "case.manifest.json",
+    "actions": "case.actions.json",
+    "wiring": "case.bindings.json"
+  },
+  "model_sha256": "95495d50179abd0b71ac822a9ad4594025695c87eaf8a622afd653da69f5116a",
+  "actor_sha256": "0243e3bec192b613cc561b886435d6a772e976a35024d1db2038fc484995f80f",
+  "manifest_sha256": "917d4bdcf1755fd9cf208cb5506c4ec351e970fd020649fa057186b7b31ea861",
+  "actions_sha256": "10cbfa0afeeb4e540e0e2b6e4447983c93bf123ee1c7bbc9a54dd3c25f5d8727",
+  "features": {
+    "latch": {
+      "description": "Slide to unlock.",
+      "control": "slide"
+    },
+    "lid": {
+      "description": "Lift by the rim.",
+      "part": "lid"
+    }
+  },
+  "model_nodes": [
+    "Tray",
+    "Seat",
+    "Latch",
+    "Lid"
+  ],
+  "parts": {
+    "tray": {
+      "node": "Tray",
+      "surface": "Tray",
+      "parent": null,
+      "pivot_m": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        1,
+        0,
+        0
+      ],
+      "motion": "fixed",
+      "range": [
+        0,
+        0
+      ],
+      "rest": 0
+    },
+    "latch": {
+      "node": "Latch",
+      "surface": "Latch",
+      "parent": "tray",
+      "pivot_m": [
+        0,
+        0.077,
+        0.055
+      ],
+      "axis": [
+        1,
+        0,
+        0
+      ],
+      "motion": "slide",
+      "range": [
+        0,
+        12
+      ],
+      "rest": 0
+    },
+    "lid": {
+      "node": "Lid",
+      "surface": "Lid",
+      "parent": "tray",
+      "pivot_m": [
+        0,
+        0.08,
+        -0.05
+      ],
+      "axis": [
+        -1,
+        0,
+        0
+      ],
+      "motion": "turn",
+      "range": [
+        0,
+        90
+      ],
+      "rest": 0
+    }
+  },
+  "controls": {
+    "slide": {
+      "part": "latch",
+      "probe": "finger",
+      "travel": 12,
+      "force_n": 3,
+      "spring": false,
+      "max_mm": 4
+    }
+  },
+  "probes": {
+    "finger": {
+      "node": "Finger",
+      "hand": "right",
+      "offset_m": [
+        0,
+        0,
+        0
+      ],
+      "tip": true
+    }
+  },
+  "body_meshes": [
+    "Finger"
+  ],
+  "body_clips": [],
+  "service_clips": [],
+  "states": {
+    "closed": [],
+    "open": []
+  },
+  "effects": {},
+  "failures": {},
+  "carry": {
+    "mode": "mounted",
+    "places": [
+      "bench"
+    ],
+    "mount": "Seat",
+    "orientation": "Base down, hinge at back."
+  },
+  "families": {
+    "standard": [
+      "whole"
+    ]
+  },
+  "conditions": {},
+  "actions": {
+    "open": {
+      "game_action": "unseal",
+      "initial": "closed",
+      "final": "open",
+      "interrupt": {
+        "before": "closed",
+        "after": "open",
+        "commit": "let_go"
+      },
+      "clips": {
+        "standard": {
+          "whole": "open_case"
+        }
+      },
+      "rate": 60,
+      "grip": "bench",
+      "contact": "Finger",
+      "required_hands": [
+        "right"
+      ],
+      "forbidden_hands": [],
+      "required_props": [],
+      "forbidden_props": [],
+      "holds": [],
+      "steps": [
+        {
+          "id": "find",
+          "kind": "contact",
+          "window": [
+            0,
+            6
+          ],
+          "uses": [
+            "latch"
+          ],
+          "control": "slide"
+        },
+        {
+          "id": "undo",
+          "kind": "travel",
+          "window": [
+            6,
+            12
+          ],
+          "uses": [
+            "latch"
+          ],
+          "control": "slide",
+          "moves": {
+            "latch": [
+              0,
+              12
+            ]
+          }
+        },
+        {
+          "id": "leave",
+          "kind": "release",
+          "window": [
+            12,
+            18
+          ],
+          "uses": [
+            "latch"
+          ],
+          "control": "slide"
+        },
+        {
+          "id": "edge",
+          "kind": "contact",
+          "window": [
+            18,
+            24
+          ],
+          "uses": [
+            "lid"
+          ],
+          "touch": {
+            "probe": "finger",
+            "part": "lid",
+            "max_mm": 4
+          }
+        },
+        {
+          "id": "lift",
+          "kind": "travel",
+          "window": [
+            24,
+            48
+          ],
+          "uses": [
+            "lid"
+          ],
+          "touch": {
+            "probe": "finger",
+            "part": "lid",
+            "max_mm": 4
+          },
+          "moves": {
+            "lid": [
+              0,
+              90
+            ]
+          }
+        },
+        {
+          "id": "let_go",
+          "kind": "release",
+          "window": [
+            48,
+            54
+          ],
+          "uses": [
+            "lid"
+          ],
+          "touch": {
+            "probe": "finger",
+            "part": "lid",
+            "max_mm": 4
+          },
+          "state": "open"
+        }
+      ]
+    }
+  }
+}

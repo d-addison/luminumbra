@@ -63,7 +63,9 @@ bool ValidId(std::string_view id) {
 
 bool ValidCodec(const ComponentCodec& codec) {
     return ValidId(codec.id) && codec.version != 0 && codec.encode && codec.decode &&
-           (codec.validate != nullptr) != (codec.validate_with_state != nullptr);
+           (codec.validate != nullptr) != (codec.validate_with_state != nullptr) &&
+           (codec.upgrade != nullptr) == (codec.previous_version != 0) &&
+           codec.previous_version < codec.version;
 }
 
 bool Validate(const ComponentCodec& codec,
@@ -185,11 +187,24 @@ bool ComponentRegistry::Encode(const entt::registry& entities,
     return true;
 }
 
-bool ComponentRegistry::Admit(std::vector<ComponentBlock>& blocks, std::string& error) const {
+bool ComponentRegistry::Admit(std::vector<ComponentBlock>& blocks,
+                              std::string& error,
+                              bool saved) const {
     std::vector<bool> known;
     known.reserve(blocks.size());
-    for (const auto& block : blocks) {
+    for (auto& block : blocks) {
         const auto* codec = Find(block.id);
+        if (saved && codec && codec->upgrade && codec->previous_version != 0 &&
+            block.version == codec->previous_version) {
+            std::string reason;
+            if (!codec->upgrade(block.records, reason)) {
+                error = "component '" + block.id + "' was refused";
+                if (!reason.empty())
+                    error += ": " + reason;
+                return false;
+            }
+            block.version = codec->version;
+        }
         const bool usable = codec && codec->version == block.version;
         if (!usable && (block.required || (codec && codec->required))) {
             error = "required component '" + block.id + "' version " +

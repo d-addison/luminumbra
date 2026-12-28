@@ -2,6 +2,7 @@
 
 #include "../app/WorldContentKit.h"
 #include "Landmarks.h"
+#include <cmath>
 #include <luminumbra/rendering/StaticScene.h>
 #include <nlohmann/json.hpp>
 #include <numbers>
@@ -16,6 +17,7 @@ struct AtlasEmission {
     double intensity{}, response{}, amplitude{}, hz{}, radius{};
     std::string sound_id, hum;
     std::vector<std::shared_ptr<const StaticMaterial>> levels;
+    bool living = false;
 
     double pulse(double seconds) const {
         return 1 + amplitude * std::sin(2 * std::numbers::pi * hz * seconds);
@@ -26,7 +28,10 @@ struct AtlasEmission {
         // The versioned profile owns the absolute intensity, including when
         // the source material already carries a glTF strength.
         result.emissive = color;
-        result.emissive_strength = 1;
+        // Tiny plant masks need an HDR core for bloom. The light cast on
+        // neighbouring surfaces keeps the weaker profile intensity.
+        result.living_glow = living;
+        result.emissive_strength = living ? 2 : 1;
         result.glow_intensity = intensity;
         result.glow_pulse = pulse(seconds);
         result.glow_response = response;
@@ -64,19 +69,27 @@ AdmitEmission(const Client::App::WorldContentKit& kit,
     if (part == kit.parts.end())
         throw std::invalid_argument("missing emission part");
     const auto& prop = part->second.prop;
-    if (!prop.has_value())
-        throw std::invalid_argument("non-luminous material");
-    require(prop->materialId == "glass" && row.at("material") == "LuminCrystal" &&
-                std::ranges::none_of(prop->materialSlots,
-                                     [](const auto& slot) { return slot.second == "soil"; }),
-            "non-luminous material");
+    const bool living = !prop && part->second.kind == "scatter";
+    if (living) {
+        require(row.at("material") == "Bioluminescent", "non-luminous plant material");
+    } else {
+        require(prop && prop->materialId == "glass" && row.at("material") == "LuminCrystal" &&
+                    std::ranges::none_of(prop->materialSlots,
+                                         [](const auto& slot) { return slot.second == "soil"; }),
+                "non-luminous material");
+    }
     const auto& masks = row.at("masks");
     require(!levels.empty() && levels.size() == part->second.lodGlbs.size() && masks.is_array() &&
                 masks.size() == levels.size(),
             "emission mask count");
     AtlasEmission result;
+    result.living = living;
     for (std::size_t i = 0; i < levels.size(); ++i) {
         require(levels[i] != nullptr, "missing emission material");
+        if (living)
+            require(!levels[i]->library && levels[i]->alpha_mode != StaticAlphaMode::Blend &&
+                        levels[i]->finish.kind == StaticFinishKind::Legacy,
+                    "plant glow needs a plain opaque or masked material");
         const auto& mask =
             levels[i]->textures[static_cast<std::size_t>(StaticTextureRole::Emissive)].texture;
         require(mask && mask->encoding == StaticEncoding::Srgb && !mask->identity.empty() &&
@@ -100,6 +113,17 @@ AdmitEmission(const Client::App::WorldContentKit& kit,
     result.radius = scalar(row.at("radius_m"), kLandmarkRadius, "landmark radius");
     result.amplitude = scalar(row.at("pulse_amplitude"), .1, "pulse amplitude");
     result.hz = scalar(row.at("pulse_hz"), .5, "pulse frequency");
+    if (living) {
+        const auto& [red, green, blue] = result.color;
+        require(red <= .3 && green >= .7 && blue >= .7 && std::abs(green - blue) <= .2,
+                "plant glow must be blue-green");
+        require(result.intensity > 0 && result.intensity <= .9 && result.radius >= 3.5 &&
+                    result.radius <= 5,
+                "plant glow intensity or radius");
+        require(result.response == 0 && result.amplitude == 0 && result.hz == 0 &&
+                    !row.contains("hum"),
+                "plant glow must be steady and silent");
+    }
     if (row.contains("hum")) {
         const auto& hum = row.at("hum");
         require(hum.at("acoustic_version").is_number_integer() &&

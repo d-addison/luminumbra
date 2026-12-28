@@ -3,9 +3,17 @@
 // Container state persistence and world-hash contribution.
 //
 // Canonical bytes (little-endian, no padding, no addresses; also the exact save member bytes):
-//   "CTN1" | u16 version (1) | u32 container count | records ascending by identity id | u64 FNV-1a
+//   "CTN1" | u16 version (2 or 3) | u32 container count | records ascending by identity id |
+//   u64 FNV-1a
 //   record: u64 id | u16 definition length | definition id | u8 lid | u8 locked | u16 settle |
-//           u64 lock code | u16 slot count | per slot: u16 item length | item id | u32 count
+//           u64 lock code | [version 3: u64 charge anchor tick] | u16 slot count | per slot:
+//          u16 item length | item id | u32 count | u8 condition | u64 made tick |
+//          [version 3: u64 tool serial | u64 cell serial | u16 charge | u16 progress |
+//           u8 damaged | u64 last turn plus one]
+// Version 3 is written only when some container holds a serialized item (a cell or a tool with a
+// cell socket) or counts charge from an anchor tick; every other world keeps the version 2 bytes
+// and hash. Version 2 reads back with no cells and a zero anchor; a build that predates cells
+// refuses version 3 whole.
 // With zero containers the encoding is EMPTY (zero bytes): no save member is written and the
 // authority contributor adds nothing to any hash, so worlds without containers stay
 // byte-identical to the pre-container format. Decoding is strict, bounded and transactional,
@@ -25,8 +33,16 @@ namespace Luminumbra::Containers {
 // Save member path; allow-listed in SaveTransaction's member_path_allowed.
 inline constexpr const char* kContainerStatePath = "chunks/region/container-state.ctn";
 inline constexpr std::size_t kMaxPersistedContainers = 65'536;
-inline constexpr std::size_t kMaxPersistedBytes = 16u * 1024u * 1024u;
-inline constexpr std::uint16_t kContainerFormatVersion = 1;
+// The largest one record can be (version 3, a definition with the most slots, every id at its
+// longest), and the size a save may reach: the world places at most WorldContainers::kMaxContainers
+// containers, each at worst that large (asserted in WorldContainers.cpp).
+inline constexpr std::size_t kMaxPersistedRecordBytes =
+    8 + 2 + kMaxIdBytes + 1 + 1 + 2 + 8 + 8 + 2 +
+    kMaxSlots * (2 + kMaxIdBytes + 4 + ItemState::kBytes);
+inline constexpr std::size_t kMaxPersistedBytes = 32u * 1024u * 1024u;
+inline constexpr std::uint16_t kContainerFormatVersion = 2;
+// The layout that also carries cell state and the charge anchor.
+inline constexpr std::uint16_t kContainerFormatVersionCells = 3;
 
 struct ContainerRecord {
     std::uint64_t id = 0; // SimulationIdentityComponent id

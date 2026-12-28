@@ -72,6 +72,7 @@ bool HasValidWaterColumnState(const Chunk& chunk);
 class CreatedWorldArtifacts;
 struct BoundPublicationStage;
 namespace detail {
+struct CheckpointInputs;
 struct NamespaceFlushObservation;
 struct StableVolumeIdentity;
 } // namespace detail
@@ -107,6 +108,11 @@ struct PreparedRegionDigest {
     std::string field_page_bytes;
 };
 std::uint64_t HashPreparedRegionDigest(const PreparedRegionDigest& prepared);
+// Binary twin of HashPreparedRegionDigest for the multiplayer session check only. It folds
+// the same projection (chunks with simulation authority, ground objects, field pages) through
+// Core::SessionDigest and never formats text. Values are not comparable with the text digest.
+std::uint64_t HashPreparedRegionSessionDigest(const PreparedRegionDigest& prepared,
+                                              AuthorityHashWork* work = nullptr);
 
 // Process-local values only: never serialized or used as a cache key.
 struct AuthorityRuntimeHashes {
@@ -183,6 +189,26 @@ struct AuthorityRegionDigest {
     std::uint64_t digest;
 };
 using AuthorityRegionDigests = std::vector<AuthorityRegionDigest>;
+
+// One participating region in the session check. A frozen region contributes its cached
+// ledger stamp (the same value the composite reads); the flag is part of the digest, so peers
+// whose ledgers disagree about which regions are frozen are reported as different.
+struct SessionRegionDigest {
+    world::RegionKey key;
+    bool frozen;
+    std::uint64_t digest;
+};
+using SessionRegionDigests = std::vector<SessionRegionDigest>;
+
+// Session-check digest over the same authority state as AuthorityCaptureParts::Composite:
+// the world projection (regional digests when given, else every streamed chunk), the six
+// runtime slots, and every registered contributor. No text is formatted. Throws
+// std::invalid_argument on an unordered region list; callers treat that as a refusal.
+[[nodiscard]] std::uint64_t ComputeSessionDigest(const WorldStreamingState& state,
+                                                 std::uint64_t water_sim_cursor,
+                                                 const std::optional<SessionRegionDigests>& regions,
+                                                 const AuthorityRuntimeHashes& runtime,
+                                                 AuthorityHashWork* work = nullptr);
 
 // Owner-thread, settled inputs only. Refusal never returns a partially filled capture.
 // Absent digests select the legacy streamed slot. An empty list is a regional world.
@@ -467,7 +493,8 @@ public:
     static bool save_metadata(const std::string& bytes,
                               const std::filesystem::path& save_dir,
                               std::vector<std::string>* errors = nullptr,
-                              CreatedWorldArtifacts* artifacts = nullptr);
+                              CreatedWorldArtifacts* artifacts = nullptr,
+                              const std::string& initial_components = {});
     // Prevalidate the incoming pair and keep the installed ledger tick <= clock tick
     // between replacements, including when an explicit snapshot rewinds the clock.
     // Writes are serialized within the process, including nested pair saves and
@@ -485,7 +512,8 @@ public:
                                                     const world::GroundNotifications& notifications,
                                                     const std::filesystem::path& save_dir,
                                                     std::vector<std::string>* errors = nullptr,
-                                                    CreatedWorldArtifacts* artifacts = nullptr);
+                                                    CreatedWorldArtifacts* artifacts = nullptr,
+                                                    const std::string& initial_components = {});
 
     // Shared read-only clock validation for catalog, explicit snapshots and writers.
     // Missing metadata is a legacy snapshot with a pinned legacy clock and zero water cursor.
@@ -936,6 +964,26 @@ public:
 
     private:
         bool m_owner = false;
+    };
+
+    // One isolated restore, from admission through the retaining world read. The checkpoint
+    // and its member strings must stay alive and immutable until the scope ends.
+    class CheckpointReadScope {
+    public:
+        CheckpointReadScope(std::string_view plants, std::string_view creatures);
+        ~CheckpointReadScope();
+        CheckpointReadScope(const CheckpointReadScope&) = delete;
+        CheckpointReadScope& operator=(const CheckpointReadScope&) = delete;
+
+        // Throws on invalid input. Returns the decoded size to charge to the transfer.
+        [[nodiscard]] std::size_t
+        add_chunk(ChunkID id, bool owned, std::string_view payload, std::size_t remaining);
+        [[nodiscard]] bool save_chunks(const std::filesystem::path& directory,
+                                       std::vector<std::string>* errors);
+
+    private:
+        WorldReadScope m_reads;
+        std::unique_ptr<detail::CheckpointInputs> m_data;
     };
 
     // Thread-local per-save facts. While live for a directory, validate_save / has_world_save /

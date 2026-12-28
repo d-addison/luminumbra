@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include "app/HudDocumentSignatures.h"
+#include "app/ProfileFlight.h"
 #include "core/BenchmarkPose.h"
 #include "core/TimelapseVista.h"
 #include "player/SaveAnchor.h"
@@ -30,6 +31,23 @@ namespace {
 constexpr float kStanding = 1.8f;
 constexpr float kCrouch = 0.9f;
 } // namespace
+
+TEST(ProfileFlight, ShippingRefusesFlightBeforeOpeningAWindow) {
+    namespace client = Luminumbra::Client;
+    const auto factory = client::ScenarioHarness::GetScenarioRunnerFactory();
+    ASSERT_EQ(factory, nullptr);
+    char name[] = "client";
+    char option[] = "--profile-fly=22";
+    char* argv[]{name, option};
+    const auto flight = client::AdmitProfileFlight(factory, 2, argv);
+    EXPECT_TRUE(flight.refused);
+    EXPECT_FALSE(flight.allow_noclip);
+    EXPECT_FALSE(flight.SessionPersistenceAllowed(false, 0, false, false));
+    const auto play = client::AdmitProfileFlight(factory, 1, argv);
+    EXPECT_FALSE(play.refused);
+    EXPECT_FALSE(play.allow_noclip);
+    EXPECT_TRUE(play.SessionPersistenceAllowed(false, 0, false, false));
+}
 
 TEST(HudDocumentSignatures, UnchangedInitialGenerationPreservesSignatures) {
     std::uint64_t seen_generation = 0;
@@ -357,7 +375,10 @@ TEST(PerfLeverSwitches, DefaultsAndClosedIds) {
                                                            "ladder_sky_skip",
                                                            "cloud_reuse",
                                                            "ssao_fast_filter",
-                                                           "gpu_timer_poll"});
+                                                           "gpu_timer_poll",
+                                                           "draw_preparation_reuse",
+                                                           "draw_submission_reuse",
+                                                           "bush_shadows"});
     EXPECT_EQ(PerfLeverSwitches::Ids(), expected);
     for (const auto& value : {std::optional<std::string>{}, std::optional<std::string>{""}}) {
         const auto switches = PerfLeverSwitches::Parse(value);
@@ -408,7 +429,8 @@ TEST(PerfLeverSwitches, SingleAndCombinedOffSwitches) {
         "static_prop_spatial,water_caustics_skip,opaque_copy_prune,sky_lut_async_readback,"
         "far_mdi,far_unmapped_geometry,far_command_reuse,far_wait_prune,"
         "far_copy_wait,far_flat_records,far_pool_split,far_visibility,"
-        "shadow_reuse,ladder_sky_skip,cloud_reuse,ssao_fast_filter,gpu_timer_poll");
+        "shadow_reuse,ladder_sky_skip,cloud_reuse,ssao_fast_filter,gpu_timer_poll,"
+        "draw_preparation_reuse,draw_submission_reuse,bush_shadows");
     EXPECT_TRUE(all.Error().empty());
     for (std::size_t index = 0; index < ids.size(); ++index) {
         EXPECT_FALSE(all.Enabled(static_cast<PerfLever>(index)));

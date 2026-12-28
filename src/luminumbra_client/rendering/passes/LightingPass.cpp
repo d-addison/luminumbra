@@ -6,12 +6,14 @@
 #include "../RenderingDefaults.h"
 #include "DebugViewPass.h"
 #include "PassGlHelpers.h"
+#include "WaterPass.h"
 #include "app/FrameAttribution.h"
 #include "core/Profiler.h"
 #include "core/StrictNumeric.h"
 #include "rendering/PerfLeverProbe.h"
 #include "rendering/rhi/Compute.h"
 #include "rendering/rhi/DrawResources.h"
+#include "rendering/rhi/EmbeddedShaders.h"
 #include "rendering/rhi/GraphicsDevice.h"
 #include "rendering/rhi/gl/Resources.h"
 
@@ -26,6 +28,7 @@
 #include "rendering/Camera.h"
 #include "rendering/ClusteredLights.h"
 #include "rendering/Shader.h"
+#include "rendering/ShaderSource.h"
 
 #include <algorithm>
 #include <array>
@@ -120,6 +123,57 @@ void main() {
     }
 };
 
+struct LightingPass::CloudResources {
+    Rhi::Program program;
+    Rhi::StorageImage field;
+    Vec2 origin{0.0f};
+    float coverage = -1.0f;
+};
+
+Rhi::CloudShadowField
+LightingPass::prepare_cloud_shadows(const CloudRenderState& cloud, Vec3 eye, bool replay) {
+    if (!m_clouds || !cloud.enabled || !cloud.shadow_enabled || cloud.shadow_strength <= 0.0f ||
+        cloud.coverage_amount <= 0.0f)
+        return {};
+    auto& cache = *m_clouds;
+    constexpr u32 side = 512;
+    constexpr float pitch = 70.0f;
+    constexpr float span = side * pitch;
+    constexpr float step = 8.0f * pitch;
+    const Vec3 sun = -cloud.sun_travel_dir;
+    Vec2 center = Vec2(eye.x, eye.z) + cloud.scroll_offset;
+    if (sun.y >= 0.05f)
+        center += Vec2(sun.x, sun.z) * ((cloud.plane_height - eye.y) / sun.y);
+    // Snap in cloud coordinates so overlapping cells survive a recenter unchanged.
+    const Vec2 origin = glm::floor(center / step) * step - Vec2(span * 0.5f);
+    const float coverage = std::clamp(cloud.coverage_amount + cloud.biome_variation, 0.0f, 1.0f);
+    if (cache.coverage != coverage || cache.origin != origin) {
+        if (replay)
+            return {};
+        if (!cache.field.handle() && !cache.field.allocate({.format = Rhi::ImageFormat::R32Float,
+                                                            .width = side,
+                                                            .height = side,
+                                                            .linear = true},
+                                                           "lighting.cloud_shadow"))
+            return {};
+        const Rhi::StorageView images[]{{cache.field.handle(), 0, Rhi::NextUse::Sample}};
+        const Rhi::ComputeValue constants[]{origin, coverage};
+        if (!Rhi::current_device().graphics().dispatch(
+                {.program = cache.program.handle(),
+                 .x = side / 16,
+                 .y = side / 16,
+                 .images = images,
+                 .constants = constants,
+                 .exit = Rhi::ComputeExit::UnbindImagesAndSamples})) {
+            cache.coverage = -1.0f;
+            return {};
+        }
+        cache.origin = origin;
+        cache.coverage = coverage;
+    }
+    return {cache.field.handle(), Vec3(origin - cloud.scroll_offset, 1.0f / span)};
+}
+
 bool LightingPass::prepare_far_sun(const FarWorldTerrainCoverage& terrain, glm::vec3 sun_travel) {
     m_far_sun_stats = {};
     if (!(sun_travel.y < 0) || !std::isfinite(glm::dot(sun_travel, sun_travel)))
@@ -171,6 +225,7 @@ struct LightingPass::UniformNames {
     struct Lighting {
         IndexedUniformNames<kLegacyUniformLightLimit, 4> points;
         IndexedUniformNames<ShadowMap::CASCADE_COUNT> cascades;
+        IndexedUniformNames<6> local_shadow;
     };
     Lighting normal;
     Lighting contribution;
@@ -188,6 +243,7 @@ void LightingPass::reset_contributions() {
     auto& control = DebugViewPass::controls();
     if (control.contribution_texture == m_contribution_texture) {
         control.contribution_texture = 0;
+        control.contribution_image = {};
         control.contribution_view = DebugViewPass::None;
         control.contribution_size = {};
     }
@@ -224,7 +280,7 @@ bool LightingPass::prepare_contributions(const RenderContext& ctx) {
         return false;
     }
     if (m_contribution_width == ctx.internal_w() && m_contribution_height == ctx.internal_h()) {
-        return m_contribution_texture != 0;
+        return static_cast<bool>(m_contribution);
     }
     reset_contributions();
     m_contribution = Rhi::create_attachment(*m_registry, {ctx.internal_w(), ctx.internal_h()});
@@ -240,6 +296,7 @@ void LightingPass::init_shader(const std::filesystem::path& root_path) {
     m_contribution_shader.reset();
     m_contribution_source_program = {};
     reset_contributions();
+    m_clouds.reset();
     m_far_sun.reset();
     m_root_path = root_path; // retained for the lazy lightning overlay ()
     m_uniform_names->normal = {};
@@ -263,6 +320,26 @@ void LightingPass::init_shader(const std::filesystem::path& root_path) {
             m_far_sun = std::move(sun);
         else
             LUMINUMBRA_CORE_ERROR("Far terrain sun initialization failed: {}", compiled.log);
+
+        std::string source;
+        std::string diagnostic;
+        const auto path = root_path / "res/shaders/cloud_shadow.comp";
+        if (LoadShaderSource(path.string().c_str(), source, diagnostic)) {
+            auto result = CreateCachedComputeProgram(source);
+            diagnostic = result.log;
+            if (result.program &&
+                Rhi::prepare_compute(result.program.handle(),
+                                     {.name = "cloud_shadow",
+                                      .images = {{Rhi::ImageFormat::R32Float, Rhi::Access::Write}},
+                                      .constants = {{"u_origin", Rhi::ValueType::Float2},
+                                                    {"u_coverage", Rhi::ValueType::Float}}})) {
+                m_clouds = std::make_unique<CloudResources>();
+                m_clouds->program = std::move(result.program);
+                m_clouds->program.label("shader.cloud_shadow");
+            }
+        }
+        if (!m_clouds)
+            LUMINUMBRA_CORE_ERROR("Cloud shadow initialization failed: {}", diagnostic);
     }
 }
 
@@ -330,6 +407,7 @@ void LightingPass::destroy_lighting_fbo(RenderResourceRegistry& registry) {
 }
 
 void LightingPass::reset_shader() {
+    m_clouds.reset();
     m_far_sun.reset();
     m_far_sun_stats = {};
     m_contribution_shader.reset();
@@ -396,6 +474,7 @@ void LightingPass::execute(const RenderContext& ctx,
                                 : ctx.camera->GetFarPlane();
     auto& diagnostics = DebugViewPass::controls();
     diagnostics.contribution_texture = 0;
+    diagnostics.contribution_image = {};
     diagnostics.contribution_view = DebugViewPass::None;
     const bool requested = diagnostics.enabled &&
                            DebugViewPass::supported_contribution(diagnostics.view) &&
@@ -410,6 +489,8 @@ void LightingPass::execute(const RenderContext& ctx,
         (ctx.fullscreen.sampled_depth && PerformanceLevers().Enabled(PerfLever::LadderSkySkip));
     const bool skip_sky =
         skybox_follows && can_test_depth && !ctx.static_studio && !requested && inputs.depth_source;
+    const bool local_shadow = ctx.local_shadow && ctx.local_shadow_matrices &&
+                              ctx.local_shadow_light >= 0 && !ctx.static_studio;
     using enum Rhi::ViewDimension;
     // Preview hosts omit scene-only maps. Even optional maps must resolve
     // their captured generation whenever a nonempty handle is submitted.
@@ -425,7 +506,13 @@ void LightingPass::execute(const RenderContext& ctx,
         {"u_sceneDepth", depth, Image2D, true, 4},
         {"u_authoredSurface", inputs.authored, Image2D, !ctx.static_studio, 13},
         {"u_shadowCascades", inputs.shadows, Array2D, true, 5},
-        {"u_shadowTintCascades", inputs.tint, Array2D, true, 11}};
+        {"u_shadowTintCascades", inputs.tint, Array2D, true, 11},
+        {"u_cloudField", ctx.cloud_field.texture, Image2D, true, 15},
+        {"u_localShadow",
+         local_shadow ? ctx.local_shadow : Rhi::TextureHandle{},
+         Array2D,
+         true,
+         14}};
     const Rhi::Deferred state{caller.depth_test_enabled,
                               skip_sky ? inputs.depth_source : Rhi::TargetHandle{},
                               prepared ? m_contribution : Rhi::TextureHandle{},
@@ -484,6 +571,12 @@ void LightingPass::execute(const RenderContext& ctx,
         lighting_shader->setMat4("u_inverseView", glm::inverse(view));
         lighting_shader->setFloat("u_emissiveLutScale", ctx.emissive_lut_scale);
         lighting_shader->setVec3("u_skyAmbientColor", ctx.sky_ambient_color);
+        const glm::vec3 water_light =
+            WaterPass::incident_light(ctx.sun.color, ctx.sun.direction, ctx.sky_ambient_color);
+        lighting_shader->setVec3("u_waterLight", water_light);
+        lighting_shader->setVec3("u_waterSky",
+                                 WaterPass::approximate_sky_reflection_color(
+                                     ctx.sun.intensity, water_light, ctx.sky_ambient_color));
         lighting_shader->setVec3("u_viewPos", eye);
         lighting_shader->setInt("u_orthographic",
                                 ctx.render_view && ctx.render_view->orthographic());
@@ -494,23 +587,24 @@ void LightingPass::execute(const RenderContext& ctx,
         // lights + keys the cast-shadow lookup off this so moonlit terrain has real
         // directional form and shadows from the now-moon shadow cascade.
         lighting_shader->setVec3("u_moonDir", ctx.moon_light_dir);
+        lighting_shader->setInt("u_nightDetail", ctx.volumetric_quality > 0 ? 1 : 0);
         lighting_shader->setFloat("u_moonIllum", ctx.moon_illumination); // rendering: lunar phase
         lighting_shader->setVec3("u_moonRadiance",
                                  ctx.moon_radiance); // rendering : dedicated moon radiance channel
+        constexpr float kMoonWrapFloor = 0.09f;
         if (ctx.static_studio) {
-            lighting_shader->setFloat("u_moonWrapFloor", 0.25f);
+            lighting_shader->setFloat("u_moonWrapFloor", kMoonWrapFloor);
         } else {
-            // LUMIN_MOON_WRAP_FLOOR is a supported photo-grade override for the moon
-            // wrap floor. It is parsed once; 0.25 is the shipped navigable-night default.
+            // Parse the optional photo-grade override once per process.
             static const float s_moon_wrap_floor = [] {
                 if (const auto value = Core::ReadEnvironment("LUMIN_MOON_WRAP_FLOOR")) {
-                    float wrap_floor = 0.25f;
+                    float wrap_floor = kMoonWrapFloor;
                     if (Core::ParseNumber(*value, wrap_floor))
                         return wrap_floor;
                     // The static initializer bounds this diagnostic to once per process.
-                    LUMINUMBRA_CORE_WARN("Invalid LUMIN_MOON_WRAP_FLOOR; using 0.25");
+                    LUMINUMBRA_CORE_WARN("Invalid LUMIN_MOON_WRAP_FLOOR; using 0.09");
                 }
-                return 0.25f;
+                return kMoonWrapFloor;
             }();
             lighting_shader->setFloat("u_moonWrapFloor", s_moon_wrap_floor);
         }
@@ -530,6 +624,15 @@ void LightingPass::execute(const RenderContext& ctx,
             lighting_shader->setVec3(names[1], (*ctx.point_lights)[i].color);
             lighting_shader->setFloat(names[2], (*ctx.point_lights)[i].radius);
             lighting_shader->setFloat(names[3], (*ctx.point_lights)[i].intensity);
+        }
+        lighting_shader->setInt("u_localShadowLight", local_shadow ? ctx.local_shadow_light : -1);
+        for (std::size_t i = 0; local_shadow && i < ctx.local_shadow_matrices->size(); ++i) {
+            const auto& names =
+                uniform_names.local_shadow.Get(generation, i, [](std::size_t index) {
+                    return IndexedUniformNames<6>::Names{"u_localShadowMatrices[" +
+                                                         std::to_string(index) + "]"};
+                });
+            lighting_shader->setMat4(names[0], (*ctx.local_shadow_matrices)[i]);
         }
         // Cave / sky-visibility ambient occlusion (render-only). Default OFF =>
         // u_caveAmbientOcclusion 0.0 => the shader's skyVis term is exactly 1.0 =>
@@ -606,10 +709,7 @@ void LightingPass::execute(const RenderContext& ctx,
             const bool shadow_on =
                 cloud.enabled && cloud.shadow_enabled && cloud.shadow_strength > 0.0f;
             lighting_shader->setInt("u_cloudShadowEnabled", shadow_on ? 1 : 0);
-            lighting_shader->setVec2("u_cloudScrollOffset", cloud.scroll_offset);
-            lighting_shader->setFloat("u_cloudCoverageAmount",
-                                      cloud.enabled ? cloud.coverage_amount : 0.0f);
-            lighting_shader->setFloat("u_cloudBiomeVariation", cloud.biome_variation);
+            lighting_shader->setVec3("u_cloudFieldMap", ctx.cloud_field.map);
             lighting_shader->setFloat("u_cloudPlaneHeight", cloud.plane_height);
             lighting_shader->setFloat("u_cloudShadowStrength", cloud.shadow_strength);
             lighting_shader->setVec3("u_cloudSunDir", cloud.sun_travel_dir);
@@ -631,6 +731,7 @@ void LightingPass::execute(const RenderContext& ctx,
         ++(*ctx.lighting_draws);
     if (contribution) {
         diagnostics.contribution_texture = m_contribution_texture;
+        diagnostics.contribution_image = m_contribution;
         diagnostics.contribution_size = {m_contribution_width, m_contribution_height};
         diagnostics.contribution_view = diagnostics.view;
     }
@@ -795,6 +896,13 @@ void LightingPass::execute_lightning_overlay(const RenderContext& ctx) {
         return;
     if (ctx.lighting_draws)
         ++(*ctx.lighting_draws);
+}
+
+const char* LightingPass::far_sun_source() {
+    return FarSunResources::kSource;
+}
+Rhi::EmbeddedShader Rhi::far_sun_shader() {
+    return {"far_sun", {}, {}, LightingPass::far_sun_source()};
 }
 
 } // namespace Luminumbra::Rendering

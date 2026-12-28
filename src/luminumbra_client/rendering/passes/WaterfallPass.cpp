@@ -86,16 +86,43 @@ void WaterfallPass::update_liveness(const Systems::SHIELD_WorldSystem& world,
     Falls::Frame frame;
     if (m_geometry_built) {
         update_sheet_heights(world);
-        for (std::size_t i = 0; i < m_sheet_sites.size(); ++i)
+        for (std::size_t i = 0; i < m_sheet_sites.size(); ++i) {
+            const auto& site = m_sheet_sites[i];
             m_live_factors[i] = Rendering::LiveWaterFactorAt(world, m_sheet_sites[i]);
+            if (site.drop_height <= 0.0f)
+                continue;
+            // Only live water can level out; until it is there the surveyed drop stands.
+            const bool live = LiveWaterCellAt(world, site.crest).has_value();
+            const float top_y = m_vertices[i * kFloatsPerSite + 1];
+            const float foot_y = m_vertices[i * kFloatsPerSite + 7];
+            const float drop = live ? top_y - foot_y : site.drop_height;
+            m_live_factors[i] *= VisibleFallFactor(site.drop_height, drop) *
+                                 DistantFallFactor(drop, glm::distance(site.crest, camera), live);
+        }
         frame = Falls::Select(m_sheet_sites, m_live_factors, camera);
         for (std::size_t i = 0; i < frame.count; ++i) {
             auto& spray = frame.selected[i];
             spray.foot.y = sheet_uniforms(spray.index).foot_y;
+            spray.live *= SprayDistanceFactor(glm::distance(spray.foot, camera));
         }
     }
     if (particle_pass)
         particle_pass->bind_waterfall_frame(frame.spray());
+}
+
+float WaterfallPass::VisibleFallFactor(float site_drop, float drop) {
+    if (site_drop <= 0.0f)
+        return 1.0f; // no surveyed drop to compare with
+    return glm::smoothstep(0.2f, 0.6f, drop / site_drop);
+}
+
+float WaterfallPass::DistantFallFactor(float drop, float metres, bool live_water) {
+    const float distant = live_water ? glm::smoothstep(100.0f, 160.0f, metres) : 1.0f;
+    return glm::mix(1.0f, glm::smoothstep(6.0f, 8.0f, drop), distant);
+}
+
+float WaterfallPass::SprayDistanceFactor(float metres) {
+    return 1.0f - glm::smoothstep(60.0f, 140.0f, metres);
 }
 
 void WaterfallPass::update_sheet_heights(const Systems::SHIELD_WorldSystem& world) {

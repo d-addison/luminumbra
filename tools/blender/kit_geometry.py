@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import math
 from pathlib import Path
 import struct
 
 from kit_contract import MIB, Refusal, integer, number, parse, require
-from validate_glb import COMPONENTS, TYPE_WIDTHS, Validator, parse_glb_bytes
+from validate_glb import COMPONENTS, TYPE_WIDTHS, GlbProfileError, Validator, parse_glb_bytes
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
 
@@ -148,7 +149,130 @@ def indexed_triangles(doc):
     return total
 
 
-def preflight(data):
+def ensure_prefab_scene(doc):
+    """Make the importer's mesh-only and implicit-root scenes explicit for prefab planning."""
+    if not doc.get("scenes"):
+        if not doc.get("nodes"):
+            doc["nodes"] = [{"mesh": i} for i in range(len(doc["meshes"]))]
+        children = {i for node in doc["nodes"] for i in node.get("children", [])}
+        doc["scenes"] = [{"nodes": [i for i in range(len(doc["nodes"])) if i not in children]}]
+
+
+@dataclass
+class PlantModel:
+    triangles: int
+    edge: int
+    slots: list
+    page: tuple
+    finished: tuple
+    initial: tuple | None
+    library_rows: list
+
+
+def plant_bounds(validator, grows):
+    """Measure selected instances in the common root frame, never accessor min/max."""
+    doc = validator.document
+    transforms = {}
+    if doc.get("nodes"):
+        parents, world = scene(doc)
+        for index, matrix4 in world.items():
+            if index not in parents:
+                require(matrix4[12:15] == (0, 0, 0), "plant.root")
+                require(matrix4[4] == matrix4[6] == 0 and matrix4[5] > 0, "plant.up")
+            node = doc["nodes"][index]
+            if "mesh" in node:
+                transforms.setdefault(node["mesh"], []).append(matrix4)
+    else:
+        transforms = {i: [IDENTITY] for i in range(len(doc["meshes"]))}
+
+    bounds = [([math.inf] * 3, [-math.inf] * 3) for _ in range(2)]
+    read = validator.read_accessor
+    for mesh, _, row in validator.mesh_primitives:
+        attrs = row["attributes"]
+        positions = read(attrs["POSITION"])
+        order = read(attrs["_GROWTH_ORDER"]) if grows else None
+        for m in transforms.get(mesh, ()):
+            for vertex, (x, y, z) in enumerate(positions):
+                initial = order is not None and order[vertex][0] == 0
+                for axis in range(3):
+                    value = (m[axis] * x + m[4 + axis] * y + m[8 + axis] * z
+                             + m[12 + axis])
+                    require(math.isfinite(value), "node.transform")
+                    for lo, hi in bounds[:2 if initial else 1]:
+                        lo[axis] = min(lo[axis], value)
+                        hi[axis] = max(hi[axis], value)
+
+    def size(lo, hi):
+        if lo[0] == math.inf:
+            return None
+        return hi[1] - lo[1], max(hi[0] - lo[0], hi[2] - lo[2])
+
+    return size(*bounds[0]), size(*bounds[1])
+
+
+def parse_member(data, grows=None):
+    try:
+        return parse_glb_bytes(data, grows=grows,
+                               json_loader=lambda text: parse(text, "glb.invalid"))
+    except GlbProfileError as error:
+        raise Refusal(error.rule) from error
+
+
+def plant_model(name, data, growth, library, *, processor=None):
+    import matlib
+
+    doc, binary = parse_member(data, growth["grows"])
+    length = struct.unpack_from("<I", data, 12)[0]
+    require(length % 4 == len(data) % 4 == 0
+            and struct.unpack_from("<I", data, 20 + length)[0] == len(data) - length - 28
+            and b"\0" not in data[20:20 + length], "glb.invalid")
+    validator = Validator(Path(name), doc, binary, "kit", library, processor=processor)
+    validator.validate(grows=growth["grows"])
+    if validator.findings:
+        raise Refusal(validator.findings[0]["rule_id"])
+    extras = doc["asset"].get("extras")
+    if isinstance(extras, dict) and "texture_page" in extras:
+        require(extras["texture_page"] == growth["texture_page"], "plant.texture_page")
+    rows = doc.get("materials", [])
+    require(all(isinstance(row.get("name", ""), str) for row in rows), "material.invalid")
+    slots = [(row.get("name", ""), row.get("extras", {}).get("luminumbra_matlib"))
+             for row in rows]
+    edge = texture_edge(doc, binary)
+    images = []
+    for image in doc.get("images", []):
+        view = doc["bufferViews"][image["bufferView"]]
+        start = view.get("byteOffset", 0)
+        images.append(hashlib.sha256(binary[start:start + view["byteLength"]]).digest())
+    bindings = []
+    for row in rows:
+        pbr = row.get("pbrMetallicRoughness", {})
+        bindings.append((pbr.get("baseColorTexture"), pbr.get("metallicRoughnessTexture"),
+                         row.get("normalTexture"), row.get("occlusionTexture"),
+                         row.get("emissiveTexture")))
+    page = images, doc.get("textures", []), bindings
+    triangles = indexed_triangles(doc)
+    finished, initial = plant_bounds(validator, growth["grows"])
+    return PlantModel(triangles, edge, slots, page, finished, initial,
+                      rows if matlib.references(rows) else [])
+
+
+def plant_matches(previous, initial):
+    # Intersect the scale intervals. This tests the best possible worst relative error
+    # without choosing an arbitrary preferred axis or dividing by a zero extent.
+    if initial is None:
+        return False
+    low, high = 0, math.inf
+    for before, now in zip(previous, initial):
+        if not before or not now:
+            if before != now:
+                return False
+        else:
+            low = max(low, 0.75 * before / now)
+            high = min(high, 1.25 * before / now)
+    return low <= high
+
+
+def preflight(data, grows=None):
     """Bound all decoded lanes before the SDK validator populates its cache."""
     require(len(data) <= 256 * MIB, "file.limit")
     length = struct.unpack_from("<I", data, 12)[0]
@@ -160,7 +284,7 @@ def preflight(data):
         and b"\0" not in data[20 : 20 + length],
         "glb.invalid",
     )
-    doc, binary = parse_glb_bytes(data, json_loader=lambda s: parse(s, "glb.invalid"))
+    doc, binary = parse_member(data, grows)
     require(
         integer(doc["buffers"][0]["byteLength"]) and len(data) - 28 - length - len(binary) < 4, "glb.invalid"
     )
@@ -304,10 +428,10 @@ def lmor(validator):
     return h.hexdigest(), bounds
 
 
-def validate_piece(doc, binary, morph, library):
+def validate_piece(doc, binary, morph, library, grows=None):
     profile = "kit" if library else "ordinary"
     validator = Validator(Path("member.glb"), doc, binary, profile, library)
-    validator.validate(static_morph=morph)
+    validator.validate(static_morph=morph, grows=grows)
     if validator.findings:
         first = validator.findings[0]
         vertex = first["location"]["vertex"]
@@ -315,8 +439,8 @@ def validate_piece(doc, binary, morph, library):
     return validator
 
 
-def sdk_piece(doc, binary, morph, library=None):
-    validator = validate_piece(doc, binary, morph, library)
+def sdk_piece(doc, binary, morph, library=None, grows=None):
+    validator = validate_piece(doc, binary, morph, library, grows)
     draws = [[] for _ in doc["meshes"]]
     budget = 64 * MIB
     for mesh, _, row in validator.mesh_primitives:
@@ -348,10 +472,24 @@ def sdk_piece(doc, binary, morph, library=None):
             values = validator.read_accessor(index)
             budget -= len(values) * len(values[0])
             require(budget >= 0, "piece.limit")
-            pack = struct.Struct("<" + ("I" if slot in (3, 4) else "f") * len(values[0])).pack
+            unsigned = slot == 3 or (slot == 4 and "JOINTS_0" in attrs)
+            pack = struct.Struct("<" + ("I" if unsigned else "f") * len(values[0])).pack
             for lanes in values:
                 h.update(pack(*lanes))
         pos = validator.read_accessor(inputs[0])
+        if "_GROWTH_ORDER" in attrs:
+            index = attrs["_GROWTH_ORDER"]
+            order = doc["accessors"][index]
+            require(order["type"] == "SCALAR" and order["componentType"] == 5126
+                    and not order.get("normalized"), "accessor.format")
+            require(order["count"] == len(pos), "attribute.count")
+            budget -= len(pos)
+            require(budget >= 0, "piece.limit")
+            for vertex, (value,) in enumerate(validator.read_accessor(index)):
+                if not math.isfinite(value):
+                    raise Refusal("accessor.non_finite", vertex=vertex)
+                require(0 <= value <= 1, "plant.order_range", vertex=vertex)
+                h.update(struct.pack("<f", value))
         draws[mesh].append(
             {
                 "vertices": len(pos),

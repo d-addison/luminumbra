@@ -256,7 +256,7 @@ TEST(PlantLifecycleRegression, RecoveredPlantsReinfectAtThresholdAndRetainAcquir
 using AuthorityBoot = Luminumbra::world::AuthorityBootDescriptor;
 static_assert(AuthorityBoot::kSystemGateCount ==
               static_cast<std::size_t>(luminumbra::core::SysKey::Count));
-static_assert(AuthorityBoot::kSystemParamCount ==
+static_assert(AuthorityBoot::kSystemParamCount + AuthorityBoot::kLifetimeParamCount ==
               static_cast<std::size_t>(luminumbra::core::SysParam::Count));
 
 AuthorityBoot PopulatedAuthorityBoot(const std::string& identity) {
@@ -3392,7 +3392,7 @@ TEST(AuthorityBootDescriptor, MaximumSizeRoundtripAndLittleEndianLayout) {
     std::string error;
     ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(original, bytes, error));
     ASSERT_EQ(bytes.size(), AuthorityBoot::kLegacyMaxEncodedBytes);
-    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 26, 0, 0, 0, 0x98,
+    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 27, 0, 0, 0, 0x98,
                                            0xba, 0xdc, 0xfe, 0,   0, 0, 0,  0, 1, 0, 0};
     EXPECT_TRUE(std::equal(prefix.begin(), prefix.end(), bytes.begin()));
     const std::vector<std::uint8_t> suffix{8, 7, 6, 5, 4, 3, 2, 1, 7, 0, 0, 0, 1, 1, 1, 1};
@@ -3402,6 +3402,66 @@ TEST(AuthorityBootDescriptor, MaximumSizeRoundtripAndLittleEndianLayout) {
     ASSERT_TRUE(Luminumbra::world::DecodeAuthorityBootDescriptor(bytes, parsed, error)) << error;
     EXPECT_TRUE(error.empty());
     EXPECT_EQ(parsed, original);
+}
+
+TEST(AuthorityBootDescriptor, OnlyChangedLifetimesUseTheThirdVersion) {
+    using luminumbra::core::SysParam;
+    // The descriptor's defaults are the settings' own defaults, in registry order.
+    const luminumbra::core::SimulationIdentityValues defaults;
+    for (std::size_t i = 0; i < AuthorityBoot::kLifetimeParamCount; ++i) {
+        EXPECT_EQ(std::bit_cast<double>(AuthorityBoot::kDefaultLifetimeBits[i]),
+                  defaults.scalars[AuthorityBoot::kSystemParamCount + i]);
+    }
+    EXPECT_EQ(static_cast<std::size_t>(SysParam::ReproLifespanMinTicks),
+              AuthorityBoot::kSystemParamCount);
+
+    auto original = PopulatedAuthorityBoot("identity");
+    std::vector<std::uint8_t> before;
+    std::vector<std::uint8_t> bytes;
+    std::string error;
+    ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(original, before, error));
+    EXPECT_EQ(before[4], AuthorityBoot::kLegacyVersion);
+    original.lifetime_bits[0] = std::bit_cast<std::uint64_t>(324000.0);
+    original.lifetime_bits[1] = std::bit_cast<std::uint64_t>(432000.0);
+    ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(original, bytes, error));
+    EXPECT_EQ(bytes[4], AuthorityBoot::kLifetimesVersion);
+    // Everything before the added section is unchanged except the version.
+    ASSERT_EQ(bytes.size(), before.size() + 2 + 8 * AuthorityBoot::kLifetimeParamCount + 1);
+    before[4] = AuthorityBoot::kLifetimesVersion;
+    EXPECT_TRUE(std::equal(before.begin(), before.end(), bytes.begin()));
+
+    AuthorityBoot parsed;
+    ASSERT_TRUE(Luminumbra::world::DecodeAuthorityBootDescriptor(bytes, parsed, error)) << error;
+    EXPECT_EQ(parsed, original);
+
+    const auto refuse = [&](const std::vector<std::uint8_t>& malformed) {
+        AuthorityBoot output = original;
+        EXPECT_FALSE(Luminumbra::world::DecodeAuthorityBootDescriptor(malformed, output, error));
+        EXPECT_FALSE(error.empty());
+        EXPECT_EQ(output, original);
+    };
+    for (std::size_t length = before.size(); length < bytes.size(); ++length) {
+        SCOPED_TRACE(length);
+        refuse({bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(length)});
+    }
+    auto wrong_count = bytes;
+    ++wrong_count[before.size()];
+    refuse(wrong_count);
+    auto wrong_boolean = bytes;
+    wrong_boolean.back() = 2;
+    refuse(wrong_boolean);
+    auto missing_bodies = bytes;
+    missing_bodies.back() = 1;
+    refuse(missing_bodies);
+    // Default lifetimes belong in the older versions.
+    auto repeated_defaults = bytes;
+    std::fill_n(repeated_defaults.begin() + static_cast<std::ptrdiff_t>(before.size() + 2), 16, 0);
+    refuse(repeated_defaults);
+    auto trailing = bytes;
+    trailing.push_back(0);
+    refuse(trailing);
+    original.lifetime_bits[0] = UINT64_C(0x7ff0000000000000);
+    EXPECT_FALSE(Luminumbra::world::EncodeAuthorityBootDescriptor(original, bytes, error));
 }
 
 TEST(AuthorityBootDescriptor, RefusesEveryTruncationAndMalformedFieldWithoutPublishing) {
@@ -3839,7 +3899,7 @@ TEST_F(ReplayStreamTest, PlantRulesRefusePreviousReplayBeforePlayback) {
             if (version == replay::kLrec1BootVersion) {
                 header.authority_boot =
                     replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
-                EXPECT_EQ(header.authority_boot->authority_rules_revision, regions ? 26u : 21u);
+                EXPECT_EQ(header.authority_boot->authority_rules_revision, regions ? 27u : 22u);
                 // Retain a valid historical descriptor: parsing is independent of admission.
                 header.authority_boot->authority_rules_revision = 8;
                 header.authority_boot->system_config_identity = previous;
@@ -3953,7 +4013,7 @@ TEST_F(ReplayStreamTest, AuthorityRulesRevisionAdmission) {
                     matching.authority_boot =
                         replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
                     EXPECT_EQ(matching.authority_boot->authority_rules_revision,
-                              regions ? 26u : 21u);
+                              regions ? 27u : 22u);
                 }
                 EXPECT_TRUE(replay::ConfigurationMatches(
                     matching, session.SystemConfigIdentity(), header.preset_content_hash));
@@ -4963,7 +5023,9 @@ TEST(BodyReplayCheckpoints, Format) {
         std::vector<std::uint8_t> encoded;
         ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(largest, encoded, error))
             << error;
-        EXPECT_EQ(encoded.size(), AuthorityBoot::kMaxEncodedBytes) << "v2 maximum boot size";
+        const std::size_t largest_v2 =
+            AuthorityBoot::kMaxEncodedBytes - (2 + 8 * AuthorityBoot::kLifetimeParamCount + 1);
+        EXPECT_EQ(encoded.size(), largest_v2) << "v2 maximum boot size";
         EXPECT_EQ(encoded[4], 2);
         AuthorityBoot decoded;
         ASSERT_TRUE(Luminumbra::world::DecodeAuthorityBootDescriptor(encoded, decoded, error))
@@ -4971,6 +5033,14 @@ TEST(BodyReplayCheckpoints, Format) {
         EXPECT_EQ(decoded, largest);
         encoded[4] = 1;
         EXPECT_FALSE(Luminumbra::world::DecodeAuthorityBootDescriptor(encoded, decoded, error));
+        EXPECT_EQ(decoded, largest);
+        largest.lifetime_bits[1] = std::bit_cast<std::uint64_t>(432000.0);
+        ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(largest, encoded, error))
+            << error;
+        EXPECT_EQ(encoded.size(), AuthorityBoot::kMaxEncodedBytes) << "v3 maximum boot size";
+        EXPECT_EQ(encoded[4], 3);
+        ASSERT_TRUE(Luminumbra::world::DecodeAuthorityBootDescriptor(encoded, decoded, error))
+            << error;
         EXPECT_EQ(decoded, largest);
     }
     EXPECT_TRUE(replay::ConfigurationMatches(header, "body", "preset"));

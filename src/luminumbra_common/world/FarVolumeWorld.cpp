@@ -10,6 +10,7 @@
 #include "world/FarVolumeMesher.h"
 #include "world/FarVolumeTile.h"
 #include "world/HydraulicErosion.h"
+#include "world/LakeField.h"
 
 #include <algorithm>
 #include <array>
@@ -250,6 +251,7 @@ FarFrozenCaptureError FarFrozenWorldSource::Step() {
             }
             if (params.lakes_enabled) {
                 MixScalar(hash, static_cast<u8>(4));
+                MixScalar(hash, kLakeWorldgenVersion);
                 MixScalar(hash, params.lake_frequency);
                 MixScalar(hash, params.lake_threshold);
                 MixScalar(hash, params.lake_depth);
@@ -265,6 +267,21 @@ FarFrozenCaptureError FarFrozenWorldSource::Step() {
                 MixScalar(hash, params.cliff_frequency);
                 MixScalar(hash, params.cliff_threshold);
                 MixScalar(hash, params.cliff_step);
+            }
+            // crowns and river terraces: mixed ONLY when enabled, so every other world keeps its
+            // key.
+            if (params.crown_height_m > 0.0f) {
+                MixScalar(hash, static_cast<u8>(7));
+                MixScalar(hash, params.crown_height_m);
+                MixScalar(hash, params.crown_start);
+                MixScalar(hash, params.crown_frequency);
+                MixScalar(hash, params.crown_sharpness);
+            }
+            if (params.rivers_enabled && params.river_terrace_step_m > 0.0f) {
+                MixScalar(hash, static_cast<u8>(8));
+                MixScalar(hash, params.river_terrace_step_m);
+                MixScalar(hash, params.river_terrace_min_influence);
+                MixScalar(hash, params.river_terrace_riser);
             }
             if (params.structures_enabled && params.structures_content_hash != 0) {
                 MixScalar(hash, static_cast<u8>(3));
@@ -323,6 +340,18 @@ FarFrozenCaptureError FarFrozenWorldSource::Step() {
                 MixScalar(identity_, params.max_feature_radius);
                 MixScalar(identity_, params.carve_smoothness);
                 MixScalar(identity_, params.entrance_min_cap);
+            }
+            if (params.ridge_amplitude > 0.0f || params.gorge_depth > 0.0f) {
+                MixScalar(identity_, static_cast<u8>(7)); // crease relief (only when enabled)
+                MixScalar(identity_, params.ridge_amplitude);
+                MixScalar(identity_, params.ridge_frequency);
+                MixScalar(identity_, params.ridge_width);
+                MixScalar(identity_, params.ridge_variation);
+                MixScalar(identity_, params.gorge_depth);
+                MixScalar(identity_, params.gorge_frequency);
+                MixScalar(identity_, params.gorge_width);
+                MixScalar(identity_, params.gorge_variation);
+                MixScalar(identity_, params.crease_onset);
             }
             // ScopedIdentity's additional render-only scope uses uint64 scalars.
             const auto mix = [this](std::uint64_t value) {

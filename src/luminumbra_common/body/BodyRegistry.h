@@ -33,6 +33,10 @@ struct BodyImpulse {
     std::uint64_t tick = 0; // the tick that produced it
     BodyKey source;
     std::array<std::int32_t, 3> delta_mm_s{};
+    // The world and a departed source both use the canonical empty key.
+    [[nodiscard]] constexpr bool valid_source() const {
+        return source == BodyKey{} || source.valid();
+    }
     friend constexpr bool operator==(const BodyImpulse&, const BodyImpulse&) = default;
 };
 
@@ -46,6 +50,10 @@ struct BodyEntry {
     std::vector<BodyImpulse> pending;
     // The legacy character slot this body replaces, or kNoHostSlot.
     std::uint32_t host_slot = kNoHostSlot;
+    // Consecutive ticks this body ended Held or Unproven (BodyStep.h). Counted
+    // by StepBodies when it publishes; zero after any other tick. A diagnostic
+    // only: it is in no hash, no save and no wire layout.
+    std::uint32_t held_ticks = 0;
 
     BodyEntry(BodyState initial, SweepShapeSet shape_set)
         : ledger(std::move(initial))

@@ -3,6 +3,7 @@
 
 #include "app/ClientAppContext.h"
 #include "app/FrameAttribution.h"
+#include "app/HudGameState.h"
 #include "app/MenuSceneSchedule.h"
 #include "app/MenuScreens.h"
 #include "app/UiInputRouter.h"
@@ -24,6 +25,7 @@
 #include "world/WorldgenPreview.h"
 
 #include <RmlUi/Core/Element.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -62,6 +64,41 @@ bool ReadPreviewPreset(const std::filesystem::path& path, nlohmann::json& preset
            !missing;
 }
 
+nlohmann::json ResolvePreviewPreset(const nlohmann::json& base,
+                                    const std::vector<WorldGenParam>& params) {
+    const bool hasKnobs = std::ranges::any_of(
+        params, [](const auto& p) { return p.type == "knob" || p.path.starts_with("knob."); });
+    return hasKnobs ? BuildKnobResolvedPreset(base, params).json
+                    : BuildCustomPreset(base, params).json;
+}
+
+void ApplyPreviewEnvironment(const ClientAppContext& app,
+                             const Rml_UIManager::PreviewState& pv,
+                             MenuSceneState& previewState,
+                             WorldgenPreview& preview) {
+    // A live capture can override the weather selected in the UI.
+    const auto& selection = app.capture.ui_preview_live && !app.capture.ui_preview_weather.empty()
+                                ? app.capture.ui_preview_weather
+                                : pv.weather;
+    using Weather = WorldgenPreview::Weather;
+    Weather weather = Weather::Clear;
+    if (selection == "rain")
+        weather = Weather::Rain;
+    else if (selection == "snow")
+        weather = Weather::Snow;
+    else if (selection == "fog")
+        weather = Weather::Fog;
+    else if (selection == "storm")
+        weather = Weather::Storm;
+    if (previewState.last_weather != selection || previewState.last_tod != pv.tod) {
+        previewState.last_weather = selection;
+        previewState.last_tod = pv.tod;
+        ++previewState.preview_revision;
+    }
+    preview.set_weather(weather);
+    preview.set_time_of_day(pv.tod);
+}
+
 MenuCameraRevision::State MenuCameraState(const Luminumbra::Rendering::Camera& camera) {
     return {camera.Position.x,
             camera.Position.y,
@@ -78,6 +115,49 @@ MenuCameraRevision::State MenuCameraState(const Luminumbra::Rendering::Camera& c
             camera.Yaw,
             camera.Pitch,
             camera.Zoom};
+}
+
+// The character page's live figure, drawn into the back buffer before the diorama is (which
+// then draws over it) and read back as the picture the page shows. Anything that is missing, from
+// the page not being open to a model not being installed, leaves the portrait.
+void DrawCharacterPreview(ClientAppContext& app,
+                          GLFWwindow* window,
+                          float delta,
+                          Luminumbra::Rendering::RenderPipeline& pipeline,
+                          Luminumbra::Client::Rml_UIManager& ui,
+                          Luminumbra::Client::WorldgenPreview& diorama) {
+    auto& figure = app.hud.game->characterPreview;
+    const auto state = ui.TakeCharacterPreviewState();
+    auto* world = diorama.figure_world();
+    if (!state.active || !world) {
+        figure.Hide();
+        ui.ClearCharacterPreviewImage();
+        return;
+    }
+    figure.Show(state.race);
+    if (!figure.Showing()) {
+        ui.ClearCharacterPreviewImage();
+        return;
+    }
+    figure.Drag(state.drag_pixels);
+    figure.Advance(delta);
+    int width = 0, height = 0;
+    glfwGetFramebufferSize(window, &width, &height);
+    // The far ground belongs to the world on show: it is not drawn for this one pass.
+    pipeline.set_far_lod_enabled(false);
+    const bool drawn = figure.Draw(pipeline,
+                                   *world,
+                                   diorama.figure_stand(),
+                                   glm::vec3(0.0f, 0.0f, 1.0f),
+                                   delta,
+                                   width,
+                                   height);
+    pipeline.set_far_lod_enabled(true);
+    if (drawn)
+        ui.SetCharacterPreviewImage(
+            figure.pixels(), Luminumbra::Client::kPreviewWidth, Luminumbra::Client::kPreviewHeight);
+    else
+        ui.ClearCharacterPreviewImage();
 }
 
 } // namespace
@@ -259,6 +339,28 @@ bool MenuCaptureContentReady(const MenuSceneState& previewState,
           !previewState.candidate_source_failed));
     return content_ready;
 }
+
+// Starts the far ground inside the backdrop's own small slice while a backdrop image is drawn.
+// A game entered from the menu streams around its player again.
+class BackdropFarGround {
+public:
+    explicit BackdropFarGround(Rendering::RenderPipeline& pipeline)
+        : m_pipeline(pipeline) {
+        using Slice = MenuBackdropSlice;
+        static_assert(Slice::kChunkM == CHUNK_SIZE_X);
+        m_pipeline.set_far_lod_preview_anchor(
+            glm::vec3(Slice::kCenterX, Slice::kCenterY, Slice::kCenterZ),
+            Slice::far_inner_radius_m());
+    }
+    ~BackdropFarGround() {
+        m_pipeline.clear_far_lod_preview_anchor();
+    }
+    BackdropFarGround(const BackdropFarGround&) = delete;
+    BackdropFarGround& operator=(const BackdropFarGround&) = delete;
+
+private:
+    Rendering::RenderPipeline& m_pipeline;
+};
 } // namespace
 
 // Scene samples are retained independently of the per-frame UI composition.
@@ -331,6 +433,7 @@ void RenderMenuScreens(ClientAppContext& app,
         }
         renderPipeline.set_time_of_day(tod);
         const Attribution::PhaseScope scene_phase(Attribution::Phase::MenuScene);
+        const BackdropFarGround far_ground(renderPipeline);
         renderPipeline.render_frame(gameSession->GetRegistry(),
                                     *gameSession->GetWorldSystem(),
                                     *camera,
@@ -407,21 +510,7 @@ void RenderMenuScreens(ClientAppContext& app,
                             (pv.worldType + ".json");
                         nlohmann::json base;
                         if (ReadPreviewPreset(base_path, base)) {
-                            //  resolve the live diorama through
-                            // the engine KnobLayer when the form carries knobs
-                            // (knobs -> response curves + overlay overrides), so
-                            // sliding a knob regenerates the preview.
-                            bool hasKnobs = false;
-                            for (const auto& p : pv.params)
-                                if (p.type == "knob" || p.path.rfind("knob.", 0) == 0) {
-                                    hasKnobs = true;
-                                    break;
-                                }
-                            const nlohmann::json resolved =
-                                hasKnobs
-                                    ? Luminumbra::Client::BuildKnobResolvedPreset(base, pv.params)
-                                          .json
-                                    : Luminumbra::Client::BuildCustomPreset(base, pv.params).json;
+                            const auto resolved = ResolvePreviewPreset(base, pv.params);
                             const std::filesystem::path data_root =
                                 std::filesystem::path(root_path_str) / "data";
                             previewState.candidate_source_failed =
@@ -432,31 +521,7 @@ void RenderMenuScreens(ClientAppContext& app,
                     }
                 }
 
-                // Live look controls.
-                using PW = Luminumbra::Client::WorldgenPreview::Weather;
-                // Headless capture (--preview-weather) can force a weather chip so the
-                // diorama spawns precipitation even though no UI pill was clicked; falls
-                // back to the DOM-selected pill for the interactive create screen.
-                const std::string weatherSel =
-                    (app.capture.ui_preview_live && !app.capture.ui_preview_weather.empty())
-                        ? app.capture.ui_preview_weather
-                        : pv.weather;
-                PW w = PW::Clear;
-                if (weatherSel == "rain")
-                    w = PW::Rain;
-                else if (weatherSel == "snow")
-                    w = PW::Snow;
-                else if (weatherSel == "fog")
-                    w = PW::Fog;
-                else if (weatherSel == "storm")
-                    w = PW::Storm;
-                if (previewState.last_weather != weatherSel || previewState.last_tod != pv.tod) {
-                    previewState.last_weather = weatherSel;
-                    previewState.last_tod = pv.tod;
-                    ++previewState.preview_revision;
-                }
-                worldgenPreview->set_weather(w);
-                worldgenPreview->set_time_of_day(pv.tod);
+                ApplyPreviewEnvironment(app, pv, previewState, *worldgenPreview);
                 if (uiManager->ConsumeWorldCreationResetView()) {
                     worldgenPreview->reset_view();
                     ++previewState.preview_revision;
@@ -574,9 +639,17 @@ void RenderMenuScreens(ClientAppContext& app,
                 const float render_delta = previewState.schedule.render_delta_seconds();
                 bool rendered = false;
                 if (previewActive) {
+                    if (uiManager && worldgenPreview)
+                        DrawCharacterPreview(app,
+                                             window,
+                                             render_delta,
+                                             renderPipeline,
+                                             *uiManager,
+                                             *worldgenPreview);
                     rendered = worldgenPreview->render_to_backbuffer(renderPipeline, render_delta);
                 } else {
                     renderPipeline.set_time_of_day(0.24f);
+                    const BackdropFarGround far_ground(renderPipeline);
                     renderPipeline.render_frame(gameSession->GetRegistry(),
                                                 *gameSession->GetWorldSystem(),
                                                 *camera,

@@ -7,8 +7,8 @@
   terrain and asserts no per-phase cost regresses past its ceiling.
 
 .DESCRIPTION
-  Runs the RELEASE client headless:
-    luminumbra_client_app.exe --auto-create-world --auto-enter-world --profile-fly <Seconds> --no-audio --hidden-window
+  Runs the Release QA client headless:
+    luminumbra_client_qa_app.exe --auto-create-world --auto-enter-world --profile-fly <Seconds> --no-audio --hidden-window
   The SLOWFRAME logger (main_client.cpp, threshold 12ms) emits one line per slow frame with the
   per-phase split (sim/stream/render/present + foliage_inst/scatter) and a SHIELD stream-split
   (water/activation/meshing). Inside the profile-fly window every slow frame is logged (the general
@@ -29,7 +29,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Exe = "build/release/bin/luminumbra_client_app.exe",
+    [string]$Exe = "build/release/bin/luminumbra_client_qa_app.exe",
     [int]$Seconds = 22,
     [double]$WarmupSeconds = 3.0,   # skip the one-time world-entry settling, by fly time since world entry
     [string]$ArtifactDir = "build/gate-artifacts",
@@ -51,14 +51,14 @@ if ($ParseLog) {
     Write-Host "[moving-hitch] parsing existing log $log (client not launched)"
 } else {
     if (-not (Test-Path $Exe)) {
-        throw "client exe not found at '$Exe' - build it first: cmake --build --preset release --target luminumbra_client_app"
+        throw "client exe not found at '$Exe' - build it first: cmake --build --preset release --target luminumbra_client_qa_app"
     }
 
     New-Item -ItemType Directory -Force -Path $ArtifactDir | Out-Null
     $log = Join-Path $ArtifactDir "moving-hitch.txt"
 
     # Kill any stale instance so the relink/run doesn't hit a file lock.
-    Get-Process luminumbra_client_app -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process luminumbra_client_qa_app -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Milliseconds 300
 
     Write-Host "[moving-hitch] running $Exe --profile-fly $Seconds ..."

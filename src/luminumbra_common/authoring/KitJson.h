@@ -21,6 +21,80 @@ inline void Require(bool condition, const std::string& error) {
     }
 }
 
+// Inspect decoded keys so an escaped attribute or parent cannot hide growth from cgltf.
+inline bool HasGrowthOrder(const Json& doc) {
+    if (doc.contains("meshes")) {
+        for (const auto& mesh : doc.at("meshes")) {
+            if (!mesh.contains("primitives")) {
+                continue;
+            }
+            for (const auto& draw : mesh.at("primitives")) {
+                if (draw.contains("attributes") &&
+                    draw.at("attributes").contains("_GROWTH_ORDER")) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// cgltf compares raw tokens. Check plant documents only, leaving descriptive
+// strings such as asset.generator free to contain quoted text.
+inline const char* PlantEscapeError(std::string_view text) {
+    if (text.find('\\') == std::string_view::npos) {
+        return nullptr;
+    }
+    std::string_view key;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '"') {
+            continue;
+        }
+        const auto start = i + 1;
+        bool escaped = false;
+        while (++i < text.size() && text[i] != '"') {
+            if (text[i] == '\\') {
+                escaped = true;
+                ++i;
+            }
+        }
+        if (i >= text.size()) {
+            break;
+        }
+        const auto next = text.find_first_not_of(" \t\r\n", i + 1);
+        if (next != std::string_view::npos && text[next] == ':') {
+            if (escaped) {
+                return "glb.escaped_key";
+            }
+            key = text.substr(start, i - start);
+        } else if (escaped && key != "generator" && key != "copyright") {
+            return "glb.escaped_value";
+        }
+    }
+    return nullptr;
+}
+
+inline bool UncompressedPlant(const Json& doc) {
+    const auto compressed = [](const Json& item) {
+        return item.contains("extensions") &&
+               item.at("extensions").contains("EXT_meshopt_compression");
+    };
+    const auto buffers = doc.find("buffers");
+    if (buffers == doc.end() || !buffers->is_array() || buffers->size() != 1 ||
+        !buffers->front().is_object() || buffers->front().contains("uri") ||
+        compressed(buffers->front())) {
+        return false;
+    }
+    const auto declared = [&](const char* field) {
+        const auto names = doc.find(field);
+        return names != doc.end() &&
+               std::find(names->begin(), names->end(), "EXT_meshopt_compression") != names->end();
+    };
+    const auto views = doc.find("bufferViews");
+    return !declared("extensionsUsed") && !declared("extensionsRequired") &&
+           (views == doc.end() || std::none_of(views->begin(), views->end(), compressed));
+}
+
 inline Json Parse(std::string_view bytes) {
     // The parser otherwise treats an embedded zero byte as end of input.
     Require(bytes.find('\0') == std::string_view::npos, "embedded zero byte in kit JSON");

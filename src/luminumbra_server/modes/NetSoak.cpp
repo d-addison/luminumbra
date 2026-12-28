@@ -253,7 +253,8 @@ int RunNetSoakClient(const ServerCliOptions& options) {
         std::max<std::uint64_t>(1, options.ticks / static_cast<std::uint64_t>(cycles));
     std::uint32_t total_snapshots = 0;
     int connected_cycles = 0;
-    const auto identity = RuntimeBodyIdentityFrom(options);
+    std::optional<Luminumbra::Containers::ItemTraitsTable> traits;
+    const auto identity = RuntimeBodyIdentityFrom(options, traits);
 
     for (int cycle = 0; cycle < cycles; ++cycle) {
         // The driving processes may start before the host binds its listener.
@@ -289,7 +290,7 @@ int RunNetSoakClient(const ServerCliOptions& options) {
             continue;
         }
         connected_cycles += 1;
-        Luminumbra::Net::ReplicationClient client(player_id, &gate);
+        Luminumbra::Net::ReplicationClient client(player_id, &gate, traits ? &*traits : nullptr);
         client.EnableBody();
         Luminumbra::Server::ServerMovementSender movement;
         LUMINUMBRA_CORE_INFO("net-soak-client: player {} connected (cycle {}/{}) on port {}",

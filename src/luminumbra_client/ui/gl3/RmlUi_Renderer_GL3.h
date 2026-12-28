@@ -78,6 +78,10 @@ public:
     Rml::TextureHandle GenerateTexture(Rml::Span<const Rml::byte> source_data,
                                        Rml::Vector2i source_dimensions) override;
     void ReleaseTexture(Rml::TextureHandle texture_handle) override;
+    // Replaces the pixels of a texture made by GenerateTexture, at the size it was made at.
+    bool UpdateTexture(Rml::TextureHandle texture_handle,
+                       Rml::Span<const Rml::byte> source_data,
+                       Rml::Vector2i source_dimensions);
 
     void EnableScissorRegion(bool enable) override;
     void SetScissorRegion(Rml::Rectanglei region) override;

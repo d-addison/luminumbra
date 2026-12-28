@@ -86,6 +86,11 @@ struct FrameScript {
 using Script = std::array<FrameScript, kFrameCount>;
 Script MakeScript(Fixture fixture);
 
+// The world-swap sequence: the same scene as a reset, with a differently lit world from the swap
+// on.
+inline constexpr Fixture kWorldChange{"world_change", Scene::Reset, HistoryReset::WorldSwap};
+Script MakeWorldChangeScript();
+
 // Linear grayscale and device depth in byte levels. Depth zero is clear.
 // Motion is round-tripped through RG16F before use by any consumer.
 struct Pixel {

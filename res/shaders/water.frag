@@ -1,4 +1,5 @@
 #version 450 core
+#include "cloud_shadow.glsl"
 
 #ifdef LUMIN_DIAG_IDS
 layout (location = 0)
@@ -56,49 +57,11 @@ bool has_opaque_depth(float depth)
 // to the interpolated per-vertex world normal. Across the low-poly water mesh
 // that interpolation reads as hard-shaded triangle facets with visible seams
 // (the de-facet defect). To give the surface genuine per-pixel detail we add
-// an analytic ripple field: a sum of gently animated directional  whose
+// an analytic ripple field: gently drifting noise whose
 // horizontal gradient tilts the world normal. Because it is evaluated per
 // fragment from world position + time, the lighting/reflection now varies
 // smoothly and continuously across each triangle, breaking up the facets.
 //
-// Returns the XZ-plane gradient (slope.x, slope.z) of the height field; the
-// caller folds it into the world normal. Kept subtle (small amplitudes,
-// low frequencies) so the water reads as gentle ripples, not chop.
-vec2 ripple_gradient(vec2 p, float t, vec2 flow)
-{
-    // Drift the sample point along the flow so ripples travel with the water.
-    p += flow * t * 0.35;
-
-    // A handful of overlapping directional  at increasing frequency and
-    // decreasing amplitude (a small "ocean" spectrum). For wave
-    //   h = A * sin(dot(dir, p) * freq + speed * t)
-    // the horizontal gradient is
-    //   dh = A * freq * cos(...) * dir
-    // which is exactly the surface slope we add to the normal.
-    vec2 grad = vec2(0.0);
-
-    // dir, freq, amp, speed per octave. Directions are spread around the
-    // compass so the interference pattern is non-repeating and natural.
-    // 1
-    vec2  d1 = normalize(vec2( 0.80,  0.60));
-    float f1 = 0.55, a1 = 0.085, s1 = 0.9;
-    grad += a1 * f1 * cos(dot(d1, p) * f1 + t * s1) * d1;
-    // 2
-    vec2  d2 = normalize(vec2(-0.60,  0.80));
-    float f2 = 0.95, a2 = 0.060, s2 = 1.25;
-    grad += a2 * f2 * cos(dot(d2, p) * f2 + t * s2) * d2;
-    // 3
-    vec2  d3 = normalize(vec2( 0.20, -0.98));
-    float f3 = 1.70, a3 = 0.038, s3 = 1.7;
-    grad += a3 * f3 * cos(dot(d3, p) * f3 + t * s3) * d3;
-    // 4 (fine detail)
-    vec2  d4 = normalize(vec2(-0.95, -0.30));
-    float f4 = 3.10, a4 = 0.022, s4 = 2.3;
-    grad += a4 * f4 * cos(dot(d4, p) * f4 + t * s4) * d4;
-
-    return grad;
-}
-
 // Smooth 2D value noise (bilinear-interpolated hash) — replaces the old blocky
 // floor-cell foam hash that read as a hard pixel grid on the surface.
 float foam_hash(vec2 p) {
@@ -114,11 +77,85 @@ float foam_noise(vec2 p) {
     float d = foam_hash(i + vec2(1.0, 1.0));
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
+// Returns the XZ-plane gradient (slope.x, slope.z) of the height field; the
+// caller folds it into the world normal. The field is drifting noise, not a sum of
+// sines: even bent and mixed, sines drew evenly spaced dark bands across a river.
+vec2 noise_slope(vec2 p)
+{
+    vec2 i = floor(p), f = p - i;
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec2 du = 30.0 * f * f * (f - 1.0) * (f - 1.0);
+    float a = foam_hash(i), b = foam_hash(i + vec2(1.0, 0.0));
+    float c = foam_hash(i + vec2(0.0, 1.0)), d = foam_hash(i + vec2(1.0, 1.0));
+    return du * vec2(mix(b - a, d - c, u.y), mix(c - a, d - b, u.x));
+}
+
+vec2 ripple_gradient(vec2 p, float t, vec2 flow)
+{
+    // Drift the sample point along the flow so ripples travel with the water.
+    p += flow * t * 0.35;
+
+    vec2 footprint = fwidth(p);
+    float widest = max(footprint.x, footprint.y);
+    vec2 grad = vec2(0.0);
+    float size = 5.3;      // metres per noise cell
+    float slope = 0.048;
+    vec2 drift = vec2(0.35, 0.21);
+    mat2 turn = mat2(0.80, 0.60, -0.60, 0.80); // no two octaves share their grid
+    mat2 frame = turn;
+    for (int octave = 0; octave < 5; ++octave) {
+        // Ripples smaller than a few pixels only alias. Fade them out first.
+        float seen = 1.0 - smoothstep(0.25, 0.9, widest / size);
+        if (seen > 0.0)
+            grad += transpose(frame) * noise_slope(frame * p / size + drift * t) * (slope * seen);
+        size *= 0.47;
+        slope *= 0.88;
+        drift = vec2(-drift.y, drift.x) * 1.45;
+        frame = turn * frame;
+    }
+    return grad;
+}
+
 // Two octaves of smoothly-drifting noise for broken-but-soft foam.
 float foam_fbm(vec2 p, float t, vec2 flow) {
     vec2 q = p + flow * t;
     return 0.6 * foam_noise(q) + 0.4 * foam_noise(q * 2.3 + t * 0.5);
 }
+
+// --- Distant water, the same text in water.frag and lighting_pass.frag. The live
+// surface settles into this colour before it hands over to the far sheet. ---
+float water_daylight(vec3 sky, vec3 sun_travel) {
+    float sky_light = smoothstep(0.06, 0.45, dot(sky, vec3(0.2126, 0.7152, 0.0722)));
+    float sun_height = smoothstep(-0.15, 0.25, -sun_travel.y);
+    return clamp(max(sky_light, sun_height), 0.0, 1.0);
+}
+// What a facet reflects once its ray misses the scene. A low ray meets the far bank
+// and the horizon haze, a high one the open sky. A low sun warms the haze on its side.
+vec3 water_miss_color(vec3 deep_fill, vec3 sky, vec3 ray, vec3 sun_travel, vec3 sun_color) {
+    float up = clamp(ray.y, 0.0, 1.0);
+    float low_sun = 1.0 - smoothstep(0.08, 0.45, abs(sun_travel.y));
+    float toward_sun = 0.5 - 0.5 * dot(ray.xz, sun_travel.xz);
+    vec3 haze = vec3(dot(sky, vec3(0.2126, 0.7152, 0.0722)) * 1.2) +
+                sun_color * low_sun * mix(0.3, 1.1, toward_sun * toward_sun);
+    vec3 above = mix(haze, sky, smoothstep(0.0, 1.0, up));
+    return mix(deep_fill, above, mix(0.45, 1.0, smoothstep(0.0, 0.5, up)));
+}
+float water_fresnel(float facing) {
+    return mix(0.08, 0.95, pow(1.0 - clamp(facing, 0.0, 1.0), 3.0));
+}
+vec3 distant_water(vec3 to_eye, vec3 sun_travel, vec3 sun_color, vec3 sky, vec3 light,
+                   vec3 shallow_color, vec3 deep_color, float reflection_power) {
+    vec3 body = mix(shallow_color, deep_color, 0.6) * light;
+    float fresnel = water_fresnel(abs(to_eye.y));
+    vec3 half_sum = to_eye - sun_travel;
+    float glint = dot(half_sum, half_sum) < 1e-6
+                      ? 0.0
+                      : pow(max(normalize(half_sum).y, 0.0), 64.0);
+    vec3 ray = vec3(-to_eye.x, abs(to_eye.y), -to_eye.z);
+    vec3 mirrored = water_miss_color(deep_color * light, sky, ray, sun_travel, sun_color);
+    return mix(body, mirrored * reflection_power, fresnel) + sun_color * glint * fresnel * 2.0;
+}
+// --- end of distant water ---
 
 vec3 world_pos_from_depth(float depth, vec2 screen_uv) {
     float z = depth; // reversed-Z already uses [0,1] clip depth
@@ -160,9 +197,7 @@ void main()
     // We fold both into a 0..1 daylight term and use it to dim the water body
     // toward a dark night tint so the surface only carries sky/moon reflection
     // at night, while daytime water keeps its natural blue.
-    float sky_luma = dot(u_sky_color, vec3(0.2126, 0.7152, 0.0722));
-    // Map the sky luminance (~0.05 night.. ~0.68 day) onto 0..1.
-    float sky_light = smoothstep(0.06, 0.45, sky_luma);
+    // Sky luminance runs from ~0.05 at night to ~0.68 by day.
     // Sun-above-horizon contribution. u_sun_direction is the light TRAVEL
     // direction (from the sun toward the surface), so the sun is overhead when
     // the light is travelling downward (direction.y < 0). The sun height above
@@ -170,13 +205,15 @@ void main()
     // down), -1 at night (light from below). The earlier version used
     // +u_sun_direction.y, which is +1 at night -- that inverted sign is what
     // kept the water fully lit (glowing) in night frames.
-    float sun_height = smoothstep(-0.15, 0.25, -u_sun_direction.y);
-    float daylight = clamp(max(sky_light, sun_height), 0.0, 1.0);
+    float daylight = water_daylight(u_sky_color, u_sun_direction);
     // Never fully zero so the lake does not become a pure-black hole; a faint
     // floor keeps a hint of ambient/moon sheen on the surface.
     // The daylight term saturates while the sun is still low, which left the water at
     // noon brightness after the land had darkened. The measured light bounds it.
+    float cloud_shadow = cloudShadow(fs_in.world_pos);
+    vec3 sun_color = u_sun_color * (1.0 - cloud_shadow);
     vec3 light_scale = min(vec3(mix(0.06, 1.0, daylight)), u_incident_light);
+    light_scale *= 1.0 - 0.65 * cloud_shadow;
 
     // --- 2. Surface Normals & Flow ---
     vec4 flow_data = texture(u_flow_map, fs_in.world_pos.xz * 0.05);
@@ -204,9 +241,13 @@ void main()
     // X/Z tilts the +Y normal toward -X/-Z, matching the tangent-space bump
     // convention used above (only XZ wobble, world up stays +Y).
     vec2 ripple = ripple_gradient(fs_in.world_pos.xz, u_time, flow_vector);
+    float far_water = smoothstep(70.0, 150.0, distance(fs_in.world_pos.xz, u_camera_pos.xz));
+    ripple *= 1.0 - far_water;
     bump += vec3(-ripple.x, 0.0, -ripple.y);
 
-    vec3 surface_normal = normalize(fs_in.world_normal + bump);
+    // The swell moves the surface, but its long straight fronts must not shade as bands.
+    vec3 swell_normal = mix(vec3(0.0, 1.0, 0.0), fs_in.world_normal, 0.25);
+    vec3 surface_normal = normalize(swell_normal + bump);
 
     // --- 3. Depth & Scene Reconstruction ---
     float background_depth_sample = texture(u_opaque_depth, screen_uv).r;
@@ -241,17 +282,19 @@ void main()
     // measures ~0.2 ms GPU, so the inline march is improved in place instead
     // while keeping reflection sampling local to the water pass.
     vec3 reflection_vector = reflect(view_dir, surface_normal);
+    // Seen from above, a facet tilted away still shows the far bank and the horizon.
+    // Its ray cannot enter the water, which drew every such ripple as a dark line.
+    if (view_dir.y < 0.0) reflection_vector.y = abs(reflection_vector.y);
     // Rays that leave the screen without hitting geometry reflect the sky for
     // upward directions and the deep water tint for grazing/downward ones.
     vec3 resolved_background_color = texture(u_opaque_scene_color, screen_uv).rgb;
     vec3 sky_miss_color = background_has_opaque_depth ? u_sky_color : resolved_background_color;
-    // The sky proxy is a zenith colour. Haze desaturates upward misses
-    // toward the horizon as the reflected ray moves with the ripples.
-    if (background_has_opaque_depth) {
-        sky_miss_color = mix(vec3(sky_luma * 1.2), sky_miss_color,
-                             smoothstep(0.0, 1.0, reflection_vector.y));
-    }
-    vec3 miss_color = mix(deep_fill, sky_miss_color, clamp(reflection_vector.y * 2.0 + 0.2, 0.0, 1.0));
+    // The sky proxy is a zenith colour, so its misses take the horizon haze.
+    vec3 miss_color = background_has_opaque_depth
+                          ? water_miss_color(deep_fill, sky_miss_color, reflection_vector,
+                                             u_sun_direction, sun_color)
+                          : mix(deep_fill, sky_miss_color,
+                                clamp(reflection_vector.y * 2.0 + 0.2, 0.0, 1.0));
     vec3 reflected_color = miss_color;
 
     // Reduced steps and adaptive quality based on fresnel
@@ -329,23 +372,27 @@ void main()
     // --- 6. Fresnel Term ---
     // Keep some sky even at normal incidence. Ease into grazing reflection
     // without a clamped plateau across the whole overhead view.
-    float grazing = 1.0 - clamp(dot(-view_dir, surface_normal), 0.0, 1.0);
-    float fresnel = mix(0.08, 0.95, pow(grazing, 4.0));
+    float fresnel = water_fresnel(dot(-view_dir, surface_normal));
 
     // --- 7. Water Color & Absorption ---
-    // Bed light makes a round trip. Red attenuates fastest, leaving a
-    // blue-green body tint. Broken light in the first shallow layer
-    // scatters toward the shallow colour before the deep tint takes over.
+    // The same waterline controls scattering and coverage. A slight wander
+    // breaks up the straight steps of the bed mesh at the edge.
+    float wander = 0.12 * foam_noise(fs_in.world_pos.xz * 1.1);
+    float shore_cover = smoothstep(0.0, 0.26, water_depth - wander * exp(-6.0 * water_depth));
+
+    // Retain the bed's light and dark detail as scattering mutes its colour.
+    // Otherwise red soil under a blue sky can turn the shallows pink.
+    float bed_luma = dot(refracted_color, vec3(0.2126, 0.7152, 0.0722));
+    vec3 bed_color = mix(refracted_color, vec3(bed_luma), 0.60 * shore_cover);
     float optical_depth = water_depth * u_water_depth_scaler;
-    float shallow_scatter = 0.38 * smoothstep(0.0, 0.30, water_depth);
-    vec3 transmission = exp(-vec3(2.2, 1.6, 1.25) * (optical_depth + shallow_scatter));
-    float tint_curve = smoothstep(0.0, 1.0, 1.0 - exp(-optical_depth));
+    vec3 transmission = exp(-vec3(1.25, 0.78, 0.62) * (optical_depth + 0.38 * shore_cover));
+    float tint_curve = smoothstep(0.0, 1.8, optical_depth);
     vec3 water_color = mix(u_shallow_color, u_deep_color, tint_curve) * light_scale;
 
     // --- 8. Specular Highlight ---
     // Both inputs point toward the surface; Blinn needs surface-to-light + surface-to-eye.
     float specular_power = water_specular_power(surface_normal, -u_sun_direction, -view_dir);
-    vec3 specular_highlight = u_sun_color * specular_power * fresnel * 2.0;
+    vec3 specular_highlight = sun_color * specular_power * fresnel * 2.0;
 
     // --- 9. Enhanced Caustics ---
     vec3 caustics_color = vec3(0.0);
@@ -357,40 +404,32 @@ void main()
         float caustics2 = texture(u_caustics_texture, caustics_uv2).g;
 
         // Combine caustics with depth falloff
-        float caustics_strength = (caustics1 + caustics2 * 0.7) * 0.8;
-        float caustics_falloff = exp(-water_depth * 0.3);
-
-        caustics_color = vec3(0.6, 0.8, 1.0) * caustics_strength * caustics_falloff;
-        caustics_color *= max(0.3, dot(u_sun_direction, vec3(0, -1, 0))); // Sun angle modulation
+        float caustics_strength = (caustics1 + caustics2 * 0.7) * (0.8 * 0.35);
+        caustics_strength *= exp(-water_depth * 0.3) * max(0.3, -u_sun_direction.y);
         // Caustics are sunlight focused through the surface; at night there is
         // no sun to focus, so dim them with the daylight factor instead of
         // letting them add a constant cyan shimmer in dark frames.
-        caustics_color *= light_scale;
+        caustics_color = vec3(0.6, 0.8, 1.0) * caustics_strength * light_scale;
     }
 
-    // --- 10. Shoreline Foam (procedural, ) ---
-    // The old path multiplied by u_foam_texture, whose engine fallback is
-    // solid black, so foam never rendered. The band is now generated
-    // procedurally: a depth-bounded shoreline band, animated
-    // rolling shoreward (u_time + flow), and hashed sparkle so it reads as
-    // broken foam rather than a solid stripe.
-    float shoreline_band = 1.0 - smoothstep(0.02, 0.12, water_depth);
+    // --- 10. Shoreline Foam ---
+    float shoreline_band = 1.0 - smoothstep(0.035, 0.095, water_depth);
     // The band is the last few centimetres of depth. A wider one covers whole cells
     // of a shelving river bank and turns them into white blobs.
     float foam_phase = water_depth * 8.0 - u_time * 1.6 + (flow_vector.x + flow_vector.y) * 4.0;
     float foam_wave = 0.5 + 0.5 * sin(foam_phase);
     // Smooth animated noise (was a blocky floor-cell hash -> hard pixel grid).
-    // Sampled in world space at ~1.5 m features so foam reads as soft broken froth
+    // Sampled in world space at ~0.5 m features so foam reads as soft broken froth
     // at any view distance instead of a fixed-screen grid.
-    float foam_sparkle = foam_fbm(fs_in.world_pos.xz * 0.7, u_time * 0.6, flow_vector);
+    float foam_sparkle = foam_fbm(fs_in.world_pos.xz * 2.1, u_time * 0.6, flow_vector);
     float flow_foam = flow_data.b;
 
     // Quiet thin water must not become a continuous white plate. Break the
     // narrow shore band into drifting patches, leaving bed/body color visible
     // between them. Flow-authored froth can still contribute away from shore.
-    float shore_patches = smoothstep(0.50, 0.72, foam_sparkle);
+    float shore_patches = smoothstep(0.51, 0.76, foam_sparkle);
     float foam_factor = clamp(shoreline_band * shore_patches * (0.25 + 0.75 * foam_wave)
-                              + flow_foam * 0.5, 0.0, 0.65);
+                              + flow_foam * 0.5, 0.0, 0.40);
     // Surf needs a body of water behind it. On a film the band is wider than
     // the puddle, so the foam would paint the whole cell white.
     foam_factor *= fs_in.body;
@@ -405,11 +444,13 @@ void main()
 
     // --- 11. Underwater Environment ---
     vec3 underwater_color = vec3(0.0);
-    if (water_depth > 1.0) {
-        // Sample underwater environment for deep water areas
+    if (water_depth > 0.5) {
+        // Sample underwater environment for deep water areas. It enters gradually: a
+        // threshold drew the one metre depth line across the river as a hard border.
         vec2 underwater_uv = reflect(view_dir, surface_normal).xy * 0.5 + 0.5;
         underwater_color = texture(u_underwater_texture, underwater_uv).rgb * 0.4;
         underwater_color *= exp(-water_depth * 0.1); // Depth attenuation
+        underwater_color *= smoothstep(0.5, 3.0, water_depth) * light_scale;
     }
 
     // --- 12. Enhanced Final Composition ---
@@ -417,18 +458,21 @@ void main()
     // resolved color before transmission/absorption instead of adding a cyan
     // light source on top of the water. The additive path clipped sunlit sand
     // to white and lit dark beds even when they had no light to concentrate.
-    vec3 caustic_refraction = refracted_color * (vec3(1.0) + caustics_color * 0.35);
+    vec3 caustic_refraction = bed_color * (vec3(1.0) + caustics_color);
     // Reflection and specular light leave the surface without traversing
     // the water column. Only the bed and underwater light are transmitted.
     vec3 through_water = mix(water_color, caustic_refraction + underwater_color, transmission);
     vec3 final_color = mix(through_water, reflected_color, fresnel) + specular_highlight;
-    final_color = mix(final_color, foam_color, foam_factor);
+    final_color = mix(final_color,
+                      distant_water(-view_dir, u_sun_direction, sun_color, u_sky_color, light_scale,
+                                    u_shallow_color, u_deep_color, u_reflection_power),
+                      far_water);
+    final_color = mix(final_color, foam_color, foam_factor * (1.0 - far_water));
 
     // Refraction already includes the bed. Use straight alpha for shore
     // coverage and retain the translucent pass's 0.97 ceiling so the
     // unfiltered scene contributes only a small fraction under full cover.
-    // A film thins out to bare wet ground instead of ending at its cell edge.
-    float alpha = 0.97 * mix(smoothstep(0.0, 0.15, water_depth), 1.0, foam_factor) * fs_in.body;
+    float alpha = 0.97 * mix(shore_cover, 1.0, foam_factor * min(1.0, 2.0 * shore_cover)) * fs_in.body;
     o_frag_color = vec4(final_color, alpha);
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;

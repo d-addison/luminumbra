@@ -1,0 +1,48 @@
+#version 450 core
+
+// A plant that changes stage grows into its new model. Each group owns one
+// plant. A point moves from its start place to its place in the new model
+// while the change's progress passes its growth order. The math matches
+// GrowthMotion::Pose in app/PlantGrowthMotion.h. Plants at rest never run this
+// kernel, and the streams below hold only the plants that are changing.
+layout(local_size_x = 64) in;
+struct PlantGrow {
+    uint first;
+    uint count;
+    float x, y, z, scale;
+    float progress;
+    uint orderFirst;
+    uint startFirst; // 0xFFFFFFFF: no start stream, grow out of the root
+};
+layout(std430, binding = 0) readonly buffer Offsets { float offsets[]; };
+layout(std430, binding = 1) readonly buffer Grows { PlantGrow grows[]; };
+layout(std430, binding = 2) writeonly buffer Vertices { float vertices[]; };
+layout(std430, binding = 3) readonly buffer Orders { float orders[]; };
+layout(std430, binding = 4) readonly buffer Starts { uint starts[]; };
+uniform uint u_liveBase;
+
+const float kSpan = 0.5;
+
+void main() {
+    PlantGrow plant = grows[gl_WorkGroupID.x];
+    vec3 root = vec3(plant.x, plant.y, plant.z);
+    for (uint i = gl_LocalInvocationID.x; i < plant.count; i += gl_WorkGroupSize.x) {
+        uint src = (plant.first + i) * 3u;
+        uint dst = (u_liveBase + plant.first + i) * 11u;
+        vec3 local = vec3(offsets[src], offsets[src + 1u], offsets[src + 2u]);
+        vec3 start = -local;
+        if (plant.startFirst != 0xFFFFFFFFu) {
+            uint at = (plant.startFirst + i) * 2u;
+            vec2 xy = unpackHalf2x16(starts[at]);
+            start = vec3(xy, unpackHalf2x16(starts[at + 1u]).x);
+        }
+        float t = clamp((plant.progress - orders[plant.orderFirst + i] * (1.0 - kSpan)) / kSpan,
+                        0.0,
+                        1.0);
+        t = t * t * (3.0 - 2.0 * t);
+        precise vec3 position = (local + start * (1.0 - t)) * plant.scale + root;
+        vertices[dst] = position.x;
+        vertices[dst + 1u] = position.y;
+        vertices[dst + 2u] = position.z;
+    }
+}

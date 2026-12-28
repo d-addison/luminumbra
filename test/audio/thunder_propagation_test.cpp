@@ -199,6 +199,59 @@ TEST(ThunderPropagation, DiffuseReflectionsSpendRealRaysAndRespectBothHardLimits
     EXPECT_EQ(blocked.reflection_count, 0u);
 }
 
+// Fault: a backend plays only the direct clap, or scales a reflection by the strike's strength
+// twice, or keeps an arrival the cue has already silenced.
+TEST(ThunderPropagation, ArrivalsListTheClapThenItsReflectionsAtTheirOwnLevels) {
+    const auto materials = Audio::AcousticMaterialTable::LoadFile(MaterialPath());
+    ThunderTunnel tunnel;
+    const auto cast = [&](const glm::vec3& from, const glm::vec3& to) {
+        return tunnel.Cast(from, to);
+    };
+    const auto strike = [](float magnitude) {
+        Systems::StrikeEvent event;
+        event.world_x = kStrike.x;
+        event.magnitude = magnitude;
+        return event;
+    };
+    const auto cue = Audio::ComputeStrikeThunder(strike(0.4f), 0.0f, kListener, materials, cast);
+    ASSERT_EQ(cue.reflection_count, Audio::kMaxThunderReflections);
+    const auto arrivals = Audio::ArrivalsOf(cue);
+    ASSERT_EQ(arrivals.count, 1 + Audio::kMaxThunderReflections);
+    EXPECT_FALSE(arrivals.items[0].reflection);
+    EXPECT_FLOAT_EQ(arrivals.items[0].delay_seconds, cue.delay_seconds);
+    EXPECT_FLOAT_EQ(arrivals.items[0].volume_multiplier, cue.volume_multiplier);
+    EXPECT_FLOAT_EQ(arrivals.items[0].low_pass_hz, cue.low_pass_hz);
+    for (std::size_t i = 0; i < cue.reflection_count; ++i) {
+        const auto& echo = arrivals.items[1 + i];
+        EXPECT_TRUE(echo.reflection);
+        EXPECT_FLOAT_EQ(echo.delay_seconds, cue.reflections[i].delay_seconds);
+        EXPECT_FLOAT_EQ(echo.volume_multiplier, cue.reflections[i].volume_multiplier);
+        EXPECT_FLOAT_EQ(echo.low_pass_hz, cue.reflections[i].low_pass_hz);
+        EXPECT_GT(echo.level, 0.0f);
+        EXPECT_LT(echo.level, arrivals.items[0].level);
+    }
+    // The level leaves the strike's strength out: a backend that applies it itself must not
+    // apply it twice.
+    const auto loud = Audio::ArrivalsOf(
+        Audio::ComputeStrikeThunder(strike(1.0f), 0.0f, kListener, materials, cast));
+    ASSERT_EQ(loud.count, arrivals.count);
+    for (std::size_t i = 0; i < arrivals.count; ++i)
+        EXPECT_NEAR(loud.items[i].level, arrivals.items[i].level, 1e-5f);
+    EXPECT_GT(loud.items[0].volume_multiplier, arrivals.items[0].volume_multiplier);
+
+    // Nothing reaches the listener: nothing is listed.
+    EXPECT_EQ(Audio::ArrivalsOf(
+                  Audio::ComputeStrikeThunder(strike(0.0f), 0.0f, kListener, materials, cast))
+                  .count,
+              0u);
+    // No reflection found: only the direct clap is listed.
+    tunnel = {.baffled = true};
+    const auto blocked = Audio::ArrivalsOf(
+        Audio::ComputeStrikeThunder(strike(1.0f), 0.0f, kListener, materials, cast));
+    for (const auto& arrival : blocked)
+        EXPECT_FALSE(arrival.reflection);
+}
+
 struct ThunderReplay {
     std::vector<std::pair<std::uint64_t, Audio::ThunderCue>> arrivals;
     std::string weather_hash;

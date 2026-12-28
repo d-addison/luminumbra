@@ -12,6 +12,18 @@ if(NOT TARGET luminumbra_look_model)
     luminumbra_configure_first_party_target(luminumbra_look_model)
 endif()
 
+if(NOT TARGET luminumbra_cloth)
+    add_library(luminumbra_cloth OBJECT
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/cloth/ClothAsset.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/cloth/ClothSolver.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/cloth/ClothPresentation.cpp)
+    target_include_directories(luminumbra_cloth PUBLIC ${CMAKE_CURRENT_LIST_DIR}/..)
+    target_link_libraries(luminumbra_cloth PUBLIC glm::glm
+        PRIVATE nlohmann_json::nlohmann_json luminumbra_profiler luminumbra_engine)
+    luminumbra_configure_first_party_target(luminumbra_cloth)
+    luminumbra_pin_fp_determinism(luminumbra_cloth)
+endif()
+
 if(NOT TARGET luminumbra_hybrid_rt_gi)
     add_library(luminumbra_hybrid_rt_gi OBJECT ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtGi.cpp)
     target_include_directories(luminumbra_hybrid_rt_gi PUBLIC ${CMAKE_CURRENT_LIST_DIR})
@@ -20,11 +32,41 @@ if(NOT TARGET luminumbra_hybrid_rt_gi)
     luminumbra_pin_fp_determinism(luminumbra_hybrid_rt_gi)
 endif()
 
+# Shared by the audio object library and the complete legacy source manifest.
+set(CLIENT_AUDIO_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticGrid.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticMaterialTable.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticOcclusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticPaths.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticSpatializer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticTerrain.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioDeviceRecovery.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioManagerFactory.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioOutput.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioSpatialCluster.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/MiniaudioManager.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/MiniaudioOutputDevice.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SoundClips.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SoundEvents.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SoundFileDecoder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SoundMixer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SpeechClock.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SpeechPlayback.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SpeechSound.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SteamAudioBackend.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/ThunderPropagation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/VoiceMaskFilter.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/VoicePackStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/VoicePerformance.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/VoiceTakeChooser.cpp
+)
+
 # Rendering, audio, input and UI that need no game code. The boundary check refuses
 # a game include here; such a file belongs in CLIENT_GAME_SOURCES.
 set(CLIENT_ENGINE_SOURCES
     # App (pre-main() helpers + frame-loop regions peeled out of main_client.cpp)
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAttribution.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/BackendRestart.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CaveContent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CaveDressing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CaveLive.cpp
@@ -34,6 +76,8 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/AuthoringTools.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WeatherPreview.h
     ${CMAKE_CURRENT_LIST_DIR}/app/PlaceMotes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HeldDraws.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlaceNotice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyKit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyTuning.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WorldContentKit.cpp
@@ -56,18 +100,15 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/StbImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/RuntimeScenarioConfig.cpp
 
-    # Audio
+    # Audio (the shared mixer, manager and acoustics live in luminumbra_audio)
     ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticEnvironmentEstimator.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticMaterialTable.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticOcclusion.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioDeviceRecovery.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioManagerFactory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioPropagationSystem.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioSpatialCluster.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/HrtfSpatializer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/Soundscape.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/ThunderPropagation.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/MiniaudioManager.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/WorldSounds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/WildSounds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/PropIslandSounds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/BodyActionSounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/PropAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/PropAudioDrive.cpp
 
@@ -96,9 +137,11 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyPredictionHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyView.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/CameraClearance.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyFeedback.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/FreeCamera.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/BodySounds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/RemoteBodySounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/LocalBodyHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerCommands.cpp
 
@@ -136,6 +179,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FoliageSurface.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WorldKitDraws.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/DecalStampInstances.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/TraceStamps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameScan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureVerdict.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameHealth.cpp
@@ -143,6 +187,8 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugGroups.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Canopy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CanopySurface.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/CoverSurface.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/Ktx2Pin.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/GeneratedTrees.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ImpostorBake.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/PixelIo.cpp
@@ -169,6 +215,8 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalBoxDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/LoadingDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/CallGuard.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ImGuiOverlay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ImGuiBackend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WindowHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/InspectorImage.cpp
@@ -184,6 +232,8 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FrameStages.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneStorage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneTextures.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SkinnedPageStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SkinnedTextures.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticStorage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticTargets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterDraw.cpp
@@ -212,6 +262,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/HizPyramidPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/InstanceCullPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/LightingPass.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/LocalShadowPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/LuminanceMeterPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ShadowAtlasBudget.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/ShadowPass.cpp
@@ -238,6 +289,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldgenOverride.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldgenPreview.cpp
     # ambient-wildlife placement, and the streamed tree/rock/bush scatter
+    ${CMAKE_CURRENT_LIST_DIR}/GroundDressing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WorldScatter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WorldScatterContent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WorldScatterStreamer.cpp
@@ -246,7 +298,11 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ui/CollectUiLayout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/UiLayout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/RmlInterfaces.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ui/RmlHudLayout.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ui/CharacterPicker.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ui/CharacterPickerPage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/Rml_UIManager.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ui/ScreenText.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/components/common/Button.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/components/common/Input.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/components/common/Panel.cpp
@@ -264,18 +320,63 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/DebugOverlays.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/EffectFrame.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/ComponentPresentation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/ContainerDraws.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/ContainerUse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/GameAssets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/BodyShot.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthCapture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthDraws.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthLook.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthSounds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthUse.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/WildfireLook.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HandsPresentation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/NeedsPanel.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/NeedsUse.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PropUse.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/StandInShapes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlayerChoices.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlayerVerbs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/LocalBodySession.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/BoxFigure.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlayerStandIns.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/MenuScreens.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlantUse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlantVisuals.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/ProcgenPalettes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PropDraws.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PropSounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/AntColony.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterActions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterModels.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterMotion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterPack.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterPreview.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterPreviewDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/OwnBody.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/OwnBodyDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/PlayerRace.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/VisitedWildlife.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeCapture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeFlight.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeViewfinder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifePresentation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/session/PlayerKey.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/session/SessionVisit.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/session/PlayTogether.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/session/HostedSave.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/session/PlayTogetherMenu.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/session/VisitActions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/session/VisitClient.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/session/VisitScreen.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureManifestLive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/SceneSurvey.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ui/ContainerPage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ui/PlayTogetherPage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/components/game/WorldList.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WorldDressing.cpp
 )
@@ -325,11 +426,61 @@ set(CLIENT_VENDOR_SOURCES)
 
 # Graphics-independent attempt coordinator shared with the backend tests.
 set(CLIENT_RHI_STARTUP_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/RhiBackend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/Startup.cpp
+)
+
+# Adapter rules and the GLSL rewrite of the Vulkan backend. Neither needs Diligent or a
+# GPU, so every configuration builds and tests them.
+set(CLIENT_RHI_VULKAN_RULES_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/DeviceProbe.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/VulkanGlsl.cpp
+)
+
+# The Vulkan backend. Built only with LUMINUMBRA_ENABLE_DILIGENT.
+set(CLIENT_RHI_VULKAN_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/AtlasBake.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ComputeStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/DecalBoxDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/DeviceFeatures.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/DeviceLoss.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/DeviceVk.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/FarDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/FoliageDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/FrameProfiler.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/FullscreenDevice.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GBufferDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GlassDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GlslShader.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GpuTimestamps.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/Ground.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ImageStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/NativeWindow.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ParticleDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/PassStorage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/PixelRead.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/Readback.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/RegionDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/SceneDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/SceneMesh.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/StaticImages.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ShaderModules.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ShadowDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/StaticDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/TerrainDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/TerrainOcclusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/TriangleCounts.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/UiDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/VulkanClient.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/WaterDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/WaterfallDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/LineDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/Window.cpp
 )
 
 # Shared client main body.
 set(CLIENT_APP_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/app/ListeningTour.h
     ${CMAKE_CURRENT_LIST_DIR}/main_client.cpp
 )
 
@@ -375,11 +526,13 @@ endif()
 list(APPEND CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingSettings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingReport.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingRuntime.cpp)
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingRuntime.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LocalShadows.cpp)
 
 # Objects of the shared GL-free libraries above. An OBJECT library does not pass on
 # the objects of another one, so each archive or executable takes them directly.
 set(CLIENT_ENGINE_OBJECTS
+    $<TARGET_OBJECTS:luminumbra_cloth>
     $<TARGET_OBJECTS:luminumbra_look_model>
     $<TARGET_OBJECTS:luminumbra_hybrid_rt_gi>
     $<TARGET_OBJECTS:luminumbra_hybrid_lighting>
@@ -388,6 +541,7 @@ set(CLIENT_ENGINE_OBJECTS
 # Complete executable source set for legacy consumers that include this file
 # directly.
 set(CLIENT_SOURCES
+    ${CLIENT_AUDIO_SOURCES}
     ${CLIENT_ENGINE_SOURCES}
     ${CLIENT_ENGINE_OBJECTS}
     ${CLIENT_GAME_SOURCES}

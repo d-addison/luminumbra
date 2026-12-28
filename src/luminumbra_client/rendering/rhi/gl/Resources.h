@@ -78,6 +78,7 @@ struct MeshNames {
     u32 vao, vbo, ebo;
     u32 wind = 0;
     u32 base = 0, emission = 0;
+    u32 vertices = 0, indices = 0; // How many the geometry may use.
 };
 bool valid_static_mesh(MeshNames mesh, u32 indices);
 
@@ -101,6 +102,8 @@ public:
     static bool generate_mips(RenderResourceRegistry&, std::string_view key, TextureHandle);
     // Borrow an already validated upload until its owner replaces the contents.
     static SceneGeometry borrow_indexed(u32 vao, u32 vertices, u32 indices);
+    // Takes over a mesh that another device made.
+    static SceneGeometry adopt(GeometryHandle mesh);
 
     // A UI owner can retain many simultaneous, unnamed instances of the
     // same resource. Each borrow has its own lifetime, including on resize.

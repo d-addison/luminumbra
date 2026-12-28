@@ -115,12 +115,16 @@ central and outer soil means went from 138/111/107 and 150/126/123 to 123/91/87
 and 123/91/88 with aerial perspective disabled, and raw albedo matched. Live and
 distant terrain share the `g_buffer.frag` material path: the same material LUT,
 triplanar albedo, detail layer and macro variation. Distant-only code covers
-ownership discards, the depth ray bias and the signed AO tag. Lighting skips sun
-and moon cascade shadows on tagged distant surfaces, so a shadowed slope can step
-at the ownership radius. That is a residency and view-range property for the
-longer-view work, not a palette or BRDF error. Fine normal detail still falls off
-outside the live ring. Surface and cave residency are finite. Distant terrain
-omits caves and live edits. Haze tuning and detail continuity remain authored work, and
+ownership discards, the depth ray bias and the signed AO tag. Tagged surfaces
+skip the local shadow cascades. Ladder can use distant sun visibility beyond the
+last split. A shadowed slope can therefore step at a change in coverage. Fine
+normal detail still falls off outside the live ring.
+
+Surface and cave residency are finite. [Ladder](../distant-world.md) extends to
+16 km with band-limited caves and saved terrain edits. Edits smaller than a tier's
+sample spacing can disappear. Legacy fallback draws surface heightfields to about
+3 km, omits cave interiors and only sees edit overlays from resident chunks.
+Haze tuning and detail continuity remain authored work, and
 `RenderSmokeTest.AerialHazeContinuesAcrossDistantTerrainAndLeavesOnlySkyClear`
 keeps the haze term continuous across distant terrain. Individual cool pixels do
 not establish a defect.
@@ -1009,7 +1013,7 @@ the automatic scatter: `--debug-goto cave` can still light one framed hero cryst
 
 | Mode | Creatures / animals | Foliage; caves; structures; water / rivers / waterfalls | Weather / precipitation; clouds / cloud shadows | Lightning; particles | Sky / moon / stars | Weather cycle; several sim days with creatures ticking |
 | --- | --- | --- | --- | --- | --- | --- |
-| `--timelapse` family (`--timelapse-frames`) | Ambient OFF by default; CONDITIONAL `--timelapse-living` permits wildlife; `--timelapse-creatures` uses ecology spawns/markers (`client/main_client.cpp:5555`, `:5933`; `client/app/ClientAppContext.h:165`). | Foliage ON/complete; optional grow/season are FORCED visual rebakes, simgrow uses live plants (`client/main_client.cpp:1012`, `:1024`). Cave flourishes OFF (`client/app/CaveFlourishes.cpp:75`); cave terrain and structures CONDITIONAL; water/rivers/waterfalls CONDITIONAL, dig/drain/rain alter the demo world (`client/main_client.cpp:892`, `:920`, `:976`). | Live weather, precipitation and cloud/shadow bridge ON if configured (`client/main_client.cpp:5706`). Rain demo FORCES hydrology input then evaporation, not a clear–storm–clear atmosphere script (`:980`, `:5274`). | Live strikes CONDITIONAL on schedule/view (`:5736`); motes/precipitation ON via common path (`:5716`, `:6015`), presence unverified. | ON, visibility CONDITIONAL on TOD/view. Start TOD/daystep options exist (`client/app/ClientAppContext.h:149`, `:159`); final frame has intervening live clock writes (`client/main_client.cpp:5692`). | Natural weather can evolve; no scripted full cycle. YES, extra fixed ticks can span days with opted-in creatures, but are added to normal frame ticks (`client/main_client.cpp:994`, `:5339`); not an exact-tick audit schedule. |
+| `--timelapse` family (`--timelapse-frames`) | Ambient OFF by default; CONDITIONAL `--timelapse-living` permits wildlife; `--timelapse-creatures` photographs the nearest living regional animal (`--timelapse-species ID` picks the species; no animal in sight fails with `timelapse_no_living_animal_in_view`), and in worlds without regional animals uses ecology spawns/markers (`client/main_client.cpp:5555`, `:5933`; `client/app/ClientAppContext.h:165`). | Foliage ON/complete; optional grow/season are FORCED visual rebakes, simgrow uses live plants (`client/main_client.cpp:1012`, `:1024`). Cave flourishes OFF (`client/app/CaveFlourishes.cpp:75`); cave terrain and structures CONDITIONAL; water/rivers/waterfalls CONDITIONAL, dig/drain/rain alter the demo world (`client/main_client.cpp:892`, `:920`, `:976`). | Live weather, precipitation and cloud/shadow bridge ON if configured (`client/main_client.cpp:5706`). Rain demo FORCES hydrology input then evaporation, not a clear–storm–clear atmosphere script (`:980`, `:5274`). | Live strikes CONDITIONAL on schedule/view (`:5736`); motes/precipitation ON via common path (`:5716`, `:6015`), presence unverified. | ON, visibility CONDITIONAL on TOD/view. Start TOD/daystep options exist (`client/app/ClientAppContext.h:149`, `:159`); final frame has intervening live clock writes (`client/main_client.cpp:5692`). | Natural weather can evolve; no scripted full cycle. YES, extra fixed ticks can span days with opted-in creatures, but are added to normal frame ticks (`client/main_client.cpp:994`, `:5339`); not an exact-tick audit schedule. |
 | Frame-scan | Ambient eligible when no scenario is active: the predicate does not exclude frame-scan (`client/main_client.cpp:5555`); assets/species still required (`:5575`). | Foliage ON/complete (`:1044`); cave flourishes OFF (`client/app/CaveFlourishes.cpp:76`); caves/structures/water/rivers/waterfalls CONDITIONAL. Scanner observes a rendered frame, does not enable these (`rendering/FrameScan.cpp:81`). | Live bridge ON/CONDITIONAL (`client/main_client.cpp:5706`); no weather pin in scan camera/TOD block (`:6038`). | Live strikes and common particles CONDITIONAL; no scan-specific guarantee (`:5736`, `:6015`). | FORCED noon `0.04` and fixed pose (`:6041`); sky ON, night moon/star evidence absent by design. | NO cycle or multi-day sequence: settles, writes once, exits (`:6197`, `:6419`). Sim ticks before capture do not prove creature progression over days. |
 | World visual sweep (legacy still matrix; all-features profile refused before output) | Ambient OFF because scenario active (`client/main_client.cpp:5555`); no sweep creature fixture. | Foliage FORCED empty for upward cameras (`core/scenarios/WorldVisualSweep.cpp:379`). Other views use complete scatter. Cave terrain/structures/water/rivers/waterfalls CONDITIONAL; water-aimed cells require water draws/indices (`:430`). Cave flourish suppression depends on other capture flags, not scenario alone (`client/app/CaveFlourishes.cpp:75`). | FORCED independent clear/storm cells; clouds/shadows ON in both (`core/scenarios/WorldVisualSweep.cpp:455`, `:509`); storm rain ON, clear rain OFF; emitters cleared each cell (`:452`). | FORCED fixed active storm bolt, clear bolt OFF (`:479`, `:503`); particles reset, storm rain emitter added (`:452`, `:473`), other emitters not preserved. | FORCED discrete TOD/season matrix (`:528`); sky/moon/stars CONDITIONAL on cell/view. | NO temporal cycle: independent still weather cells. NO sim days/creature ticks inside synchronous matrix: callback only updates residency and renders (`core/ScenarioRunnerCapture.cpp:141`); settles are renders (`core/scenarios/WorldVisualSweep.cpp:391`). |
 | Scenario capture (general) | Ambient OFF (`client/main_client.cpp:5555`); CONDITIONAL scenario-owned rigs. CreatureSlice explicitly probes planner and skinned draws before/after stimulus (`core/ScenarioRunnerCapture.cpp:2055`, `:2074`), not a general wildlife guarantee. | Foliage ON/complete except scenario/isolation overrides; caves/structures/water/rivers/waterfalls CONDITIONAL. Water smoke explicitly waits for water draws (`core/ScenarioRunnerCapture.cpp:476`); general capture does not. Cave flourishes not suppressed by scenario alone (`client/app/CaveFlourishes.cpp:75`). | Live defaults ON/CONDITIONAL, then scenario pins override (`core/ScenarioRunnerCapture.cpp:195`); no universal weather schedule. | Live CONDITIONAL or FORCED by atmosphere driver (`core/ScenarioRunnerCapture.cpp:198`). Particle availability/content CONDITIONAL. | Many visual smokes FORCE noon; other scenarios use their own pins/live clock (`core/ScenarioRunnerCapture.cpp:201`). | Scenario-specific; no generic clear–storm–clear or exact multi-day creature audit. Normal sim uses frame delta (`client/main_client.cpp:5339`); capture progress uses elapsed time (`core/ScenarioRunnerCapture.cpp:219`). |
@@ -1522,7 +1526,12 @@ measures plane errors independently of chunk bounds and the private camera.
 Capture the grove, sunset vista and moon as three clear midnight stills on the
 default preset. The command creates a fresh directory for each camera's frames
 and saves, writes a critique JSON per view and assembles the GIF only if all
-three views pass their strict pixel checks.
+three views pass their strict pixel checks. Each manifest must record solar
+time 0.5. The moon view requires the moon camera tag and a visible disc.
+The grove and vista reject that tag and must show enough open sky at the
+projected horizon to measure abrupt steps and broader dark strips. The
+showcase also checks for straight edges in the aurora mask and for a compact
+disc wherever the moon projects into the frame.
 
 ```bash
 out=$(mktemp -d)
@@ -1541,6 +1550,67 @@ Use `--timelapse-snow` to pin settled snow on the ground and props without
 waiting for snowfall. It covers fully by default. `--timelapse-snow-percent 40`
 sets a partial cover. Combine it with `--timelapse-weather clear` for an open sky.
 Only the presentation changes. The live accumulation and simulation are untouched.
+
+Use `--timelapse-fixed-clock` when two runs must show the same water, sky and clouds.
+It also starts the temporal jitter again at the first settle frame, so that both runs
+capture the same sub-pixel offset.
+With it, `--timelapse-falling rain` or `--timelapse-falling snow` draws falling
+particles in fixed steps. `--timelapse-rain` is something else: it floods the land.
+
+Use `--timelapse-hearth` to photograph a fire without a player. It lights one hearth
+with six logs, 3 m in front of the camera's ground point, once the view has settled.
+The run fails if the hearth cannot be placed. Without `--cam-pos` the camera stands
+at the spawn point and looks at the fire.
+
+- `--timelapse-hearth-distance 12` moves the hearth 1 to 30 m away, for a wide view.
+- `--timelapse-hearth-rain light` or `heavy` sets the weather of the simulation, so the
+  rain also weakens the fire or puts it out. Without it the sky is clear.
+  `--timelapse-rain` and `--timelapse-falling` do not rain on the fire.
+- `--timelapse-hearth-shelter` keeps the rain off the hearth. No roof is drawn.
+
+`--timelapse-ticks` sets how many simulation ticks pass between frames, at 30 per
+second. Heavy rain puts an open fire out in 60 to 90 seconds, so this covers it:
+
+```bash
+luminumbra_client_app --hidden-window --no-ui --timelapse-hearth \
+  --timelapse-hearth-rain heavy --timelapse-frames 24 --timelapse-ticks 150 \
+  --timelapse-tod 0.5 --timelapse-daystep 0 --timelapse-dir "$out/hearth-rain"
+```
+
+Use `--timelapse-body RACE` to photograph a race's body in the real world with the real
+renderer, driven through the same body and session code that a player uses. The script presses the
+stance step and moves the stick as a pad does, so the picture shows what a player gets: the camera
+clamp, the stride of the step sounds and the figure's clips. Nothing changes in normal play. The
+race is an id of `data/common/game/races.json` and its character pack must be installed to see
+the figure; without a pack the stand-in is drawn. The frames start once the body stands as asked.
+
+- `--timelapse-body-stance stand|crouch|crawl` presses the stance step until the body is there.
+- `--timelapse-body-speed 1.25` walks at 0 to 8 m/s along the view. Above the walk speed of the
+  race the sprint is held, so 3.6 is a jog and 6 a run for a race with a 3.6 m/s walk.
+- `--timelapse-body-view first|outside` is the player's own view, or a camera round the body
+  with the full figure. The outside view also takes `--timelapse-body-distance 1..10` metres and
+  `--timelapse-body-angle` degrees from the front of the body: 0 in front, 90 its right side,
+  180 behind.
+- `--timelapse-body-pitch -89..89` and `--timelapse-body-yaw -180..180` turn the view from where
+  the body starts. The camera clamp still applies, so a steep angle shows what the player sees.
+- `--timelapse-body-place open|wall|corner|ceiling` builds a wall, a corner or a ceiling from
+  filled terrain at `--timelapse-body-gap` metres (0.3 to 3, default 0.7) from the feet, once the
+  stance is reached and the first 240 frames have passed (terrain edited before the ground's
+  water is admitted stops the region scheduler). For a ceiling the gap is the height of its
+  underside above the feet, which must be above the body's height in the stance. A body that
+  walks at a wall or a corner stops about 0.55 m from it and stands there: the game leads a body
+  that is pressed on a wall along it, and a shot at a wall wants the body at the wall. A face of
+  filled terrain is lumpy, so the body stands a little nearer than the gap when it is built.
+
+The body walks until the frames end, so `--timelapse-ticks` is the time between two pictures at
+30 ticks per second, for example 3 for a walk cycle. It excludes `--timelapse-hearth` and
+`--cam-pos`.
+
+```bash
+luminumbra_client_app --hidden-window --no-ui --timelapse-body dipsnout \
+  --timelapse-body-stance crouch --timelapse-body-speed 0.9 --timelapse-body-view outside \
+  --timelapse-frames 12 --timelapse-ticks 3 --timelapse-dir "$out/crouch-walk"
+```
 
 `tools/timelapse_critique.py analyze FRAMES_DIR --strict` checks frames tagged
 with `render_settings.timelapse_camera` set to `moon` using the recorded camera
@@ -1583,8 +1653,14 @@ lifecycle and water readbacks. The new captures use the current matrix poses.
   the saved preference alias and verifies opposite culling settings.
 - Recheck the high pair with
   `python3 -B tools/rendering/acceptance/visual_defect_pairs.py soil "$OUT/high" "$OUT/high-no-aerial"`.
-  The central third and outer thirds of the lower half are screen regions.
-  They only approximate residency. The comparison requires identical depth,
+  Both frames must show live and distant submissions in the same mode with
+  matching `u_farSunEnabled` values. For Ladder, `far.coverage_settled` must
+  be true and the cave and numeric policies must match. Legacy requires a nonempty
+  set of wanted regions, all resident with none missing, stale or pending.
+  The report records the mode. Legacy combines land and water draw counts.
+  Neither mode identifies the owner of each pixel. The central third and
+  outer thirds of the lower half only approximate residency.
+  The comparison requires identical depth,
   soil ID, albedo and normal at each retained pixel, at least 64 matches and
   a majority of covered soil in each region. It reports mean linear albedo,
   adjacent normal differences, opacity and display RGB. Aerial haze is the

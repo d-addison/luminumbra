@@ -75,6 +75,7 @@
 #include "ui/core/UIHotReload.h"
 #include "ui/core/UIStateManager.h"
 #include "world/WorldEntry.h"
+#include "world/WorldPresentation.h"
 #include "world/WorldgenOverride.h"
 
 namespace fs = std::filesystem;
@@ -717,6 +718,8 @@ TEST(UiSmokeTest, CapturesMaintainedMenuScreenshots) {
         {"main_menu", "main_menu.rml", "main_menu"},
         {"world_creation", "world_creation.rml", "world_creation"},
         {"world_selection", "world_selection.rml", "world_selection"},
+        {"play_together", "play_together.rml", "play_together"},
+        {"container", "container.rml", "container"},
         {"settings_display", "settings.rml", "page_display"},
         {"settings_graphics", "settings.rml", "page_graphics"},
         {"settings_controls", "settings.rml", "page_controls"},
@@ -1259,6 +1262,291 @@ TEST(UiSmokeTest, ThemeSwitchPreservesDocumentAndChangesComputedPalette) {
     EXPECT_TRUE(ui.GetContext()->GetDocument("main_menu")->IsClassSet("screen-return"));
 }
 
+// The in-game display and its edit screen, with saved settings held by the test.
+class HudScreens {
+public:
+    HudScreens(GLFWwindow* window, float text_scale)
+        : ui(SourceRoot().string() + "/")
+        , shutdown(ui) {
+        Luminumbra::Client::SettingsBridge bridge;
+        bridge.hud = &hud;
+        bridge.GetTextScale = [text_scale] {
+            return text_scale;
+        };
+        bridge.Save = [this] {
+            ++saves;
+            return true;
+        };
+        ui.SetSettingsBridge(std::move(bridge));
+        EXPECT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
+        Luminumbra::Client::UI::HudElement warning{"warning", "Warning", {0, 1, 0, 80}, {300, 40}};
+        warning.essential = true;
+        EXPECT_TRUE(ui.Documents().Hud().Register(warning));
+        for (int i = 0; i < 8; ++i)
+            EXPECT_TRUE(ui.Documents().Hud().Register(
+                {"extra" + std::to_string(i), "Extra", {-1, 0, 28, 0}, {120, 40}}));
+        ui.Init(window, nullptr);
+    }
+    void Key(int key) {
+        Luminumbra::Client::Rml_UIManager::KeyCallback(nullptr, key, 0, GLFW_PRESS, 0);
+        Luminumbra::Client::Rml_UIManager::KeyCallback(nullptr, key, 0, GLFW_RELEASE, 0);
+        ui.Update();
+    }
+    std::string Focus() {
+        const auto* element = ui.GetContext()->GetFocusElement();
+        return element ? element->GetId() : "";
+    }
+
+    luminumbra::core::HudSettings hud;
+    int saves = 0;
+    Luminumbra::Client::Rml_UIManager ui;
+    ScopedUiShutdown shutdown;
+};
+
+TEST(UiSmokeTest, EditDisplayWorksByKeyboardWithLargeTextOnASmallScreen) {
+    HiddenGlContext gl(1280, 720);
+    if (!gl.ready())
+        GTEST_SKIP() << gl.error();
+    HudScreens screens(gl.window(), 1.5f);
+    auto& ui = screens.ui;
+    auto& hud = screens.hud;
+    ASSERT_NE(LoadDocumentAndFind(ui, "settings.rml", "settings"), nullptr);
+    ClickAndUpdate(ui,
+                   ui.GetContext()->GetDocument("settings")->GetElementById("edit_display_btn"));
+    auto* doc = ui.GetContext()->GetDocument("hud_layout");
+    ASSERT_NE(doc, nullptr);
+    ui.Update();
+    EXPECT_EQ(screens.Focus(), "hud_scale");
+
+    // The panel starts on the left, over the first element, so it moves to the right.
+    auto* panel = doc->GetElementById("hud_panel");
+    ASSERT_NE(panel, nullptr);
+    EXPECT_TRUE(panel->IsClassSet("right"));
+    const float top = panel->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+    const float bottom = top + panel->GetOffsetHeight();
+    EXPECT_GE(top, 0.0f);
+    EXPECT_LE(bottom, 720.0f);
+    EXPECT_LE(panel->GetAbsoluteOffset(Rml::BoxArea::Border).x + panel->GetOffsetWidth(), 1280.0f);
+
+    // Every control is reachable with the arrows and scrolls into the panel.
+    std::set<std::string> reached;
+    for (int i = 0; i < 40 && reached.insert(screens.Focus()).second; ++i) {
+        auto* focused = ui.GetContext()->GetFocusElement();
+        ASSERT_NE(focused, nullptr);
+        const float y = focused->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+        EXPECT_GE(y, top - 1.0f) << screens.Focus();
+        EXPECT_LE(y + focused->GetOffsetHeight(), bottom + 1.0f) << screens.Focus();
+        screens.Key(GLFW_KEY_DOWN);
+    }
+    for (const auto& element : ui.Documents().Hud().List()) {
+        EXPECT_TRUE(reached.contains("hud_row_" + element.id)) << element.id;
+        EXPECT_NE(doc->GetElementById("hud_box_" + element.id), nullptr) << element.id;
+    }
+    for (const char* id : {"hud_size", "hud_opacity", "hud_visible", "hud_reset", "back_btn"})
+        EXPECT_TRUE(reached.contains(id)) << id;
+
+    // Enter selects, Enter again picks up, arrows move, Escape puts down.
+    auto* row = doc->GetElementById("hud_row_version");
+    ASSERT_NE(row, nullptr);
+    row->Focus();
+    screens.Key(GLFW_KEY_ENTER);
+    EXPECT_TRUE(row->IsClassSet("selected"));
+    EXPECT_FALSE(row->IsClassSet("grabbed"));
+    EXPECT_FALSE(panel->IsClassSet("right")) << "the version was under the panel";
+    EXPECT_TRUE(hud.elements.empty());
+    auto* box = doc->GetElementById("hud_box_version");
+    const float x = box->GetAbsoluteOffset(Rml::BoxArea::Border).x;
+    screens.Key(GLFW_KEY_ENTER);
+    EXPECT_TRUE(row->IsClassSet("grabbed"));
+    screens.Key(GLFW_KEY_LEFT);
+    EXPECT_NEAR(box->GetAbsoluteOffset(Rml::BoxArea::Border).x, x - 8.0f, 1.0f);
+    ASSERT_TRUE(hud.elements.contains("version"));
+    screens.Key(GLFW_KEY_ESCAPE);
+    EXPECT_FALSE(row->IsClassSet("grabbed"));
+    EXPECT_NE(ui.GetContext()->GetDocument("hud_layout"), nullptr);
+
+    // Hidden elements stay in the list and can come back.
+    const auto text = [&](const char* id) {
+        return doc->GetElementById(id)->GetInnerRML();
+    };
+    ClickAndUpdate(ui, doc->GetElementById("hud_visible"));
+    EXPECT_FALSE(hud.elements.at("version").visible);
+    EXPECT_EQ(text("hud_state_version"), "Hidden");
+    EXPECT_EQ(text("hud_visible"), "Show");
+    ClickAndUpdate(ui, doc->GetElementById("hud_reset"));
+    EXPECT_FALSE(hud.elements.contains("version"));
+    EXPECT_EQ(text("hud_state_version"), "Shown");
+
+    // A warning is never hidden and never nearly invisible.
+    ClickAndUpdate(ui, doc->GetElementById("hud_row_warning"));
+    EXPECT_TRUE(doc->GetElementById("hud_visible")->HasAttribute("disabled"));
+    EXPECT_EQ(text("hud_state_warning"), "Always shown");
+    ClickAndUpdate(ui, doc->GetElementById("hud_visible"));
+    EXPECT_FALSE(hud.elements.contains("warning"));
+    const auto low = doc->GetElementById("hud_opacity")->GetAttribute<float>("min", 0.0f);
+    EXPECT_NEAR(low, Luminumbra::Client::UI::kMinEssentialOpacity, 0.001f);
+
+    screens.Key(GLFW_KEY_ESCAPE);
+    EXPECT_EQ(screens.saves, 1);
+    EXPECT_NE(ui.GetContext()->GetDocument("settings"), nullptr);
+}
+
+TEST(UiSmokeTest, EditDisplayDragsSizesAndResetsWithTheMouse) {
+    for (const auto& [width, height] :
+         {std::pair{1920, 1080}, std::pair{3440, 1440}, std::pair{3840, 2160}}) {
+        SCOPED_TRACE(width);
+        HiddenGlContext gl(width, height);
+        if (!gl.ready())
+            GTEST_SKIP() << gl.error();
+        HudScreens screens(gl.window(), 1.0f);
+        auto& ui = screens.ui;
+        auto& hud = screens.hud;
+        auto* doc = LoadDocumentAndFind(ui, "hud_layout.rml", "hud_layout");
+        ASSERT_NE(doc, nullptr);
+        ui.Update();
+        auto* context = ui.GetContext();
+        auto* box = doc->GetElementById("hud_box_farming_panel");
+        ASSERT_NE(box, nullptr);
+        ClickAndUpdate(ui, doc->GetElementById("hud_row_farming_panel"));
+        const auto from = box->GetAbsoluteOffset(Rml::BoxArea::Border);
+        const int x = static_cast<int>(from.x + box->GetOffsetWidth() / 2);
+        const int y = static_cast<int>(from.y + box->GetOffsetHeight() / 2);
+        context->ProcessMouseMove(x, y, 0);
+        context->ProcessMouseButtonDown(0, 0);
+        context->ProcessMouseMove(x - 50, y + 50, 0);
+        context->ProcessMouseMove(x - 200, y + 300, 0);
+        context->ProcessMouseButtonUp(0, 0);
+        ui.Update();
+        EXPECT_NEAR(box->GetAbsoluteOffset(Rml::BoxArea::Border).x, from.x - 200, 1.5f);
+        EXPECT_NEAR(box->GetAbsoluteOffset(Rml::BoxArea::Border).y, from.y + 300, 1.5f);
+        context->ProcessMouseMove(x, y, 0);
+        ui.Update();
+        EXPECT_NEAR(box->GetAbsoluteOffset(Rml::BoxArea::Border).x, from.x - 200, 1.5f)
+            << "released";
+
+        const auto slide = [&](const char* id, const char* value) {
+            auto* slider = dynamic_cast<Rml::ElementFormControl*>(doc->GetElementById(id));
+            ASSERT_NE(slider, nullptr) << id;
+            slider->SetValue(value);
+            slider->DispatchEvent(Rml::EventId::Change, {});
+            ui.Update();
+        };
+        const float before = box->GetOffsetWidth();
+        slide("hud_size", "1.5");
+        slide("hud_opacity", "0.5");
+        EXPECT_NEAR(hud.elements.at("farming_panel").scale, 1.5f, 0.001f);
+        EXPECT_NEAR(hud.elements.at("farming_panel").opacity, 0.5f, 0.001f);
+        EXPECT_NEAR(box->GetOffsetWidth(), before * 1.5f, 2.0f);
+        slide("hud_scale", "1.2");
+        EXPECT_NEAR(hud.scale, 1.2f, 0.001f);
+        EXPECT_TRUE(
+            CaptureUiPng([&] { ui.Render(); },
+                         gl.window(),
+                         ArtifactRoot() / ("edit_display_" + std::to_string(width) + ".png")));
+        ClickAndUpdate(ui, doc->GetElementById("hud_reset_all"));
+        EXPECT_EQ(hud, luminumbra::core::HudSettings{});
+        EXPECT_NEAR(box->GetAbsoluteOffset(Rml::BoxArea::Border).x, from.x, 1.5f);
+    }
+}
+
+TEST(UiSmokeTest, InGameDisplayFollowsSavedLayoutWithoutChangingMenus) {
+    HiddenGlContext gl(1280, 720);
+    if (!gl.ready())
+        GTEST_SKIP() << gl.error();
+    HudScreens screens(gl.window(), 1.0f);
+    auto& ui = screens.ui;
+    auto& hud = screens.hud;
+    auto* doc = LoadDocumentAndFind(ui, "hud.rml", "hud");
+    ASSERT_NE(doc, nullptr);
+    ui.Update();
+    auto* version = doc->GetElementById("version");
+    ASSERT_NE(version, nullptr);
+    const auto right = [&] {
+        return 1280.0f - version->GetAbsoluteOffset(Rml::BoxArea::Border).x -
+               version->GetOffsetWidth();
+    };
+    const float density = ui.GetContext()->GetDensityIndependentPixelRatio();
+    EXPECT_NEAR(right(), 28 * density, 1.5f);
+    EXPECT_NEAR(version->GetAbsoluteOffset(Rml::BoxArea::Border).y, 24 * density, 1.5f);
+
+    hud.scale = 1.5f; // Applies on the next frame, without a reload.
+    ui.Update();
+    ui.Update();
+    EXPECT_FLOAT_EQ(ui.GetContext()->GetDensityIndependentPixelRatio(), density * 1.5f);
+    EXPECT_NEAR(right(), 28 * density * 1.5f, 1.5f);
+    hud.elements["version"].visible = false;
+    ui.Update();
+    EXPECT_FALSE(version->IsVisible());
+    hud.elements["version"].visible = true;
+    ui.Update();
+    EXPECT_TRUE(version->IsVisible());
+
+    ASSERT_NE(LoadDocumentAndFind(ui, "pause.rml", "pause"), nullptr);
+    EXPECT_FLOAT_EQ(ui.GetContext()->GetDensityIndependentPixelRatio(), density);
+}
+
+TEST(UiSmokeTest, TheUnfinishedWorldNoticeStaysUntilItIsWithdrawn) {
+    for (const auto& [width, height] : {std::pair{1920, 1080}, std::pair{3440, 1440}}) {
+        HiddenGlContext gl(width, height);
+        if (!gl.ready())
+            GTEST_SKIP() << gl.error();
+        HudScreens screens(gl.window(), 1.0f);
+        auto& ui = screens.ui;
+        auto* doc = LoadDocumentAndFind(ui, "hud.rml", "hud");
+        ASSERT_NE(doc, nullptr);
+        auto* note = doc->GetElementById("notification");
+        auto* text = doc->GetElementById("notification_text");
+        Luminumbra::Client::presentation_clock().set_capture_tick(0, 60);
+        ui.SetStandingMessage(Luminumbra::Client::LateWorldNotice::kText);
+        ui.Update();
+        ui.Update();
+        EXPECT_TRUE(note->IsVisible());
+        EXPECT_EQ(text->GetInnerRML(), Luminumbra::Client::LateWorldNotice::kText);
+        EXPECT_GE(note->GetAbsoluteOffset(Rml::BoxArea::Border).x, 0.0f);
+        EXPECT_LE(note->GetAbsoluteOffset(Rml::BoxArea::Border).x + note->GetOffsetWidth(),
+                  static_cast<float>(width));
+        // The message covers neither the version box nor the farming panel below it.
+        auto* farming = doc->GetElementById("farming_panel");
+        ASSERT_NE(farming, nullptr);
+        farming->SetClass("hidden", false);
+        ui.Update();
+        const auto note_at = note->GetAbsoluteOffset(Rml::BoxArea::Border);
+        for (const auto* id : {"version", "farming_panel"}) {
+            auto* other = doc->GetElementById(id);
+            ASSERT_NE(other, nullptr) << id;
+            ASSERT_TRUE(other->IsVisible()) << id;
+            const auto other_at = other->GetAbsoluteOffset(Rml::BoxArea::Border);
+            EXPECT_GT(other->GetOffsetWidth(), 0.0f) << id;
+            EXPECT_TRUE(note_at.x + note->GetOffsetWidth() <= other_at.x ||
+                        other_at.x + other->GetOffsetWidth() <= note_at.x ||
+                        note_at.y + note->GetOffsetHeight() <= other_at.y ||
+                        other_at.y + other->GetOffsetHeight() <= note_at.y)
+                << id << " at width " << width;
+        }
+        farming->SetClass("hidden", true);
+        ui.Update();
+        ASSERT_TRUE(
+            CaptureUiPng([&] { ui.Render(); },
+                         gl.window(),
+                         ArtifactRoot() / ("late_world_" + std::to_string(width) + ".png")));
+
+        // Another message takes the element for its own lifetime, then the notice returns.
+        ui.ShowMessage("Settings saved");
+        ui.Update();
+        EXPECT_EQ(text->GetInnerRML(), "Settings saved");
+        Luminumbra::Client::presentation_clock().set_capture_tick(
+            3600, 60); // well past any message lifetime
+        ui.Update();
+        EXPECT_TRUE(note->IsVisible());
+        EXPECT_EQ(text->GetInnerRML(), Luminumbra::Client::LateWorldNotice::kText);
+
+        ui.SetStandingMessage("");
+        ui.Update();
+        EXPECT_FALSE(note->IsVisible());
+        Luminumbra::Client::presentation_clock().use_wall_clock();
+    }
+}
+
 TEST(UiSmokeTest, AccessibilityThemeMotionCheckpointAndToastLifetime) {
     using namespace Luminumbra::Client;
     HiddenGlContext gl;
@@ -1345,7 +1633,9 @@ INSTANTIATE_TEST_SUITE_P(Ui,
                          testing::Values(std::pair{800, 600},
                                          std::pair{1280, 720},
                                          std::pair{1920, 1080},
-                                         std::pair{2560, 1440}));
+                                         std::pair{2560, 1440},
+                                         std::pair{3440, 1440},
+                                         std::pair{3840, 2160}));
 
 TEST(UiSmokeTest, DISABLED_ThemeMockups) {
     for (const std::string theme : {"A", "B", "C"}) {
@@ -1838,6 +2128,29 @@ TEST(UiSmokeTest, AuthoredRmlDocumentsLoadAndExposeRequiredElements) {
           "back_btn",
           "load_selected_btn",
           "new_world_btn"}},
+        {"container.rml",
+         {"container",
+          "container_title",
+          "chest_0_move",
+          "chest_15_move",
+          "container_load",
+          "pack_11_eat",
+          "hand_0_move",
+          "container_notice",
+          "container_close"}},
+        {"play_together.rml",
+         {"play_together",
+          "together_activity",
+          "together_progress_bar",
+          "together_notice",
+          "together_as_new",
+          "together_server_7_go",
+          "together_hosted_5_go",
+          "together_address",
+          "together_join_address",
+          "together_host",
+          "together_cancel",
+          "back_btn"}},
         {"settings.rml",
          {"settings",
           "setting_resolution",
@@ -1848,6 +2161,7 @@ TEST(UiSmokeTest, AuthoredRmlDocumentsLoadAndExposeRequiredElements) {
           "setting_audio_master",
           "setting_audio_sfx",
           "setting_audio_music",
+          "setting_audio_ambient",
           "apply_settings_btn",
           "back_btn",
           "vsync_toggle",
@@ -2190,6 +2504,7 @@ TEST(UiSmokeTest, SettingsScreenRoundTripsThroughTheBridge) {
         float audio_master = 1.0f;
         float audio_sfx = 1.0f;
         float audio_music = 1.0f;
+        float audio_ambient = 1.0f;
         int save_count = 0;
     } model;
 
@@ -2260,6 +2575,12 @@ TEST(UiSmokeTest, SettingsScreenRoundTripsThroughTheBridge) {
     };
     sb.SetAudioMusic = [&](float v) {
         model.audio_music = v;
+    };
+    sb.GetAudioAmbient = [&] {
+        return model.audio_ambient;
+    };
+    sb.SetAudioAmbient = [&](float v) {
+        model.audio_ambient = v;
     };
     sb.Save = [&] {
         ++model.save_count;
@@ -2351,6 +2672,11 @@ TEST(UiSmokeTest, SettingsScreenRoundTripsThroughTheBridge) {
 
     change_control("setting_audio_master", "0.4");
     EXPECT_NEAR(model.audio_master, 0.4f, 1e-4f);
+    // The ambient level is its own slider: it moves only the ambient value.
+    change_control("setting_audio_ambient", "0.3");
+    EXPECT_NEAR(model.audio_ambient, 0.3f, 1e-4f);
+    EXPECT_NEAR(model.audio_music, 1.0f, 1e-4f);
+    EXPECT_NEAR(model.audio_sfx, 1.0f, 1e-4f);
 
     // Apply & Save flushes every control then persists via Save.
     EXPECT_EQ(model.save_count, 0);
@@ -2753,12 +3079,14 @@ TEST(UiSmokeTest, DisabledAudioShowsStatusAndPreservesSavedVolumes) {
     int audio_set_calls = 0;
     int save_calls = 0;
     Luminumbra::Client::SettingsBridge bridge;
-    bridge.GetAudioMaster = bridge.GetAudioMusic = bridge.GetAudioSfx = [] {
-        return 1.0f;
-    };
-    bridge.SetAudioMaster = bridge.SetAudioMusic = bridge.SetAudioSfx = [&](float) {
-        ++audio_set_calls;
-    };
+    bridge.GetAudioMaster = bridge.GetAudioMusic = bridge.GetAudioSfx =
+        bridge.GetAudioAmbient = [] {
+            return 1.0f;
+        };
+    bridge.SetAudioMaster = bridge.SetAudioMusic = bridge.SetAudioSfx =
+        bridge.SetAudioAmbient = [&](float) {
+            ++audio_set_calls;
+        };
     bridge.Save = [&] {
         ++save_calls;
         return true;
@@ -2798,7 +3126,10 @@ TEST(UiSmokeTest, DisabledAudioShowsStatusAndPreservesSavedVolumes) {
     ASSERT_NE(status, nullptr);
     EXPECT_NE(status->GetInnerRML().find("Audio playback disabled or unavailable."),
               std::string::npos);
-    for (const char* id : {"setting_audio_master", "setting_audio_music", "setting_audio_sfx"}) {
+    for (const char* id : {"setting_audio_master",
+                           "setting_audio_music",
+                           "setting_audio_sfx",
+                           "setting_audio_ambient"}) {
         auto* control = dynamic_cast<Rml::ElementFormControl*>(settings->GetElementById(id));
         ASSERT_NE(control, nullptr);
         EXPECT_TRUE(control->HasAttribute("disabled"));
@@ -2825,6 +3156,133 @@ TEST(UiSmokeTest, DisabledAudioShowsStatusAndPreservesSavedVolumes) {
     EXPECT_FALSE(recorder.audio_controls_changed());
     EXPECT_EQ(ui.AudioControlsState().present, 0u);
     audio.Shutdown();
+}
+
+TEST(UiSmokeTest, SoundSettingsFollowTheDeviceWhileOpen) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    struct Audio final : Luminumbra::Client::NullAudioManager {
+        std::string reason;
+        bool headphones = false;
+        std::string OutputUnavailableReason() const override {
+            return reason;
+        }
+        bool HasHeadphoneMode() const override {
+            return headphones;
+        }
+    } audio;
+    ASSERT_TRUE(audio.Init());
+    Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
+    ui.Init(context.window(), &audio);
+    ASSERT_NE(ui.GetContext(), nullptr);
+
+    using Luminumbra::Client::UI::Value;
+    float master = 0.5f;
+    std::string preset = "stylised_readable";
+    bool doppler = false;
+    Luminumbra::Client::SettingsBridge bridge;
+    bridge.GetAudioMaster = [&] {
+        return master;
+    };
+    bridge.SetAudioMaster = [&](float value) {
+        master = value;
+    };
+    bridge.fields["setting_audio_preset"] = {
+        .read = [&](const std::string&) -> Value { return preset; },
+        .write = [&](const std::string&,
+                     const Value& next) { preset = std::get<std::string>(next); },
+        .unavailable = {}};
+    bridge.fields["setting_audio_doppler"] = {
+        .read = [&](const std::string&) -> Value { return doppler; },
+        .write = [&](const std::string&, const Value& next) { doppler = std::get<bool>(next); },
+        .unavailable = {}};
+    bridge.fields["setting_audio_output"] = {
+        .read = [](const std::string&) -> Value { return std::string("speakers"); },
+        .write = [](const std::string&, const Value&) {},
+        .unavailable = [&](const std::string&) -> std::string {
+            return audio.HasHeadphoneMode() ? "" : "No headphone sound";
+        }};
+    ui.SetSettingsBridge(std::move(bridge));
+    auto* menu = LoadDocumentAndFind(ui, "main_menu.rml", "main_menu");
+    ASSERT_NE(menu, nullptr);
+    ClickAndUpdate(ui, menu->GetElementById("settings_btn"));
+    auto* settings = FindDocumentByElementId(ui.GetContext(), "settings");
+    ASSERT_NE(settings, nullptr);
+    const auto disabled = [&](const char* id) {
+        return settings->GetElementById(id)->HasAttribute("disabled");
+    };
+    const auto text = [&](const char* id) {
+        return std::string(settings->GetElementById(id)->GetInnerRML());
+    };
+    const auto choose = [&](const char* id, const char* value) {
+        auto* control = dynamic_cast<Rml::ElementFormControl*>(settings->GetElementById(id));
+        ASSERT_NE(control, nullptr);
+        control->SetValue(value);
+        Rml::Dictionary parameters;
+        control->DispatchEvent(Rml::EventId::Change, parameters);
+        ui.Update();
+    };
+    EXPECT_FALSE(disabled("setting_audio_master"));
+    EXPECT_TRUE(disabled("setting_audio_output"));
+    EXPECT_EQ(text("setting_audio_output_value"), "No headphone sound");
+    choose("setting_audio_preset", "cinematic");
+    EXPECT_EQ(preset, "cinematic");
+    // Doppler is a setting of its own: it starts off and the page can turn it on.
+    EXPECT_FALSE(doppler);
+    choose("setting_audio_doppler", "on");
+    EXPECT_TRUE(doppler);
+
+    // The device goes away while the screen is open: say why, and take no edits.
+    audio.reason = "The audio device was disconnected";
+    ui.Update();
+    EXPECT_EQ(text("setting_audio_status"), "The audio device was disconnected.");
+    EXPECT_EQ(text("setting_audio_master_value"), "The audio device was disconnected");
+    EXPECT_TRUE(disabled("setting_audio_master"));
+    EXPECT_TRUE(disabled("setting_audio_preset"));
+    EXPECT_TRUE(disabled("setting_audio_doppler"));
+    EXPECT_EQ(ui.AudioControlsState().disabled, 3u);
+    choose("setting_audio_doppler", "off");
+    EXPECT_TRUE(doppler); // A disabled control takes no edit.
+    choose("setting_audio_preset", "stylised_readable");
+    choose("setting_audio_master", "0.1");
+    EXPECT_EQ(preset, "cinematic");
+    EXPECT_FLOAT_EQ(master, 0.5f);
+
+    // It comes back: the controls work again and show what is in effect.
+    audio.reason.clear();
+    audio.headphones = true;
+    ui.Update();
+    EXPECT_EQ(text("setting_audio_status"), "Audio playback enabled.");
+    EXPECT_FALSE(disabled("setting_audio_master"));
+    EXPECT_FALSE(disabled("setting_audio_output"));
+    EXPECT_EQ(text("setting_audio_preset_value"), "");
+    auto* shown =
+        dynamic_cast<Rml::ElementFormControl*>(settings->GetElementById("setting_audio_preset"));
+    ASSERT_NE(shown, nullptr);
+    EXPECT_EQ(shown->GetValue(), "cinematic");
+    ui.Shutdown();
+    audio.Shutdown();
+}
+
+// Catches a hand-written mix list on the settings screen drifting from the one list the mixer
+// and saved settings use: the screen offers exactly those names, labelled, and starts on the
+// default.
+TEST(UiSmokeTest, SettingsScreenOffersTheMixPresetsOfTheOneList) {
+    namespace presets = luminumbra::core::mix_presets;
+    const auto parameters = Luminumbra::Client::App::SettingsParameters();
+    const auto it = std::ranges::find_if(
+        parameters, [](const auto& p) { return p.id == "setting_audio_preset"; });
+    ASSERT_NE(it, parameters.end());
+    ASSERT_EQ(it->choices.size(), presets::kList.size());
+    ASSERT_EQ(it->choice_labels.size(), presets::kList.size());
+    for (std::size_t i = 0; i < presets::kList.size(); ++i) {
+        EXPECT_EQ(it->choices[i], presets::kList[i].name);
+        EXPECT_EQ(it->choice_labels[i], presets::kList[i].label);
+    }
+    EXPECT_EQ(std::get<std::string>(it->initial), presets::EntryOf(presets::kDefault).name);
 }
 
 // The cinematic redesign's custom widgets are FUNCTIONAL (not just decorative): the vsync

@@ -167,8 +167,10 @@ LADDER_PASSES = ("gbuffer", "shadow", "lighting", "depth_blit_to_lighting", "clo
 UNIFORM = "far_mdi"
 MAPPED = "far_unmapped_geometry"
 REFERENCE = "far_flat_records"
+PREPARATION = "draw_preparation_reuse"
 SINGLES = ("far_copy_wait", REFERENCE, "far_pool_split", "far_visibility", "shadow_reuse",
-           "ladder_sky_skip", "cloud_reuse", "ssao_fast_filter", "gpu_timer_poll", UNIFORM, MAPPED)
+           "ladder_sky_skip", "cloud_reuse", "ssao_fast_filter", "gpu_timer_poll",
+           PREPARATION, UNIFORM, MAPPED)
 PAIRS = {name: ("", name) for name in SINGLES}
 PAIRS.update({
     "mdi/flat": ("", REFERENCE),
@@ -183,8 +185,8 @@ PAIRS.update({
 })
 
 
-def ladder_order():
-    first = list(dict.fromkeys(arm for pair in PAIRS.values() for arm in pair))
+def ladder_order(pairs=PAIRS):
+    first = list(dict.fromkeys(arm for pair in pairs.values() for arm in pair))
     return first + first[::-1]
 
 
@@ -194,6 +196,20 @@ def distribution(values):
         f"p{p}": ordered[math.ceil(len(values)*p/100)-1] for p in (50, 95, 99)}}
 
 
+def preparation_counts(preparation, off, ticks):
+    for field in ("snapshots_reused", "snapshots_rebuilt", "water_lists_reused",
+                  "water_lists_rebuilt", "water_scans_skipped"):
+        require(type(preparation[field]) is int and preparation[field] >= 0,
+                f"invalid preparation count {field}")
+    require(preparation["water_lists_reused"] + preparation["water_lists_rebuilt"] >= ticks,
+            "incomplete water preparation counts")
+    if PREPARATION in off.split(","):
+        require(not any(preparation[field] for field in
+                        ("snapshots_reused", "water_lists_reused", "water_scans_skipped")),
+                "unexpected reuse in disabled arm")
+    return preparation
+
+
 def ladder_run(report, off, ticks, *, allow_software_renderer=False):
     renderer = require_gl_renderer(report, allow_software_renderer=allow_software_renderer)
     require(report["schema"] == "luminumbra.render_benchmark.v3" and report["frames"] == ticks
@@ -201,8 +217,8 @@ def ladder_run(report, off, ticks, *, allow_software_renderer=False):
     work = report["workload"]
     require(work["script"] == FLIGHT and len(work["camera_samples"]) == work["actual_ticks"] == ticks,
             "wrong traversal")
-    require((report["width"], report["height"], report["profile"]["name"]) ==
-            (3840, 1600, "quality"), "unexpected size or profile")
+    require((report["width"], report["height"]) in ((3840, 1600), (3440, 1440))
+            and report["profile"]["name"] == "quality", "unexpected size or profile")
     identity = {k: report[k] for k in ("width", "height", "profile", "settings",
                                        "ssao_quality", "cloud_quality")}
     identity.update(gl_renderer=renderer, camera_samples=work["camera_samples"])
@@ -264,7 +280,11 @@ def ladder_run(report, off, ticks, *, allow_software_renderer=False):
     require(counters["indices"] and bool(counters["mdi_commands"]) == (UNIFORM not in off.split(",")),
             "no submitted indices or unexpected MDI participation")
     stats = {k: distribution(v) for k, v in clocks.items()}
-    for name in ("sim_tick_ms", "streaming_ms", "render_frame_wall_ms"):
+    averages = ["sim_tick_ms", "streaming_ms", "render_frame_wall_ms"]
+    if "draw_preparation" in report:
+        stats["draw_preparation"] = preparation_counts(report["draw_preparation"], off, ticks)
+        averages.append("cpu_prepare_ms")
+    for name in averages:
         value = report["avg"][name]
         require(finite(value) and value >= 0, f"invalid {name}")
         stats[name] = {"mean": value}
@@ -277,10 +297,17 @@ def ladder_run(report, off, ticks, *, allow_software_renderer=False):
 
 
 def ladder_summary(reports, ticks=1800, *, allow_software_renderer=False):
+    pairs = PAIRS
     order = ladder_order()
     runs, data = [], {}
     identity = None
     for i, report in enumerate(reports):
+        # Archived sweeps predate both the extra arm and its counters.
+        if i == 0 and "draw_preparation" not in report:
+            pairs = {key: pair for key, pair in PAIRS.items() if key != PREPARATION}
+            order = ladder_order(pairs)
+        require(("draw_preparation" in report) == (PREPARATION in pairs),
+                "mixed preparation reporting")
         require(i < len(order), "extra arm")
         off = order[i]
         current, stats, clocks, signatures = ladder_run(
@@ -292,7 +319,7 @@ def ladder_summary(reports, ticks=1800, *, allow_software_renderer=False):
     require(len(runs) == len(order), "incomplete mirror")
     levers = {}
     regressions = {}
-    for name, (on, off) in PAIRS.items():
+    for name, (on, off) in pairs.items():
         paired = list(zip(data[on], data[off]))
         matches = [[i for i, (a, b) in enumerate(zip(left[1], right[1])) if a == b]
                    for left, right in paired]
@@ -310,6 +337,7 @@ def ladder_summary(reports, ticks=1800, *, allow_software_renderer=False):
             if losses:
                 regressions[name] = losses
     return dict(schema="luminumbra.ladder_lever_deltas.v1", gl_renderer=identity["gl_renderer"],
+                width=identity["width"], height=identity["height"],
                 runs=runs, levers=levers, regressions=regressions,
                 method="off minus on, paired half means in ms/frame", refused={})
 

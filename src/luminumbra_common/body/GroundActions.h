@@ -37,6 +37,8 @@ struct GroundMemory {
 
 [[nodiscard]] bool
 ReadGround(const BodyProfile& profile, const BodyState& state, GroundMemory& out);
+[[nodiscard]] bool
+WriteGround(const BodyProfile& profile, const GroundMemory& memory, BodyState& state);
 
 // One instance per due body and attempt. The caller supplies a complete
 // frozen gather (including standing clearance) and its charged work. Bind
@@ -52,6 +54,8 @@ struct GroundActions {
     Prepare(const MediumView& view, const CollisionLease& lease, OwnerToken owner);
     [[nodiscard]] LegalityVerdict Legal(const LegalityQuery& query);
     [[nodiscard]] SweepFault Decide(const DecideInput& in, BodyState& proposed, Decision& out);
+    // A forced posture replaces both the action and its saved heading.
+    [[nodiscard]] bool Interrupt(BodyState& proposed);
     [[nodiscard]] SweepFault
     Candidates(const BodyState& proposed, CandidateSet& set, WorkBudget& budget);
     [[nodiscard]] SweepFault Posture(const DecideInput& in,
@@ -66,6 +70,22 @@ struct GroundActions {
     SweepShapeSet travel{};
     SweepFault fault = SweepFault::UnknownGeometry;
     std::int64_t incident_y_mm_s = 0;
+
+    // Copyable snapshot of every mutable member so rollback restores in place
+    // without ending this object's lifetime while pointers/references exist.
+    struct Snapshot {
+        BipedInput input{};
+        WorkBudget work{};
+        GroundMemory memory{};
+        SurfaceWater water{};
+        BodyModifiers modifiers{};
+        SweepShapeSet travel{};
+        SweepFault fault = SweepFault::UnknownGeometry;
+        std::int64_t incident_y_mm_s = 0;
+    };
+
+    [[nodiscard]] Snapshot Save() const;
+    void Restore(const Snapshot& saved);
 };
 
 } // namespace luminumbra::body

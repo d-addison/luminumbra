@@ -1,6 +1,7 @@
 #include "FarLodStore.h"
 
 #include "HydraulicErosion.h"
+#include "LakeField.h"
 #include "MarchingCubes.h"
 #include "core/Crc32.h"
 #include "persistence/SaveFormatRegistry.h"
@@ -251,6 +252,7 @@ u64 ComputeTerrainParamsHash(const Systems::TerrainGenParams& params, int seed) 
     //  mix lake params ONLY when lakes are enabled (byte-zero drift off).
     if (params.lakes_enabled) {
         FnvMixValue(hash, static_cast<u8>(4));
+        FnvMixValue(hash, kLakeWorldgenVersion);
         FnvMixValue(hash, params.lake_frequency);
         FnvMixValue(hash, params.lake_threshold);
         FnvMixValue(hash, params.lake_depth);
@@ -268,6 +270,20 @@ u64 ComputeTerrainParamsHash(const Systems::TerrainGenParams& params, int seed) 
         FnvMixValue(hash, params.cliff_frequency);
         FnvMixValue(hash, params.cliff_threshold);
         FnvMixValue(hash, params.cliff_step);
+    }
+    // crowns and river terraces: mixed ONLY when enabled, so every other world keeps its key.
+    if (params.crown_height_m > 0.0f) {
+        FnvMixValue(hash, static_cast<u8>(7));
+        FnvMixValue(hash, params.crown_height_m);
+        FnvMixValue(hash, params.crown_start);
+        FnvMixValue(hash, params.crown_frequency);
+        FnvMixValue(hash, params.crown_sharpness);
+    }
+    if (params.rivers_enabled && params.river_terrace_step_m > 0.0f) {
+        FnvMixValue(hash, static_cast<u8>(8));
+        FnvMixValue(hash, params.river_terrace_step_m);
+        FnvMixValue(hash, params.river_terrace_min_influence);
+        FnvMixValue(hash, params.river_terrace_riser);
     }
     // mix the structure template content hash ONLY when structures are
     // enabled, so structure presets' pristine far tiles invalidate on a template
@@ -325,6 +341,19 @@ u64 ComputeTerrainParamsHash(const Systems::TerrainGenParams& params, int seed) 
         FnvMixValue(hash, params.max_feature_radius);
         FnvMixValue(hash, params.carve_smoothness);
         FnvMixValue(hash, params.entrance_min_cap);
+    }
+    // Crease relief only when enabled, so every other world keeps its cache key.
+    if (params.ridge_amplitude > 0.0f || params.gorge_depth > 0.0f) {
+        FnvMixValue(hash, static_cast<u8>(7));
+        FnvMixValue(hash, params.ridge_amplitude);
+        FnvMixValue(hash, params.ridge_frequency);
+        FnvMixValue(hash, params.ridge_width);
+        FnvMixValue(hash, params.ridge_variation);
+        FnvMixValue(hash, params.gorge_depth);
+        FnvMixValue(hash, params.gorge_frequency);
+        FnvMixValue(hash, params.gorge_width);
+        FnvMixValue(hash, params.gorge_variation);
+        FnvMixValue(hash, params.crease_onset);
     }
     return hash;
 }

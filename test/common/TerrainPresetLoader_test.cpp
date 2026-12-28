@@ -252,7 +252,10 @@ TEST(TerrainPresetLoaderTest, EffectivePresetResolvesSelectorBeforeIdentityAndCo
                   loaded.preset_content_hash);
     }
     EXPECT_NE(hashes[0], hashes[1]);
-    for (const auto& schema : {nlohmann::json(5), nlohmann::json(10), nlohmann::json("8")}) {
+    for (const auto& schema :
+         {nlohmann::json(5),
+          nlohmann::json(Luminumbra::world::kLandformsPresetSchemaRevision + 1),
+          nlohmann::json("8")}) {
         auto invalid = current;
         invalid["schema_rev"] = schema;
         const auto resolved = ResolveEffectivePreset(invalid, TerrainPresetUse::NewWorld);
@@ -283,6 +286,39 @@ TEST(TerrainPresetLoaderTest, CanonicalResolvedPresetBytesAndHashAreStable) {
     ASSERT_TRUE(second.ok);
     EXPECT_EQ(first.preset_content_hash, "5dd4531c44219c30");
     EXPECT_EQ(first.preset_content_hash, second.preset_content_hash);
+}
+
+TEST(TerrainPresetLoaderTest, TheExperimentalMarkerIsAcceptedAndNeverChangesIdentity) {
+    using Luminumbra::world::CanonicalResolvedTerrainPresetJson;
+    using Luminumbra::world::TerrainPresetContentHash;
+    const auto plain = nlohmann::json::parse(kMinimalPreset);
+    auto marked = plain;
+    marked["experimental"] = true;
+    auto unmarked = plain;
+    unmarked["experimental"] = false;
+    // The marker only changes how the creation list presents a preset: same bytes, same hash.
+    EXPECT_EQ(CanonicalResolvedTerrainPresetJson(marked),
+              CanonicalResolvedTerrainPresetJson(plain));
+    EXPECT_EQ(TerrainPresetContentHash(marked), TerrainPresetContentHash(plain));
+    EXPECT_EQ(TerrainPresetContentHash(unmarked), TerrainPresetContentHash(plain));
+    const auto loaded = LoadTerrainPresetFromJson(marked, {}, "Marked");
+    ASSERT_TRUE(loaded.ok);
+    EXPECT_TRUE(loaded.warnings.empty()) << "the marker is a known key";
+    EXPECT_EQ(loaded.preset_content_hash, TerrainPresetContentHash(plain));
+    // Any other new top-level key is still audited, and still part of identity.
+    auto stray = plain;
+    stray["experimentl"] = true;
+    const auto stray_result = LoadTerrainPresetFromJson(stray, {}, "Stray");
+    ASSERT_TRUE(stray_result.ok);
+    EXPECT_FALSE(stray_result.warnings.empty());
+    EXPECT_NE(TerrainPresetContentHash(stray), TerrainPresetContentHash(plain));
+    // A marker that is not true or false is refused, like any other wrong-typed field.
+    auto wrong = plain;
+    wrong["experimental"] = "yes";
+    const auto refused = LoadTerrainPresetFromJson(wrong, {}, "Wrong");
+    EXPECT_FALSE(refused.ok);
+    ASSERT_FALSE(refused.errors.empty());
+    EXPECT_NE(refused.errors.front().find("experimental"), std::string::npos);
 }
 
 TEST(TerrainPresetLoaderTest, DependencyBytesAreBoundIntoPresetIdentity) {
@@ -328,6 +364,7 @@ TEST(TerrainPresetLoaderTest, SnapshotReaderSuppliesEveryDependencyAndRefusesPar
     const auto data_root = root / "data";
     // This revision-seven fixture reads only the historical table.
     fs::remove(data_root / "common/atlas_biomes.json");
+    fs::remove(data_root / "common/atlas_biomes_verdant.json");
     const auto species = data_root / "common/creatures/species/fixture.json";
     fs::create_directories(species.parent_path());
     {
@@ -1173,10 +1210,14 @@ TEST(TerrainPresetLoaderTest, AllShippedPresetsLoadWithoutErrorsOrWarnings) {
                              "temperate_forest",
                              "amplified",
                              "caverns",
-                             "cave_dense"}) {
+                             "cave_dense",
+                             "green_karst",
+                             "stepped_rivers"}) {
         std::ifstream input(PresetDir() / (std::string(name) + ".json"));
         ASSERT_TRUE(input.good()) << name;
-        EXPECT_EQ(nlohmann::json::parse(input).at("schema_rev"), 9) << name;
+        const bool landforms =
+            std::string_view(name) == "green_karst" || std::string_view(name) == "stepped_rivers";
+        EXPECT_EQ(nlohmann::json::parse(input).at("schema_rev"), landforms ? 10 : 9) << name;
         const TerrainPresetLoadResult result =
             LoadTerrainPreset(PresetDir() / (std::string(name) + ".json"));
         EXPECT_TRUE(result.ok) << name;

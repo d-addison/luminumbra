@@ -11,4 +11,8 @@ GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
                          AuthorityProfileTestOnly /*test_only*/)
     : GameSession(authority_profile, AuthorityProfileTag{}) {}
 
+void GameSession::RebuildFoliageEachTickForTesting() {
+    m_rebuildFoliageEachTick = true;
+}
+
 } // namespace Luminumbra::world

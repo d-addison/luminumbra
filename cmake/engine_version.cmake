@@ -5,10 +5,15 @@ function(luminumbra_cli_value_options output)
     set(_options)
     set(_parsers)
     if(NOT LUMINUMBRA_ENGINE_ONLY)
-        list(APPEND _parsers src/luminumbra_server/main_server.cpp src/luminumbra_client/main_client.cpp)
+        list(APPEND _parsers
+            src/luminumbra_server/main_server.cpp
+            src/luminumbra_client/main_client.cpp
+            src/luminumbra_client/app/HearthCapture.cpp
+            src/luminumbra_client/app/BodyShot.cpp)
     endif()
     list(APPEND _parsers
         src/luminumbra_client/core/RuntimeScenarioConfig.cpp
+        src/luminumbra_client/app/ProfileFlight.h
         src/luminumbra_client/app/RenderMeasurement.h
         src/luminumbra_client/rendering/DiagnosticCapture.cpp)
     foreach(_parser IN LISTS _parsers)

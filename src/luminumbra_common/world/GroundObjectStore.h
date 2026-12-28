@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../containers/ItemState.h"
 #include "ActiveRegionLedger.h"
 #include "simulation/SimulationEventBus.h"
 
@@ -30,6 +31,8 @@ struct GroundNotifications {
 // persisted or hashed.
 struct GroundObject {
     static constexpr std::uint16_t kSettled = 1;
+    // Only in a save: the local player held it. The next body of that player takes it back.
+    static constexpr std::uint16_t kHeld = 2;
     std::uint64_t id = 0;
     std::uint32_t type = 0;
     std::int64_t x_mm = 0, y_mm = 0, z_mm = 0;
@@ -40,6 +43,7 @@ struct GroundObject {
     std::uint32_t despawn_after = 0;
     std::uint32_t payload = 0;
     std::uint16_t flags = 0;
+    Containers::ItemState state{};
     [[nodiscard]] bool settled() const {
         return (flags & kSettled) != 0;
     }
@@ -58,18 +62,51 @@ public:
     static constexpr std::int64_t kMaxCoordinateMm = 16'777'216'000;
     static constexpr std::int64_t kMaxVerticalMm = 1'048'576'000;
     static constexpr std::int64_t kRegionSizeMm = 512'000;
-    static constexpr const char* kSchema = "luminumbra.ground_objects.v1";
+    static constexpr const char* kSchema = "luminumbra.ground_objects.v2";
     static constexpr const char* kRelativePath = "chunks/region/ground-objects.json";
 
-    // id != 0, type != 0, coordinates in range (see above), flags only kSettled, and
-    // (despawn_after == 0 or active_age < despawn_after).
+    // id != 0, type != 0, coordinates in range (see above), flags only kSettled and kHeld, and
+    // (despawn_after == 0 or active_age < despawn_after). State must be valid and the
+    // item cannot have been made after it appeared on the ground.
     [[nodiscard]] static bool valid(const GroundObject& object);
     // floor(x_mm / 512000), floor(z_mm / 512000) with integer arithmetic.
     [[nodiscard]] static RegionKey region_of(const GroundObject& object);
 
+    // Capacity still needed by items temporarily in hands. They may move before saving.
+    struct Reservation {
+        Reservation()
+            : count(0)
+            , bytes(0) {}
+        void Hold(GroundObject object);
+        void Release(GroundObject object);
+        void Include(Reservation other) {
+            count += other.count;
+            bytes += other.bytes;
+        }
+        [[nodiscard]] std::size_t size() const {
+            return count;
+        }
+
+    private:
+        friend class GroundObjectStore;
+        std::size_t count;
+        std::size_t bytes;
+    };
+    [[nodiscard]] bool
+    can_insert(const GroundObject& object, std::size_t notification_bytes, Reservation held) const;
     // Refuses (false, store unchanged) on an invalid object, a duplicate id or a full store.
     // notification_bytes includes queued events and the candidate's spawn event, with separators.
-    bool insert(const GroundObject& object, std::size_t notification_bytes = 0);
+    bool
+    insert(const GroundObject& object, std::size_t notification_bytes = 0, Reservation held = {});
+    // Cheap definitive lower-bound check before terrain sampling or notification construction.
+    // False guarantees insert(object, notification_bytes) would fail.
+    [[nodiscard]] bool can_fit(const GroundObject& object,
+                               std::size_t notification_bytes = 0) const;
+    // Cheap definitive check whether any valid object could fit with this notification floor.
+    [[nodiscard]] bool can_fit_any(std::size_t notification_bytes = 0) const;
+    // Whether this many more objects fit, whatever they are. notification_bytes are the bytes
+    // that queued events take already.
+    [[nodiscard]] bool has_room(std::size_t count, std::size_t notification_bytes = 0) const;
     // Removes by id. Returns false when absent.
     bool erase(std::uint64_t id);
     [[nodiscard]] const GroundObject* find(std::uint64_t id) const;
@@ -129,13 +166,15 @@ public:
 
     // Canonical file bytes. Empty string when objects and notification state are empty.
     // Format, exactly (no whitespace other than the single trailing newline):
-    //   {"schema":"luminumbra.ground_objects.v1","objects":[{"id":N,"type":N,"x_mm":N,
+    //   {"schema":"luminumbra.ground_objects.v2","objects":[{"id":N,"type":N,"x_mm":N,
     //   "y_mm":N,"z_mm":N,"spawn_tick":N,"active_age":N,"despawn_after":N,"payload":N,
-    //   "flags":N},...]}\n
+    //   "condition":N,"made_tick":N,"flags":N},...]}\n
+    // An individual item (cell or socketed tool) adds, after "flags", "tool_serial",
+    // "cell_serial","cell_charge","cell_progress","cell_damaged","cell_last_turn_plus_one"
+    // (all six, in that order). Ordinary items never carry them.
     // (the example is wrapped; the real output is one line). Objects ascend by id.
     // Optional notifications add "notifications":{"next_sequence":N,"events":[...]} to
     // the envelope. Events ascend by sequence and contain tick, lane, sequence, topic, payload.
-    // With empty notification state, legacy bytes are unchanged.
     // Notifications with non-UTF-8 payloads are left out of the bytes and counted in
     // rejected_payloads so the writer can refuse the save; other failures throw.
     [[nodiscard]] std::string serialize(const GroundNotifications& notifications = {},
@@ -156,15 +195,21 @@ public:
                       GroundNotifications* notifications = nullptr);
 
     // Hash text. Empty string when the store is empty, otherwise
-    // "ground_objects:v1:" + region_bytes of every object, i.e. objects_bytes(all).
+    // "ground_objects:v2:" + region_bytes of every object, i.e. objects_bytes(all).
     [[nodiscard]] std::string canonical_bytes() const;
     // Empty string when the region has no objects; otherwise the per-object text of the region's
     // objects in id order: for each object
     // "<id>,<type>,<x_mm>,<y_mm>,<z_mm>,<spawn_tick>,<active_age>,<despawn_after>,<payload>,
-    // <flags>;" (one line, decimal, no spaces). Used by the region digest projection.
+    // <condition>,<made_tick>,<flags>;" (one line, decimal, no spaces). An individual item adds
+    // ",<tool_serial>,<cell_serial>,<charge>,<progress>,<damaged>,<last_turn_plus_one>" before
+    // the ';'.
+    // Used by the region digest projection.
     [[nodiscard]] std::string region_bytes(RegionKey key) const;
 
 private:
+    [[nodiscard]] std::size_t admitted_bytes(const GroundObject& object,
+                                             std::size_t notification_bytes,
+                                             Reservation held) const;
     template<bool SettleObjects, typename Settle>
     AgeResult AgeRegion(RegionKey key, const Settle& settle) {
         AgeResult result;

@@ -12,24 +12,36 @@ public:
     InspectorImage& operator=(const InspectorImage&) = delete;
 
     InspectorImageView publish(std::uint32_t name) {
-        reset();
-        if (name != 0) {
-            image_ = std::make_shared<const std::uint32_t>(name);
-        }
-        InspectorImageView view;
-        view.image_ = image_;
-        return view;
+        return publish({name, {}}, name != 0);
+    }
+    // For a device other than OpenGL.
+    InspectorImageView publish(TextureHandle image) {
+        return publish({0, image}, static_cast<bool>(image));
     }
     void reset() {
         image_.reset();
     }
     static std::uint32_t resolve(const InspectorImageView& view) {
         const auto image = view.image_.lock();
-        return image ? *image : 0;
+        return image ? image->name : 0;
+    }
+    static TextureHandle resolve_image(const InspectorImageView& view) {
+        const auto image = view.image_.lock();
+        return image ? image->image : TextureHandle{};
     }
 
 private:
-    std::shared_ptr<const std::uint32_t> image_;
+    using Name = InspectorImageView::Name;
+    InspectorImageView publish(const Name& name, bool valid) {
+        reset();
+        if (valid) {
+            image_ = std::make_shared<const Name>(name);
+        }
+        InspectorImageView view;
+        view.image_ = image_;
+        return view;
+    }
+    std::shared_ptr<const Name> image_;
 };
 
 // Read one record from a completed gather, preserving the caller's buffer bindings.

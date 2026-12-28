@@ -5,8 +5,12 @@
 // position, a save or a world hash.
 
 #include "../../../include/luminumbra/core/Types.h"
+#include "app/VisitedAnimals.h"
 #include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
+#include "game/AntColony.h"
+#include "game/WildlifeFlight.h"
+#include "rendering/EffectAnchors.h"
 #include "rendering/rhi/PlantDraw.h"
 
 #include <cstddef>
@@ -14,6 +18,7 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -36,17 +41,21 @@ class GameSession;
 namespace Luminumbra::Client {
 
 // Whether this run fills the world with animals and ants. Normal play always does:
-// it is no scenario and takes no timelapse. Scenarios and the creature timelapse
-// place their own animals.
+// it is no scenario and takes no timelapse. Scenarios place their own animals, and so
+// does the creature timelapse unless the world has regional animals to photograph.
 struct WildlifeRun {
     bool scenario = false;
     bool timelapse_creatures = false;
+    bool regional_wildlife = false;
     int timelapse_frames = 0;
     bool timelapse_living = false; // a timelapse that asks for the living world
 };
 constexpr bool WantsAmbientWildlife(const WildlifeRun& run) {
-    return !run.scenario && !run.timelapse_creatures &&
-           (run.timelapse_frames == 0 || run.timelapse_living);
+    if (run.scenario)
+        return false;
+    if (run.timelapse_creatures)
+        return run.regional_wildlife;
+    return run.timelapse_frames == 0 || run.timelapse_living;
 }
 
 // Loads the models of every registered species. See WildlifeLibrary::Load.
@@ -63,7 +72,9 @@ inline constexpr float kClipBlendSeconds = 0.25f;
 
 // Client-only drawing state of one animal.
 struct WildlifeMotion {
-    const WildlifeLook* look = nullptr;
+    std::shared_ptr<const WildlifeLook> look;
+    luminumbra::ai::LifeStage stage = luminumbra::ai::LifeStage::Adult;
+    luminumbra::ai::GrowthPose build{};
     Vec3 last_position{0.0f}; // simulated position seen last frame
     Vec3 drawn_position{0.0f};
     Vec2 velocity{0.0f}; // smoothed x/z velocity
@@ -74,6 +85,17 @@ struct WildlifeMotion {
     double walk_time = 0.0;
     bool walking = false;
     bool placed = false;
+    // A flyer that is off the ground: drawn banked into its turns and pitched with its climb,
+    // with no walk clip and no footfalls. Radians; both are zero on the ground.
+    bool airborne = false;
+    float bank = 0.0f;
+    float pitch = 0.0f;
+    // The take-off, flight and landing clips of a species that has them; `None` plays the
+    // idle and walk clips.
+    FlightPlayback flight;
+    // 0 = at ease, 1 = about to strike: head down and body low. A stopgap until the models have
+    // clips for it, see docs/hunter-attacks.md.
+    float threat = 0.0f;
     std::uint32_t pose_age = std::numeric_limits<std::uint32_t>::max(); // frames; max = never
 };
 
@@ -116,6 +138,11 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
                                        const Vec3& viewer = Vec3(0.0f),
                                        std::vector<WildlifeContact>* contacts = nullptr);
 
+// One low dust plume for the moving feet of a regional animal, shared by all its feet.
+void OfferWildlifeDust(const entt::registry& scene,
+                       const Vec3& eye,
+                       Rendering::EffectAnchorSet& anchors);
+
 struct AntPose {
     Vec2 position{0.0f}; // x/z
     Vec2 heading{0.0f, 1.0f};
@@ -139,12 +166,27 @@ AntMesh BuildAntMesh(const entt::registry& registry,
                      const std::function<Vec2(int, int)>& cell_to_world,
                      const std::function<float(Vec2)>& ground_height);
 
-// Uploads this frame's ants to `pass`, which nothing else may fill. `cell_heights`
-// caches ground height per scent cell, keyed (x << 16) | z.
+// Uploads this frame's ants of `registry`, which walk on `ground`, to `pass`, which nothing
+// else may fill. `cell_heights` caches ground height per scent cell, keyed (x << 16) | z.
 void UpdateAntMarkers(Rendering::PlantProcgenPass* pass,
                       world::GameSession& session,
+                      const entt::registry& registry,
+                      const AntGround& ground,
                       std::unordered_map<std::uint32_t, float>& cell_heights,
                       double time,
                       const Vec3& eye);
+
+// Draws the animals of a visited world. They belong to the host's simulation, so `world` is
+// only read: what the drawing needs is copied to animals in the client's own `scene`, which
+// must stay the same one for as long as `shown` is used. Call it once per frame after the
+// ticks. Without `species` nothing is drawn.
+void UpdateVisitedWildlife(VisitedAnimals& shown,
+                           entt::registry& scene,
+                           const entt::registry& world,
+                           const luminumbra::ai::CreatureSpeciesRegistry* species,
+                           const WildlifeLibrary& library,
+                           float seconds,
+                           const Vec3& viewer,
+                           std::vector<WildlifeContact>* contacts = nullptr);
 
 } // namespace Luminumbra::Client

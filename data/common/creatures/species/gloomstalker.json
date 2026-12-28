@@ -3,6 +3,7 @@
   "id": "gloomstalker",
   "display_name": "Gloomstalker",
   "predator": true,
+  "health": 140,
   "rarity": 0.3,
   "base_color": [
     0.16,
@@ -10,5 +11,69 @@
     0.2
   ],
   "biomes": ["tundra", "alpine", "woodland"],
-  "nocturnal": true
+  "nocturnal": true,
+  "attack": {
+    "notice_mm": 14000,
+    "boldness": 250,
+    "close": 900,
+    "injured": 700,
+    "hungry": 300,
+    "company": 350,
+    "warn_ticks": 60,
+    "windup_ticks": 15,
+    "recover_ticks": 45,
+    "reach_mm": 1800,
+    "chase_ticks": 240,
+    "chase_mm": 20000,
+    "calm_ticks": 2700,
+    "min_health_ppm": 500000,
+    "strike_speed_mm_s": 1800,
+    "strike_mass_g": 2000,
+    "strike_region": "edge"
+  },
+  "growth": {
+    "lifespan": 1030,
+    "maturity_percent": 27,
+    "old_percent": 75,
+    "follow_m": 5,
+    "young": {
+      "size": 580,
+      "head": 1230,
+      "legs": 925,
+      "trunk": 860,
+      "coat": 720,
+      "speed": 740,
+      "gait": 1280,
+      "voice": 630,
+      "eye_mm": 864,
+      "radius_mm": 232,
+      "height_mm": 1073
+    },
+    "adult": {
+      "size": 1000,
+      "head": 1000,
+      "legs": 1000,
+      "trunk": 1000,
+      "coat": 1000,
+      "speed": 1000,
+      "gait": 1000,
+      "voice": 1000,
+      "eye_mm": 1490,
+      "radius_mm": 400,
+      "height_mm": 1850
+    },
+    "old": {
+      "size": 965,
+      "head": 990,
+      "legs": 970,
+      "trunk": 1050,
+      "coat": 770,
+      "speed": 760,
+      "gait": 820,
+      "voice": 860,
+      "eye_mm": 1437,
+      "radius_mm": 386,
+      "height_mm": 1785
+    }
+  }
 }

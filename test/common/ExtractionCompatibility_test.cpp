@@ -165,7 +165,12 @@ void RecordPopulatedTick(Luminumbra::ExecutionTrace& trace, bool regions) {
     record("Activation", {"regions.sync", "regions.schedule"});
     if (regions)
         record("Ground", {"ground.objects"});
-    record("Admission", {"creatures.regions", "creatures.admit", "creatures.coarse"});
+    record("Admission",
+           {"containers.step",
+            "creatures.regions",
+            "creatures.admit",
+            "creatures.coarse",
+            "loose_props.block"});
     record("FieldPreparation", {"fields.prepare"});
     record("Agents",
            {"agents.animation",
@@ -174,18 +179,21 @@ void RecordPopulatedTick(Luminumbra::ExecutionTrace& trace, bool regions) {
             "agents.scent",
             "agents.locomotion"});
     record("Creatures",
-           {"creatures.brain",
+           {"hunters.decide",
+            "creatures.brain",
             "creatures.seek_mates",
             "creatures.steering",
             "creatures.survival",
             "creatures.physics",
+            "needs.apply",
+            "health.apply",
             "bodies.step",
             "creatures.mating"});
     if (regions)
         record("RegionalClimate", {"fields.wind_weather"});
     else
         record("Climate", {"fields.wind", "fields.weather"});
-    record("Fields", {"fields.aether", "fields.energy"});
+    record("Fields", {"danger.strikes", "fields.aether", "fields.energy"});
     record("Foliage", {"foliage.prepare"});
     record("Growth", {"plants.irrigation", "plants.soil", "plants.growth"});
     record("Ecology", {"ecology.pollination", "ecology.disease", "ecology.crops"});
@@ -200,13 +208,20 @@ void RecordPopulatedTick(Luminumbra::ExecutionTrace& trace, bool regions) {
     if (regions)
         record("PublishedEvents", {"events.published"});
     record("Completion",
-           {"water.regional",
+           {"danger.complete",
+            "hearths.burn",
+            "hunters.after_step",
+            "loose_props.step",
+            "needs.advance",
+            "health.advance",
+            "water.regional",
             "creatures.cleanup",
             "regions.complete",
             "fields.publish",
             "creatures.sync",
             "traces.advance",
-            "terrain.destruction"});
+            "terrain.destruction",
+            "thrown.fly"});
 }
 
 void ExerciseHost(bool regions) {

@@ -3,6 +3,7 @@
 #include "../components/SimulationIdentityComponent.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace Luminumbra::Containers {
 namespace {
@@ -38,12 +39,22 @@ Refusal PlanInsert(const OpContext& ctx,
                    const ItemStore& store,
                    const std::string& item_id,
                    std::uint32_t count,
+                   ItemState state,
                    std::vector<ItemStack>& planned) {
     const ItemTraits* item = ctx.items.Find(item_id);
     if (!item)
         return Refusal::UnknownItem;
-    if (!ItemAccepted(store, *item))
+    if (!state.Fits(item->state_kind) || !ItemAccepted(store, *item)) {
         return Refusal::FilterRejected;
+    }
+    // One serial is one physical item: a count above one would copy it into several places.
+    if (state.Serialized() && count != 1) {
+        return Refusal::InvalidCount;
+    }
+    // ... and a second copy of a serial already in this store would be a duplicate.
+    if (SharesSerial(store, state)) {
+        return Refusal::FilterRejected;
+    }
     planned = store.slots;
     std::uint32_t remaining = count;
     for (auto& slot : planned) {
@@ -51,7 +62,7 @@ Refusal PlanInsert(const OpContext& ctx,
             break;
         if (!slot.empty() && slot.item_id == item_id && slot.count < item->max_stack) {
             const std::uint32_t add = std::min(remaining, item->max_stack - slot.count);
-            slot.count += add;
+            slot.Merge(add, state);
             remaining -= add;
         }
     }
@@ -60,7 +71,7 @@ Refusal PlanInsert(const OpContext& ctx,
             break;
         if (slot.empty()) {
             const std::uint32_t add = std::min(remaining, item->max_stack);
-            slot = ItemStack{item_id, add};
+            slot = ItemStack{item_id, add, state};
             remaining -= add;
         }
     }
@@ -97,7 +108,8 @@ Refusal PlanMove(const OpContext& ctx,
                  std::vector<ItemStack>& planned) {
     if (const Refusal r = CheckSource(from, slot, count); r != Refusal::None)
         return r;
-    return PlanInsert(ctx, to, from.slots[slot].item_id, count, planned);
+    const auto& source = from.slots.at(slot);
+    return PlanInsert(ctx, to, source.item_id, count, source.state, planned);
 }
 
 void Emit(const OpContext& ctx, ContainerEvent event) {
@@ -181,6 +193,43 @@ void Bump(ContainerComponent& c) {
     ++c.revision;
 }
 
+bool ChargesHere(const OpContext& ctx, const ContainerComponent& c) {
+    return ctx.chargers && ctx.chargers->Charges(c.definition_id);
+}
+
+bool HoldsLooseCell(const ItemStack& stack) {
+    return !stack.empty() && stack.state.tool_serial == 0 && stack.state.cell.present();
+}
+
+// The contents as a withdrawal from `slot` sees them: a cell in a charger has the charge it has
+// at the tick of the action. Nothing is changed in `c`; a refused or failed withdrawal leaves
+// the base state and the anchor as they were. Null when the charge cannot be told.
+std::optional<ItemStore>
+SettledForTake(const OpContext& ctx, const ContainerComponent& c, std::uint32_t slot) {
+    ItemStore seen = c.store;
+    if (!ChargesHere(ctx, c) || slot >= seen.slots.size() || !HoldsLooseCell(seen.slots[slot]))
+        return seen;
+    ItemStack& stack = seen.slots[slot];
+    const auto cell = ctx.chargers->At(
+        c.definition_id, stack.item_id, stack.state.cell, c.charge_since_tick, ctx.charge_tick);
+    if (!cell)
+        return std::nullopt;
+    stack.state.cell = *cell;
+    return seen;
+}
+
+// After a successful withdrawal: a charger without a cell counts nothing.
+void RestIfEmpty(const OpContext& ctx, ContainerComponent& c) {
+    if (ChargesHere(ctx, c) && std::ranges::none_of(c.store.slots, HoldsLooseCell))
+        c.charge_since_tick = 0;
+}
+
+// After a successful deposit: the cell that arrived starts counting at the tick of the action.
+void StartCounting(const OpContext& ctx, ContainerComponent& c, const ItemState& arrived) {
+    if (ChargesHere(ctx, c) && arrived.tool_serial == 0 && arrived.cell.present())
+        c.charge_since_tick = ctx.charge_tick;
+}
+
 } // namespace
 
 const char* RefusalName(Refusal refusal) {
@@ -233,6 +282,8 @@ const char* RefusalName(Refusal refusal) {
             return "same_store";
         case Refusal::NoInventory:
             return "no_inventory";
+        case Refusal::NotSettled:
+            return "not_settled";
     }
     return "unknown";
 }
@@ -299,6 +350,43 @@ std::vector<ContainerEvent> ContainerEventStream::Drain() {
     m_events.clear();
     m_dropped = 0;
     return out;
+}
+
+// --- Stores without a lid -----------------------------------------------------------------------
+
+std::uint32_t RoomFor(const OpContext& ctx,
+                      const ItemStore& store,
+                      const std::string& item_id,
+                      std::uint32_t count,
+                      ItemState state) {
+    // An individual item is one unit however many are asked for.
+    if (state.Serialized())
+        count = (std::min)(count, 1u);
+    // Whatever takes some units also takes fewer.
+    std::vector<ItemStack> planned;
+    std::uint32_t fits = 0, above = count;
+    while (fits < above) {
+        const std::uint32_t middle = above - (above - fits) / 2;
+        if (PlanInsert(ctx, store, item_id, middle, state, planned) == Refusal::None)
+            fits = middle;
+        else
+            above = middle - 1;
+    }
+    return fits;
+}
+
+Refusal Insert(const OpContext& ctx,
+               ItemStore& store,
+               const std::string& item_id,
+               std::uint32_t count,
+               ItemState state) {
+    if (count == 0)
+        return Refusal::InvalidCount;
+    std::vector<ItemStack> planned;
+    const Refusal refusal = PlanInsert(ctx, store, item_id, count, state, planned);
+    if (refusal == Refusal::None)
+        store.slots = std::move(planned);
+    return refusal;
 }
 
 // --- Checks -------------------------------------------------------------------------------------
@@ -483,14 +571,16 @@ OpResult Take(const OpContext& ctx,
               std::uint32_t count) {
     if (const Refusal r = CheckTake(ctx, c, a, slot, count); r != Refusal::None)
         return Refused(ctx, id, c, Verb::Take, r, slot, count);
+    const auto seen = SettledForTake(ctx, c, slot);
+    if (!seen)
+        return Refused(ctx, id, c, Verb::Take, Refusal::NotSettled, slot, count);
     std::vector<ItemStack> planned;
-    (void)PlanInsert(ctx, *a.inventory, c.store.slots[slot].item_id, count, planned);
+    (void)PlanMove(ctx, *seen, *a.inventory, slot, count, planned);
     const std::string item_id = c.store.slots[slot].item_id;
     a.inventory->slots = std::move(planned);
     ItemStack& source = c.store.slots[slot];
-    source.count -= count;
-    if (source.count == 0)
-        source.item_id.clear();
+    source.Remove(count);
+    RestIfEmpty(ctx, c);
     Bump(c);
     EmitCue(ctx, id, EventKind::ItemTaken, Verb::Take, CueRef{"", kTakeCue}, slot, count, item_id);
     return OpResult{Refusal::None, count};
@@ -505,13 +595,13 @@ OpResult Put(const OpContext& ctx,
     if (const Refusal r = CheckPut(ctx, c, a, actor_slot, count); r != Refusal::None)
         return Refused(ctx, id, c, Verb::Put, r, actor_slot, count);
     const std::string item_id = a.inventory->slots[actor_slot].item_id;
+    const ItemState arrived = a.inventory->slots[actor_slot].state;
     std::vector<ItemStack> planned;
-    (void)PlanInsert(ctx, c.store, item_id, count, planned);
+    (void)PlanMove(ctx, *a.inventory, c.store, actor_slot, count, planned);
     c.store.slots = std::move(planned);
     ItemStack& source = a.inventory->slots[actor_slot];
-    source.count -= count;
-    if (source.count == 0)
-        source.item_id.clear();
+    source.Remove(count);
+    StartCounting(ctx, c, arrived);
     Bump(c);
     EmitCue(
         ctx, id, EventKind::ItemPut, Verb::Put, CueRef{"", kPutCue}, actor_slot, count, item_id);
@@ -528,14 +618,18 @@ OpResult Transfer(const OpContext& ctx,
                   std::uint32_t count) {
     if (const Refusal r = CheckTransfer(ctx, from, to, a, slot, count); r != Refusal::None)
         return Refused(ctx, from_id, from, Verb::Transfer, r, slot, count);
+    const auto seen = SettledForTake(ctx, from, slot);
+    if (!seen)
+        return Refused(ctx, from_id, from, Verb::Transfer, Refusal::NotSettled, slot, count);
     const std::string item_id = from.store.slots[slot].item_id;
+    const ItemState arrived = seen->slots[slot].state;
     std::vector<ItemStack> planned;
-    (void)PlanInsert(ctx, to.store, item_id, count, planned);
+    (void)PlanMove(ctx, *seen, to.store, slot, count, planned);
     to.store.slots = std::move(planned);
     ItemStack& source = from.store.slots[slot];
-    source.count -= count;
-    if (source.count == 0)
-        source.item_id.clear();
+    source.Remove(count);
+    RestIfEmpty(ctx, from);
+    StartCounting(ctx, to, arrived);
     Bump(from);
     Bump(to);
     EmitCue(ctx,

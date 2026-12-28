@@ -6,16 +6,20 @@
 #include "audio/PropAudio.h"
 #include "audio/Soundscape.h"
 #include "audio/ThunderPropagation.h"
+#include "audio/WildSounds.h"
+#include "audio/WorldSounds.h"
 #include "luminumbra/core/Types.h"
 #include "luminumbra_common/systems/AmbientContinuation.h"
+#include "player/RemoteBodySounds.h"
 #include "rendering/Landmarks.h"
 
 #include <glm/glm.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <unordered_map>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -31,6 +35,11 @@ struct PendingThunder {
     float distance_m = 0.0f;
     float ground_y = 0.0f;
     glm::vec3 listener{};
+    // Filled once when the strike is first dispatched to a sound engine: the sounds that reach
+    // the listener (one per arrival), and which of them went out already (bit i is sound i).
+    std::vector<Audio::WorldSound> sounds{};
+    std::uint32_t sent = 0;
+    bool planned = false;
 
     [[nodiscard]] bool due(double now_seconds) const {
         return now_seconds - fired_at_seconds >=
@@ -78,11 +87,54 @@ struct FrameAudioState {
     CavePresentation caves;
     CaveLive caveLive;
     float traversalCue = 0;
+    Audio::WorldSoundState world;
+    Audio::CaveDrips drips;
+    // Committed states of other players' bodies that arrived since the last frame, without
+    // the local one. Networking fills it; the frame's audio reads and clears it.
+    std::vector<luminumbra::body::BodyState> remoteBodies;
+    RemoteBodySounds remote;
     std::vector<PendingThunder> pendingThunder;
 
+    // An arrival goes to the sound engine this long before it is due, so the engine can start it
+    // on the exact sample. At most kMaxStartDelayS.
+    static constexpr float kSendAheadSeconds = 0.25f;
+
     // Submit during the flash frame. Backends without a device clock retain the due-time path.
+    // The sound engine plays what ThunderPropagation plans, as the older backend does: the clap
+    // after its travel time, absorbed by what stands between, and its bounded reflections.
     void DispatchThunder(IAudioManager& audio, double now_seconds) {
-        std::erase_if(pendingThunder, [&](const PendingThunder& pending) {
+        const bool engine = Audio::HasEvents(audio.Sounds(), {"thunder_near", "thunder_far"});
+        std::erase_if(pendingThunder, [&](PendingThunder& pending) {
+            if (engine) {
+                const auto& strike = pending.event;
+                const glm::vec3 at{strike.world_x, pending.ground_y, strike.world_z};
+                if (!pending.planned) {
+                    // A backend without a plan still gets the distance delay and its volume.
+                    auto cue = audio.PlanThunder(strike, pending.ground_y, pending.listener);
+                    if (!cue)
+                        cue = Audio::ComputeStrikeThunder(
+                            strike, pending.ground_y, pending.listener, {}, {});
+                    pending.sounds = Audio::ThunderSounds({.tick = strike.strike_tick,
+                                                           .position = at,
+                                                           .magnitude = strike.magnitude,
+                                                           .distance_m = pending.distance_m},
+                                                          Audio::ArrivalsOf(*cue));
+                    pending.planned = true;
+                }
+                const double elapsed = std::max(0.0, now_seconds - pending.fired_at_seconds);
+                const auto& sounds = pending.sounds;
+                for (std::size_t i = 0; i < sounds.size(); ++i) {
+                    const std::uint32_t bit = 1u << i;
+                    const double remaining = static_cast<double>(sounds[i].delay_s) - elapsed;
+                    if ((pending.sent & bit) || remaining > kSendAheadSeconds)
+                        continue;
+                    auto sound = sounds[i];
+                    sound.delay_s = static_cast<float>(std::max(0.0, remaining));
+                    Audio::SendWorldSound(audio.Sounds(), nullptr, sound, world.gaps);
+                    pending.sent |= bit;
+                }
+                return pending.sent == (1u << sounds.size()) - 1u;
+            }
             if (audio.ScheduleThunder(pending.event,
                                       pending.ground_y,
                                       pending.listener,
@@ -100,16 +152,10 @@ struct FrameAudioState {
     bool waterfallRoarOn = false;
     glm::vec3 waterfallRoarPosition{0.0f};
     float envTimer = 0.0f;
-    float callTimer = 0.0f;
-    float sleepTimer = 0.0f;
-    float feedTimer = 0.0f;
-    float colonyTimer = 0.0f;
-    float thunderTimer = 0.0f;
     bool waterOn = false;
     glm::vec3 streamPosition{};
     std::shared_ptr<const Rendering::Liquid::Body> streamTile;
     int sunUp = -1; // -1 uninitialized, 0 below horizon, 1 above
-    std::unordered_map<std::uint32_t, std::pair<glm::vec2, float>> stride;
 
     AudioEventHandle rustleHandle{};
     std::uint64_t rustleSite = 0;
@@ -149,6 +195,10 @@ struct FrameAudioState {
             hum.update(*audioManager, {}, false);
             caves.Silence(*audioManager);
             audioManager->ClearPropVoices();
+            if (auto* sounds = audioManager->Sounds()) {
+                sounds->ResetWorld();
+                sounds->ForgetEventIds();
+            }
             if (canopyHandle)
                 audioManager->StopEvent(canopyHandle);
             if (rustleHandle)
@@ -168,14 +218,8 @@ struct FrameAudioState {
         std::construct_at(this);
     }
 
-    void AdvanceTimers(float deltaTime) {
-        envTimer += deltaTime;
-        callTimer += deltaTime;
-        sleepTimer += deltaTime;
-        feedTimer += deltaTime;
-        colonyTimer += deltaTime;
-    }
-
+    // The recording of the older sound bank, until the sound engine has the surface.
+    // Null when nothing was recorded for it.
     static constexpr const char* FootstepEvent(MaterialType support, bool wet) {
         if (wet)
             return "footstep_water";
@@ -191,34 +235,12 @@ struct FrameAudioState {
                 return "footstep_water";
             case MaterialType::LuminCrystal:
                 return "footstep_crystal";
-            default:
+            case MaterialType::Grass:
                 return "footstep_grass";
+            case MaterialType::Air:
+                break;
         }
-    }
-
-    void BeginCreatureFrame() {
-        // Preserve the existing 512-entry clear threshold at the frame boundary.
-        // A frame can add at most one entry per audible creature before the next clear.
-        if (stride.size() > 512)
-            stride.clear();
-    }
-
-    bool CreatureFootfall(std::uint32_t key, const glm::vec2& position, float strideLength) {
-        auto it = stride.find(key);
-        if (it == stride.end()) {
-            stride.emplace(key, std::make_pair(position, 0.0f));
-            return false;
-        }
-        const float moved = glm::distance(position, it->second.first);
-        it->second.first = position;
-        if (moved > 5.0f)
-            return false;
-        it->second.second += moved;
-        if (it->second.second >= strideLength) {
-            it->second.second -= strideLength;
-            return true;
-        }
-        return false;
+        return nullptr;
     }
 };
 

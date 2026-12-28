@@ -21,7 +21,17 @@ add_executable(luminumbra_directory net/DirectoryMain.cpp)
 target_link_libraries(luminumbra_directory PRIVATE luminumbra_discovery)
 luminumbra_configure_first_party_target(luminumbra_directory)
 
-# Ed25519 for mod package signatures; see vendor/monocypher/README.md.
+# Path containment and SHA-256 digests shared by the engine and standalone format libraries.
+add_library(luminumbra_file_support STATIC
+    authoring/PrefabDigest.cpp
+    core/FilesystemPath.cpp
+)
+target_include_directories(luminumbra_file_support PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+set_target_properties(luminumbra_file_support PROPERTIES POSITION_INDEPENDENT_CODE ON)
+luminumbra_configure_first_party_target(luminumbra_file_support)
+luminumbra_pin_fp_determinism(luminumbra_file_support)
+
+# Ed25519 for mod package signatures and returning players; see vendor/monocypher/README.md.
 set(_monocypher "${CMAKE_SOURCE_DIR}/vendor/monocypher")
 add_library(luminumbra_monocypher OBJECT
     "${_monocypher}/monocypher.c" "${_monocypher}/monocypher-ed25519.c")
@@ -32,7 +42,7 @@ set_target_properties(luminumbra_monocypher PROPERTIES POSITION_INDEPENDENT_CODE
 # host hold the same object files, so neither can drift from the other.
 add_library(luminumbra_engine OBJECT ${COMMON_ENGINE_SOURCES})
 set_target_properties(luminumbra_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
-set_property(SOURCE mods/ModSignature.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${_monocypher}")
+set_property(SOURCE mods/ModSignature.cpp net/SessionLink.cpp net/SessionProof.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${_monocypher}")
 # Composed hosts use the same implementations that standalone hosts import.
 target_link_libraries(luminumbra_engine PRIVATE
     Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)
@@ -201,12 +211,14 @@ target_link_libraries(luminumbra_engine PUBLIC
 )
 
 target_link_libraries(luminumbra_engine PUBLIC ${CMAKE_DL_LIBS})
+target_link_libraries(luminumbra_engine PUBLIC luminumbra_file_support)
 
 # the TcpTransport (net/LockstepSession.cpp) uses winsock2 under _WIN32; link
 # ws2_32 where (and only where) the platform needs it. The gates/tests drive
 # LoopbackTransport (no sockets), so this link is for the real loopback/LAN session path.
+# bcrypt gives net/SessionProof.cpp its random bytes.
 if(WIN32)
-    target_link_libraries(luminumbra_engine PUBLIC ws2_32)
+    target_link_libraries(luminumbra_engine PUBLIC ws2_32 bcrypt)
 endif()
 
 # The shared socket implementation uses one backend's headers and accessors.

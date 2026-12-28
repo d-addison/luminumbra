@@ -73,6 +73,11 @@ struct FboDesc {
     const char* debug_label = nullptr;
 };
 
+namespace Rhi {
+class PassResources;
+struct LayeredImage;
+enum class MeshShape;
+} // namespace Rhi
 namespace Rhi::Gl {
 class Resources;
 }
@@ -101,6 +106,22 @@ public:
     [[nodiscard]] bool valid(Rhi::Handle<K> handle) const;
     template<Rhi::ResourceKind K>
     [[nodiscard]] bool release(Rhi::Handle<K> handle);
+    // A small mesh that stays the same, on a device other than OpenGL. Release it by its handle.
+    [[nodiscard]] Rhi::GeometryHandle
+    create_mesh(Rhi::PassResources& device, Rhi::MeshShape shape, std::span<const float> corners);
+    // The same for a mesh of the ground or the water. Fill it through the device.
+    [[nodiscard]] Rhi::GeometryHandle
+    create_ground(Rhi::PassResources& device, u32 vertices, u32 indices);
+    // Counted and released like any texture of the registry.
+    Rhi::TextureHandle create_layers(Rhi::PassResources& device,
+                                     std::string_view name,
+                                     const Rhi::LayeredImage& image,
+                                     const char* label);
+    // Takes over a square image that a device other than OpenGL already has, and empties the
+    // handle of the caller. Packed means BC7 with all levels, otherwise it is one of RGBA8.
+    // Throws if the name is in use or the image has no device.
+    Rhi::TextureHandle
+    adopt_square(const std::string& name, Rhi::TextureHandle& image, u32 side, bool packed);
     // Call before relinquishing the context. Imports remain the caller's
     // property. No token from the old context can address the next one.
     void reset();
@@ -241,6 +262,8 @@ private:
     };
 
     bool redefine_texture(OwnedTexture& owned, u32 width, u32 height);
+    bool replace_target(Rhi::PassResources& device, OwnedFbo& target);
+    void retire(const auto& entry, auto delete_name);
     bool valid_fbo(const FboDesc& desc) const;
     bool attach_fbo(OwnedFbo& fbo_entry); // (re)binds attachments per desc
 
@@ -266,6 +289,7 @@ private:
     ResourceMap<OwnedTexture> m_owned_textures;
     ResourceMap<OwnedFbo> m_owned_fbos;
     ResourceMap<OwnedRenderbuffer> m_owned_renderbuffers;
+    std::vector<Rhi::GeometryHandle> m_device_meshes;
 };
 
 } // namespace Luminumbra::Rendering

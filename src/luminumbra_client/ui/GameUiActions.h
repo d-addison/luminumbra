@@ -2,6 +2,7 @@
 
 #include "net/ServerBrowser.h"
 #include "persistence/AsyncSavedWorldCatalog.h"
+#include "ui/CharacterPicker.h"
 #include "ui/core/UiActionRegistry.h"
 #include "world/WorldgenOverride.h"
 
@@ -53,6 +54,11 @@ using ServerBrowserAccess = std::function<Net::ServerBrowser&()>;
 // What this client would announce when it joins, for ServerBrowserConfig::local. It names no
 // world, so a joinable server reads as ServerMismatch::World: load its seed and preset first.
 using ServerBrowserIdentity = std::function<Net::DiscoveryIdentity()>;
+// The character screen of a new world: the races a new player may begin as and the one chosen
+// now, and the choice of one. The second says whether it was taken (a locked or unknown race, or
+// a file that cannot be written, is not).
+using CharacterOptionsGetter = std::function<UI::CharacterOptions()>;
+using CharacterChooser = std::function<bool(const std::string&)>;
 
 namespace GameUi {
 inline constexpr UI::ActionKey<WorldCreationCallback> kCreateWorld{"world.create"};
@@ -67,5 +73,7 @@ inline constexpr UI::ActionKey<SavedWorldList> kListWorlds{"world.list"};
 inline constexpr UI::ActionKey<PauseActionCallback> kPause{"pause"};
 inline constexpr UI::ActionKey<ServerBrowserAccess> kServerBrowser{"servers.browser"};
 inline constexpr UI::ActionKey<ServerBrowserIdentity> kServerIdentity{"servers.identity"};
+inline constexpr UI::ActionKey<CharacterOptionsGetter> kCharacterOptions{"character.options"};
+inline constexpr UI::ActionKey<CharacterChooser> kChooseCharacter{"character.choose"};
 } // namespace GameUi
 } // namespace Luminumbra::Client

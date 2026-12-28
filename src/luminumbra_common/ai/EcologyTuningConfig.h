@@ -21,6 +21,8 @@ namespace luminumbra::ai {
     t.energy_rest_recover = cfg.param(P::EcoEnergyRestRecover, t.energy_rest_recover);
     t.energy_sleep_recover = cfg.param(P::EcoEnergySleepRecover, t.energy_sleep_recover);
     t.hunger_growth_per_second = cfg.param(P::EcoHungerGrowth, t.hunger_growth_per_second);
+    t.predator_hunger_growth_per_second =
+        cfg.param(P::EcoPredatorHungerGrowth, t.predator_hunger_growth_per_second);
     t.hunger_graze_sate = cfg.param(P::EcoHungerGrazeSate, t.hunger_graze_sate);
     t.stamina_rest_recover = cfg.param(P::EcoStaminaRestRecover, t.stamina_rest_recover);
     t.stamina_move_drain = cfg.param(P::EcoStaminaMoveDrain, t.stamina_move_drain);

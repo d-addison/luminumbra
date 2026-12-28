@@ -1474,12 +1474,13 @@ private:
     }
 
     Artifact untracked_artifact(const std::filesystem::path& path, bool directory) const {
-        // Reserve a destination and a staging name for each mandatory indexed
+        // Reserve a destination and a staging name for each additional indexed
         // member without letting either consume the original creation budget.
         enum class Allowance {
             General,
             Manifest,
-            Plants
+            Plants,
+            Components
         };
         const auto category = [](const std::filesystem::path& candidate) {
             const auto name = Filesystem::GenericUtf8PathString(candidate.filename());
@@ -1487,6 +1488,8 @@ private:
                 return Allowance::Manifest;
             if (name == "plant-entities.json" || name.starts_with("plant-entities.json.tmp."))
                 return Allowance::Plants;
+            if (name == "components.cmp" || name.starts_with("components.cmp.tmp."))
+                return Allowance::Components;
             return Allowance::General;
         };
         const auto requested = category(path);
@@ -1534,9 +1537,10 @@ private:
     static constexpr std::size_t kEntriesPerDurableFile = 2; // Destination and temporary.
     static constexpr std::size_t kLegacyCreationArtifactCapacity =
         kCreationDirectories + 4 * kEntriesPerDurableFile; // Preset, metadata, ledger, index.
+    // Manifest, plants and non-default world rules in the component member.
     static constexpr std::size_t kCreationArtifactCapacity =
-        kLegacyCreationArtifactCapacity + 2 * kEntriesPerDurableFile; // Manifest and plants.
-    static_assert(kCreationArtifactCapacity == 15);
+        kLegacyCreationArtifactCapacity + 3 * kEntriesPerDurableFile;
+    static_assert(kCreationArtifactCapacity == 17);
     std::array<Artifact, kCreationArtifactCapacity> m_artifacts{};
     bool m_borrowed_root = false;
     std::size_t m_count = 0;

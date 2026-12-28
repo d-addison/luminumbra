@@ -1,8 +1,9 @@
 {
   "schema": "luminumbra.creature.species.v1",
   "id": "lumen_moth",
-  "display_name": "Lumen Moth",
+  "display_name": "Veilwing",
   "predator": false,
+  "health": 8,
   "rarity": 0.85,
   "base_color": [
     0.72,
@@ -10,5 +11,74 @@
     0.95
   ],
   "biomes": ["wetland", "plains", "woodland"],
-  "nocturnal": true
+  "nocturnal": true,
+  "flight": {
+    "cruise_speed_mps": 1.8,
+    "flee_speed_mps": 3.0,
+    "climb_rate_mps": 1.2,
+    "descent_rate_mps": 1.0,
+    "turn_rate_deg_s": 180.0,
+    "max_bank_deg": 30.0,
+    "max_pitch_deg": 20.0,
+    "cruise_agl_m": 2.5,
+    "min_clearance_m": 0.8,
+    "max_agl_m": 8.0,
+    "lookahead_s": 2.0,
+    "circle_radius_m": 4.0,
+    "flight_seconds": 240.0,
+    "recover_seconds": 90.0,
+    "min_takeoff_energy": 0.5,
+    "min_flee_energy": 0.2,
+    "land_energy": 0.08,
+    "max_landing_slope": 0.4,
+    "water_margin_m": 0.3,
+    "landing_search_m": 12.0,
+    "max_precipitation": 0.15,
+    "ground_urge_seconds": 15.0
+  },
+  "growth": {
+    "lifespan": 850,
+    "maturity_percent": 19,
+    "old_percent": 74,
+    "follow_m": 0,
+    "young": {
+      "size": 650,
+      "head": 1230,
+      "legs": 925,
+      "trunk": 860,
+      "coat": 720,
+      "speed": 740,
+      "gait": 1280,
+      "voice": 630,
+      "eye_mm": 208,
+      "radius_mm": 91,
+      "height_mm": 292
+    },
+    "adult": {
+      "size": 1000,
+      "head": 1000,
+      "legs": 1000,
+      "trunk": 1000,
+      "coat": 1000,
+      "speed": 1000,
+      "gait": 1000,
+      "voice": 1000,
+      "eye_mm": 320,
+      "radius_mm": 140,
+      "height_mm": 450
+    },
+    "old": {
+      "size": 965,
+      "head": 990,
+      "legs": 970,
+      "trunk": 1050,
+      "coat": 770,
+      "speed": 760,
+      "gait": 820,
+      "voice": 860,
+      "eye_mm": 308,
+      "radius_mm": 135,
+      "height_mm": 434
+    }
+  }
 }

@@ -1,8 +1,8 @@
 {
   "id": "sim.stable-identity-v2",
   "source": "docs/distant-world.md#stable-simulation-identity",
-  "statement": "Issue #629 uses the shared allocator, indexed plant v2 snapshots and stable plant projections under authority revision 24 in both region modes (20 without active regions). Pre-v2 saves refuse without conversion. Complete ecology traversal and projection activation remain separate work.",
-  "status": "partial",
+  "statement": "The shared allocator supplies stable identities for plants and ecology participants in both region modes. Indexed plant snapshots and ecology checkpoints use those identities. Pre-v2 plant saves require conversion. Stable traversal of every ecology system remains separate work.",
+  "status": "covered",
   "evidence": [
     {
       "kind": "ctest",
@@ -22,8 +22,7 @@
     },
     {
       "kind": "ctest",
-      "ref": "CompleteEcologyProjection.*",
-      "planned": "Full ecology projection and stable traversal remain pending under issue #629; owner: ds"
+      "ref": "CompleteEcologyProjection.*"
     }
   ],
   "requirements": [

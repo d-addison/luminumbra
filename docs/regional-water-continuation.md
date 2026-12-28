@@ -2,7 +2,7 @@
 
 Enabled `sim.active_regions` configurations select elapsed foliage consumers,
 fixed-tick regional water and shared simulation-host integration in production.
-Clients, servers and replays use the same profile under authority revision 25 with active regions and 21 otherwise.
+Clients, servers and replays use the same profile under authority revision 27 with active regions and 22 otherwise.
 Native qualification remains pending for v0.3.2 (in preparation).
 
 ## Planning and execution
@@ -196,10 +196,10 @@ parent unchanged; senescence completes only after child creation. Recovered plan
 can cross the infection threshold again while retaining acquired resistance.
 Legacy one-tick and elapsed consumers share these rules. The canonical configuration
 hash retains ASCII `regional-cadence:v1:` after the calendar only for enabled
-active regions. Enabled defaults identify as `e036440a9367a6d2`. Off defaults
-identify as `d1a78ca3525730e8`. Earlier enabled identities `342142f30fc7d753`,
+active regions. Enabled defaults identify as `bf6db63ff12b73ff`. Off defaults
+identify as `9efc075f55a44727`. Earlier enabled identities `342142f30fc7d753`,
 `458db7209241a996`, `d927d41f80a63381`, `8f3c209a22e1ba6c`, `b371f110a92c82ef`, `a281d995a5f63702`,
-`c1cfd4e42aa58f8d`, `bf48b15682a969bd` and `45664f7615d96904`, and off revision-8 identity
+`c1cfd4e42aa58f8d`, `bf48b15682a969bd`, `45664f7615d96904` and `e036440a9367a6d2`, and off revision-8 identity
 `bafe22eabc5fc385`, refuse peer and replay admission before advancement. Existing
 replay envelopes, checkpoints and Hello fields carry the changed identities
 without a codec change. World, water, foliage and field state projections are unchanged.

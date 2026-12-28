@@ -69,6 +69,11 @@ uniform vec3 u_aetherPolarityColorNeg = vec3(0.45, 0.30, 0.85); // Umbra pole
 // is byte-identical; >0 blends UP-FACING surfaces toward snow white + full rough.
 uniform float u_snowCover = 0.0;
 
+// The colours WaterPass gives the live surface.
+const vec3 WATER_SHALLOW = vec3(0.06, 0.16, 0.13);
+const vec3 WATER_DEEP = vec3(0.015, 0.065, 0.095);
+const float WATER_REFLECTION = 0.92;
+
 // G-Buffer decoding functions
 vec2 octWrap(vec2 v) {
     return (1.0 - abs(v.yx)) * (step(0.0, v.xy) * 2.0 - 1.0);
@@ -101,6 +106,8 @@ uniform vec3 u_viewPos;
 uniform int u_orthographic;
 uniform mat4 u_inverseView;
 uniform vec3 u_skyAmbientColor;
+uniform vec3 u_waterSky = vec3(0.45, 0.68, 0.95); // water.frag u_sky_color
+uniform vec3 u_waterLight = vec3(1.0);            // water.frag u_incident_light
 struct SunLight {
     vec3 direction;
     vec3 color;
@@ -149,10 +156,9 @@ uniform vec3 u_moonDir;
 //  rendering: lunar illumination [0,1] -> the "two night modes". 1 = full
 // moon (bright, navigable night + crisp moon shadows); ~0 = new moon (dark, wants a torch).
 uniform float u_moonIllum = 1.0;
-// The moon wrap floor remains a supported photo-mode grading control. The
-// shipped 0.25 default keeps moonlit nights navigable; 0.0 selects a moodier,
-// floorless midnight without requiring a different shader build.
-uniform float u_moonWrapFloor = 0.25;
+// Photo mode may override the diffuse wrap independently of cast shadows.
+uniform float u_moonWrapFloor = 0.09;
+uniform int u_nightDetail = 0;
 //  rendering (, ): the moon's OWN radiance channel — the cool key
 // colour, set from C++ (RenderContext.moon_radiance) instead of a hardcoded shader const,
 // so the moon can be calibrated/tuned independently of the sun. Default == the prior
@@ -169,6 +175,49 @@ struct PointLight {
 uniform PointLight u_pointLights[MAX_POINT_LIGHTS];
 uniform int u_pointLightCount;
 uniform int u_strikeLightCount;
+
+// One light may cast shadows. Six square views around it, in the order +X, -X, +Y, -Y, +Z
+// and -Z, are the layers of one depth image.
+layout(binding = 14) uniform sampler2DArray u_localShadow;
+uniform mat4 u_localShadowMatrices[6];
+uniform int u_localShadowLight = -1; // its place among the point lights, or -1 for none
+
+// The share of that light that reaches a surface.
+float localShadow(vec3 surface, vec3 normal, vec3 light, float viewDepth) {
+    int size = textureSize(u_localShadow, 0).x;
+    vec3 away = abs(surface - light);
+    float texel = 2.0 * max(max(away.x, away.y), away.z) / float(size);
+    // No sample lies further out than two texels on each axis. Lifting the point by as
+    // much keeps a flat surface clear of its own depth at any angle. The last term covers
+    // the precision of the position, which falls with the distance to the camera.
+    surface += normal * (2.0 * texel * dot(abs(normal), vec3(1.0)) + 0.001 * viewDepth);
+
+    vec3 ray = surface - light;
+    away = abs(ray);
+    int axis = away.x >= away.y && away.x >= away.z ? 0 : (away.y >= away.z ? 1 : 2);
+    int face = 2 * axis + (ray[axis] < 0.0 ? 1 : 0);
+    vec4 clip = u_localShadowMatrices[face] * vec4(surface, 1.0);
+    if (clip.w <= 0.0) return 1.0;
+    vec3 at = clip.xyz / clip.w * 0.5 + 0.5;
+
+    // Four by four samples whose outer weights slide with the point, so that an edge moves
+    // smoothly. Samples stop at the edge of the view.
+    vec2 place = at.xy * float(size) - 0.5;
+    ivec2 base = ivec2(floor(place)) - 1;
+    vec2 part = fract(place);
+    float lit = 0.0;
+    for (int y = 0; y < 4; ++y) {
+        float wy = y == 0 ? 1.0 - part.y : (y == 3 ? part.y : 1.0);
+        for (int x = 0; x < 4; ++x) {
+            float wx = x == 0 ? 1.0 - part.x : (x == 3 ? part.x : 1.0);
+            ivec2 pixel = clamp(base + ivec2(x, y), ivec2(0), ivec2(size - 1));
+            vec2 uv = (vec2(pixel) + 0.5) / float(size);
+            float depth = textureLod(u_localShadow, vec3(uv, float(face)), 0.0).r;
+            lit += min(at.z, 1.0) > depth ? 0.0 : wx * wy;
+        }
+    }
+    return lit / 9.0;
+}
 
 // --- Cave / sky-visibility ambient occlusion (render-only, enabled by default) ---
 // SSAO uses a ~0.8m radius, so a fragment deep in a cave still receives the FULL
@@ -187,109 +236,10 @@ uniform float u_caveThickness;         // m: occluder depth band
 uniform mat4  u_projection;            // view -> clip, to step the ray in screen space
 uniform vec2  u_screenSize;            // pixels
 
-// wind-advected cloud cast-shadow uniforms. The coverage field is a
-// pure function of replicated weather state + tick + wind, evaluated render-side;
-// nothing here writes back into the sim (regression contract, one-way). directSun is
-// scaled by (1 - cloudShadow(worldPos)) so cloud cores throw crawling terrain
-// shadows that drift with the SAME wind scroll as the sky-dome clouds. The fbm/
-// hash/cloudCoverageAt trio below is byte-identical to skybox.frag so the
-// dome cloud and its ground shadow stay registered (GLSL has no shared includes).
-//   u_cloudShadowEnabled  - 0 disables the sample entirely (zero added cost)
-//   u_cloudScrollOffset   - wind * tick-phase, world metres (matches the dome)
-//   u_cloudCoverageAmount - [0,1] weather sky-cover fraction
-//   u_cloudBiomeVariation - biome coverage bias
-//   u_cloudPlaneHeight    - world Y of the cloud sheet
-//   u_cloudShadowStrength - [0,1] max darkening the cloud sheet applies to the sun
-//   u_cloudSunDir         - sun TRAVEL direction (same as u_sun.direction)
-uniform int   u_cloudShadowEnabled = 0;
-uniform vec2  u_cloudScrollOffset = vec2(0.0);
-uniform float u_cloudCoverageAmount = 0.45;
-uniform float u_cloudBiomeVariation = 0.0;
-uniform float u_cloudPlaneHeight = 900.0;
-uniform float u_cloudShadowStrength = 0.0;
-uniform vec3  u_cloudSunDir = vec3(0.0, -1.0, 0.0);
+// The same wind-advected cloud sheet as skybox.frag, filtered once by cloud_shadow.comp.
+#include "cloud_shadow.glsl"
 
 const float PI = 3.14159265359;
-
-// ---  cloud coverage field (MUST match skybox.frag verbatim) ---
-float cloud_hash(vec2 p) {
-    // Integer lattice hash (pcg2d). The noise lattice is integer valued, so this is
-    // exact: the same corner always hashes to the same value whichever cell asks for
-    // it. The previous fract(sin(dot(p, k)) * 43758.5) hash was ill-conditioned: the
-    // same corner reached from two neighbouring cells could differ, and with every
-    // octave sharing the lattice line at p = 0 the errors stacked into a hard vertical
-    // seam in the dome clouds and zig-zag steps elsewhere (issue 1536).
-    uvec2 v = uvec2(ivec2(floor(p)));
-    v = v * 1664525u + 1013904223u;
-    v.x += v.y * 1664525u;
-    v.y += v.x * 1664525u;
-    v ^= v >> 16u;
-    v.x += v.y * 1664525u;
-    v.y += v.x * 1664525u;
-    v ^= v >> 16u;
-    return float(v.x >> 8u) * (1.0 / 16777216.0);
-}
-float cloud_noise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    f = f*f*(3.0-2.0*f);
-    float a = cloud_hash(i + vec2(0.,0.));
-    float b = cloud_hash(i + vec2(1.,0.));
-    float c = cloud_hash(i + vec2(0.,1.));
-    float d = cloud_hash(i + vec2(1.,1.));
-    return mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
-}
-float cloud_fbm(vec2 p, int octaves) {
-    float value = 0.0;
-    float amplitude = 0.5;
-    float frequency = 1.0;
-    for(int i = 0; i < octaves; i++) {
-        value += amplitude * cloud_noise(p * frequency);
-        amplitude *= 0.5;
-        frequency *= 2.0;
-    }
-    return value;
-}
-float cloudCoverageAt(vec2 worldXZ) {
-    // larger cloud clusters (~2400 m feature scale, was 1200) for bolder,
-    // more pronounced cloud masses + their cast shadows. MUST stay identical to
-    // skybox.frag::cloudCoverageAt so the dome cloud and its ground
-    // shadow remain registered.
-    vec2 p = (worldXZ + u_cloudScrollOffset) * (1.0 / 2400.0);
-    float base = cloud_fbm(p, 5);
-    float detail = cloud_fbm(p * 2.7 + vec2(11.3, 4.7), 3);
-    float field = base * 0.72 + detail * 0.28;
-    float cov = clamp(u_cloudCoverageAmount + u_cloudBiomeVariation, 0.0, 1.0);
-    float lo = mix(0.62, 0.30, cov);
-    float hi = mix(0.82, 0.55, cov);
-    return smoothstep(lo, hi, field);
-}
-
-// Projected cloud cast shadow at a world position: walk from the fragment up the
-// sun ray to the cloud plane, sample the coverage at that XZ, return the [0,1]
-// shadow amount. The projection along the sun direction is what makes the shadow
-// CRAWL across terrain as the sun moves / the clouds drift -- a real cast shadow,
-// not a screen-space overlay.
-float cloudShadow(vec3 worldPos) {
-    if (u_cloudShadowEnabled == 0 || u_cloudShadowStrength <= 0.0) return 0.0;
-    // toward-sun = -travel direction. Skip when the sun is at/below the horizon.
-    vec3 toSun = -u_cloudSunDir;
-    if (toSun.y < 0.05) return 0.0;
-    float dh = u_cloudPlaneHeight - worldPos.y;
-    if (dh <= 0.0) return 0.0;
-    float t = dh / toSun.y;                 // distance along the sun ray to the plane
-    vec2 hitXZ = worldPos.xz + toSun.xz * t;
-    // Soft PENUMBRA: average the coverage over a small kernel at the cloud plane so
-    // the cast shadow has soft edges instead of a hard decal. Only paid when cloud
-    // shadows are enabled (early-out above), so the common in-game path is free.
-    const float r = 70.0; // metres at the cloud plane
-    float coverage = cloudCoverageAt(hitXZ) * 0.40
-                   + cloudCoverageAt(hitXZ + vec2( r, 0.0)) * 0.15
-                   + cloudCoverageAt(hitXZ + vec2(-r, 0.0)) * 0.15
-                   + cloudCoverageAt(hitXZ + vec2(0.0,  r)) * 0.15
-                   + cloudCoverageAt(hitXZ + vec2(0.0, -r)) * 0.15;
-    return clamp(coverage * u_cloudShadowStrength, 0.0, 1.0);
-}
 
 // ---: exposure / irradiance transfer ---
 // The diffuse BRDF below divides albedo by PI (kD * albedo / PI), the
@@ -838,6 +788,41 @@ float computeSkyVisibility(vec3 viewPosFrag, vec3 viewNrm) {
     return mix(1.0, u_caveAmbientFloor, clamp(occluded, 0.0, 1.0));
 }
 
+// --- Distant water, the same text in water.frag and lighting_pass.frag. The live
+// surface settles into this colour before it hands over to the far sheet. ---
+float water_daylight(vec3 sky, vec3 sun_travel) {
+    float sky_light = smoothstep(0.06, 0.45, dot(sky, vec3(0.2126, 0.7152, 0.0722)));
+    float sun_height = smoothstep(-0.15, 0.25, -sun_travel.y);
+    return clamp(max(sky_light, sun_height), 0.0, 1.0);
+}
+// What a facet reflects once its ray misses the scene. A low ray meets the far bank
+// and the horizon haze, a high one the open sky. A low sun warms the haze on its side.
+vec3 water_miss_color(vec3 deep_fill, vec3 sky, vec3 ray, vec3 sun_travel, vec3 sun_color) {
+    float up = clamp(ray.y, 0.0, 1.0);
+    float low_sun = 1.0 - smoothstep(0.08, 0.45, abs(sun_travel.y));
+    float toward_sun = 0.5 - 0.5 * dot(ray.xz, sun_travel.xz);
+    vec3 haze = vec3(dot(sky, vec3(0.2126, 0.7152, 0.0722)) * 1.2) +
+                sun_color * low_sun * mix(0.3, 1.1, toward_sun * toward_sun);
+    vec3 above = mix(haze, sky, smoothstep(0.0, 1.0, up));
+    return mix(deep_fill, above, mix(0.45, 1.0, smoothstep(0.0, 0.5, up)));
+}
+float water_fresnel(float facing) {
+    return mix(0.08, 0.95, pow(1.0 - clamp(facing, 0.0, 1.0), 3.0));
+}
+vec3 distant_water(vec3 to_eye, vec3 sun_travel, vec3 sun_color, vec3 sky, vec3 light,
+                   vec3 shallow_color, vec3 deep_color, float reflection_power) {
+    vec3 body = mix(shallow_color, deep_color, 0.6) * light;
+    float fresnel = water_fresnel(abs(to_eye.y));
+    vec3 half_sum = to_eye - sun_travel;
+    float glint = dot(half_sum, half_sum) < 1e-6
+                      ? 0.0
+                      : pow(max(normalize(half_sum).y, 0.0), 64.0);
+    vec3 ray = vec3(-to_eye.x, abs(to_eye.y), -to_eye.z);
+    vec3 mirrored = water_miss_color(deep_color * light, sky, ray, sun_travel, sun_color);
+    return mix(body, mirrored * reflection_power, fresnel) + sun_color * glint * fresnel * 2.0;
+}
+// --- end of distant water ---
+
 void main() {
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
     {
@@ -1006,16 +991,12 @@ void main() {
         // peter-panning from the wider-spread night cascade, while still reading as
         // a directional shadow.
         float moonShadow = isFarSurface ? 1.0 : CalculateShadow(FragPos, Normal, L_moon, abs(viewPos.z));
-        //  rendering: the moon-shadow FLOOR scales with the lunar phase.
-        // A FULL moon throws PROPER, crisp cast shadows (floor ~0.25 -> shadows read as real
-        // directional contrast, DayZ bright-night feel); toward NEW moon the moon is too dim
-        // to cast hard shadow, so the floor lifts (~0.7) and shadows fade out gracefully
-        // rather than crushing the already-dark scene to black.
+        // Keep crisp cast shadows at full moon and soften them toward new moon.
         float moonShadowFloor = mix(0.70, 0.25, u_moonIllum);
         if (!isFarSurface) moonShadow = mix(moonShadowFloor, 1.0, moonShadow);
         // The CPU radiance includes horizon attenuation; apply lunar phase once.
         // Dim lunar irradiance preserves ground detail without a daylight wash.
-        const float kMoonKeyScale = 0.16;
+        const float kMoonKeyScale = 0.26;
         float moonKey = nightFactor * kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE;
         vec3 moonRadiance = u_moonRadiance * moonKey;
         // Wrapped Lambert softly fills camera-facing slopes and undersides;
@@ -1037,6 +1018,17 @@ void main() {
             moonLit = finishLight(L_moon,V,Normal,F0,moonAlbedo,Metallic,a2,k,moonRadiance) * moonShadow;
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
             moonSpecular = diagnosticLightSpecular;
+#endif
+        }
+        if (u_nightDetail != 0 && moonAmbientWeight > 0.0) {
+            // Grazing light picks out upright silhouettes. Mask horizontal
+            // receivers so the entire ground plane cannot glow at the horizon.
+            float edge = 1.0 - min(abs(dot(Normal, V)), 1.0);
+            float side = 1.0 - abs(Normal.y);
+            float rim = pow(edge, 3.5) * side * max(0.0, lunarCosine + 0.35) * 0.22;
+            moonLit += moonRadiance * rim * moonShadow;
+#ifdef LUMIN_DIAG_CONTRIBUTIONS
+            moonSpecular += moonRadiance * rim;
 #endif
         }
         // Pull the lit result partway toward a cool grey (Purkinje shift),
@@ -1075,6 +1067,8 @@ void main() {
                 float obscured = cloudCoverageAt(footprint) * u_cloudShadowStrength;
                 radiance *= 1.0 - 0.35 * clamp(obscured, 0.0, 1.0);
             }
+            if (i == u_localShadowLight)
+                radiance *= localShadow(FragPos, Normal, u_pointLights[i].position, abs(viewPos.z));
             Lo += CalculateLightContribution(L_point, V, Normal, F0, Albedo, Metallic, a2, k, radiance);
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
             diagnosticSpecular += diagnosticLightSpecular;
@@ -1197,7 +1191,7 @@ void main() {
     if (u_staticStudio == 0 && moonAmbientWeight > 0.0) {
         float night = smoothstep(0.309017, 0.325568, u_sun.direction.y);
         float fill = dot(ambientDiffuse, vec3(0.2126, 0.7152, 0.0722));
-        const float knee = 0.036;
+        const float knee = 0.032;
         // Unit slope at the knee, approaching twice the knee at high fill.
         float excess = 1.0 - knee / max(fill, knee);
         ambientDiffuse *= 1.0 - night * excess * excess;
@@ -1261,6 +1255,16 @@ void main() {
     ambientSpecular *= specularOcclusion(NdotV_amb, ao, Roughness);
     vec3 ambient = (ambientDiffuse * ao + ambientSpecular) * skyVis;
     ambient *= u_ambientLook;
+    if (MaterialID == 200u) {
+        // The far sheet continues the live water, so it takes that shading whole.
+        vec3 light = min(vec3(mix(0.06, 1.0, water_daylight(u_waterSky, u_sun.direction))),
+                         u_waterLight);
+        Lo = vec3(0.0);
+        light *= 1.0 - 0.65 * cloud_shadow;
+        ambient = distant_water(V, u_sun.direction, u_sun.color * (1.0 - cloud_shadow),
+                                u_waterSky, light,
+                                WATER_SHALLOW, WATER_DEEP, WATER_REFLECTION);
+    }
 
     // EMISSIVE GAMEPLAY MARKERS: PlantProcgenPass beacons (creatures/foragers/food/
     // nest/crystals) pack a per-fragment emissive strength into gNormalMaterial.b
@@ -1282,6 +1286,9 @@ void main() {
     float response = authoredSurface.a < 256.0 ? clamp(authoredSurface.a - 1.0, 0.0, 1.0) : 0.0;
     vec3 authoredGlow = authored ? authoredSurface.rgb *
         (1.0 + response * clamp(aetherLocal, 0.0, 1.0) * u_authoredModulation) : vec3(0.0);
+    // StaticStore reserves tag 17 for plant masks. Only dusk controls their light.
+    if (authoredSurface.a == 17.0)
+        authoredGlow = authoredSurface.rgb * smoothstep(0.05, 0.30, u_sun.direction.y);
     vec3 color = ambient + Lo + crystalGlow + aetherGlow + markerGlow + authoredGlow;
 
 #ifdef LUMIN_DIAG_CONTRIBUTIONS

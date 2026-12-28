@@ -6,6 +6,7 @@
 // owners, obstacles and commands are visited in reverse and reopened from bytes.
 
 #include "../support/BodyCourse.h"
+#include "luminumbra_client/player/BodySounds.h"
 
 #include <gtest/gtest.h>
 
@@ -319,6 +320,58 @@ TEST(BodyAQualification, Course) {
                 << ref.preset << " / " << stations[i].name << " depends on order or reopening";
         }
         EXPECT_EQ(names, expected);
+    }
+}
+
+TEST(BodySoundCourse, RecordedSupportAndStrideBoundariesOwnTheContactTick) {
+    const auto& ref = kPresets.front();
+    for (const auto& station : Stations(ref)) {
+        if (station.name != "stairs" && station.name != "slope" && station.name != "flat" &&
+            station.name != "low roof" && station.name != "ledge")
+            continue;
+        SCOPED_TRACE(station.name);
+        Course course(CompilePolicy(ref.preset), station.spawn, station.obstacles);
+        std::vector<BodyState> recording{course.state()};
+        for (int tick = 1; tick <= station.ticks; ++tick) {
+            auto command = station.command(tick);
+            if (station.name == "flat" && tick == 20)
+                command = Press(command, 1, verbs::kCore, verbs::kJump);
+            course.step(command);
+            recording.push_back(course.state());
+        }
+        Luminumbra::Client::BodySoundTimeline timeline;
+        int steps = 0, jumps = 0, landings = 0;
+        const BodyState* previous = nullptr;
+        for (const auto& state : recording) {
+            const auto heard = timeline.Observe({&state, 1});
+            int contacts = 0;
+            for (const auto& event : heard.play) {
+                EXPECT_EQ(event.id.tick, state.tick);
+                EXPECT_EQ(event.position_mm, state.position_mm);
+                if (event.id.kind == BodySoundKind::Jump)
+                    ++jumps;
+                if (event.id.kind == BodySoundKind::Land)
+                    ++landings;
+                if (event.id.kind != BodySoundKind::Footstep)
+                    continue;
+                EXPECT_NE(state.support.kind, SupportKind::None);
+                EXPECT_EQ(event.id.detail, state.gait_phase / 32768);
+                EXPECT_FALSE(BodySoundCue(event).empty());
+                ++contacts;
+                ++steps;
+            }
+            const bool touchdown = previous && previous->support.kind != SupportKind::None &&
+                                   state.support.kind != SupportKind::None &&
+                                   previous->gait_phase / 32768 != state.gait_phase / 32768;
+            EXPECT_EQ(contacts, touchdown ? 1 : 0) << state.tick;
+            EXPECT_TRUE(timeline.Observe({&state, 1}).play.empty());
+            previous = &state;
+        }
+        EXPECT_GT(steps, 0);
+        EXPECT_EQ(jumps, station.name == "flat" ? 1 : 0);
+        if (station.name == "flat" || station.name == "ledge") {
+            EXPECT_EQ(landings, 1);
+        }
     }
 }
 

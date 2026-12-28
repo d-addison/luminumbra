@@ -22,8 +22,19 @@ struct FarWorldSessionQualificationLimits {
     // Nonzero for interactive sessions. Synchronous fixtures can drive
     // exact operation counts and source failures with a synthetic clock.
     std::uint64_t live_ticks_per_pump = 0;
+    // Operation limits of one admission pump during play, on top of its time
+    // limit. Zero leaves them out. Loading and warmup never use them.
+    std::uint64_t live_admission_work_per_pump = 0, live_admission_records_per_pump = 0;
+    // Time limit of one pump behind the loading screen, on top of the warmup
+    // operation slice. Zero leaves loading pumps bounded by operations alone.
+    std::uint64_t loading_ticks_per_pump = 0;
     bool Complete() const noexcept;
 };
+// One operation can sample terrain, so an operation slice alone let a single
+// loading frame run for 18 seconds (#2979).
+inline constexpr std::uint64_t kFarWorldLoadingPumpMilliseconds = 50;
+inline constexpr std::uint64_t kFarWorldLiveAdmissionWork = 1536;
+inline constexpr std::uint64_t kFarWorldLiveAdmissionRecords = 16384;
 // Saved worlds and calibration use the same immutable source and finite
 // admission limits. The caller retains the monotone clock context.
 inline FarWorldSessionQualificationLimits
@@ -67,6 +78,9 @@ FarWorldSessionLimits(std::uint64_t (*now)(const void*) noexcept,
     limits.warmup_operations_per_pump = 1'048'576;
     limits.ticks_per_second = 1000;
     limits.live_ticks_per_pump = 2;
+    limits.live_admission_work_per_pump = kFarWorldLiveAdmissionWork;
+    limits.live_admission_records_per_pump = kFarWorldLiveAdmissionRecords;
+    limits.loading_ticks_per_pump = kFarWorldLoadingPumpMilliseconds;
     limits.refresh_ticks = 3'600'000;
     limits.refresh_frames = 65'536;
     return limits;

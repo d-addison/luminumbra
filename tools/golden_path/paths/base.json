@@ -1,0 +1,673 @@
+{
+  "version": 2,
+  "id": "base",
+  "sample": "image/png",
+  "focus": "Preserve the approved proportions, materials, motion and joins.",
+  "criteria": [
+    "outline",
+    "form",
+    "material",
+    "wear",
+    "light",
+    "contact"
+  ],
+  "patience": 2,
+  "bar": 8,
+  "steps": [
+    {
+      "id": "gather",
+      "depends_on": [],
+      "inputs": [
+        "sources"
+      ],
+      "outputs": {
+        "context": "receipt"
+      },
+      "check": "Find existing work and record keep, reuse, change or missing with reasons.",
+      "approve": "tool",
+      "feedback": "gather",
+      "group": "core"
+    },
+    {
+      "id": "look",
+      "depends_on": [
+        "gather"
+      ],
+      "inputs": [
+        "context"
+      ],
+      "outputs": {
+        "look": "sample"
+      },
+      "check": "Agree the whole reference, scale, construction and budget with the owner.",
+      "approve": "owner",
+      "feedback": "gather",
+      "group": "creative",
+      "stop": "target"
+    },
+    {
+      "id": "size",
+      "depends_on": [
+        "gather"
+      ],
+      "inputs": [
+        "context"
+      ],
+      "outputs": {
+        "job_size": "application/json"
+      },
+      "check": "Say whether this job is small, normal or large, with the reason. Small jobs use the small path; new, large or player-visible work uses the full graph. The owner can override it.",
+      "approve": "tool",
+      "feedback": "gather",
+      "group": "core",
+      "ladder": [
+        "program",
+        "small",
+        "large"
+      ],
+      "program": "size"
+    },
+    {
+      "id": "profile",
+      "depends_on": [
+        "size"
+      ],
+      "inputs": [
+        "job_size"
+      ],
+      "outputs": {
+        "project_profile": "application/json"
+      },
+      "check": "Deliver the project profile read from the project: every entry names its source file and unknown values are listed as unknown.",
+      "approve": "tool",
+      "feedback": "size",
+      "group": "core",
+      "ladder": [
+        "program"
+      ],
+      "program": "profile"
+    },
+    {
+      "id": "contracts",
+      "depends_on": [
+        "look",
+        "profile"
+      ],
+      "inputs": [
+        "look",
+        "project_profile"
+      ],
+      "outputs": {
+        "contracts": "application/json"
+      },
+      "check": "Write the contracts as data and cross-check them: the same names and units everywhere, every event with a sender and a receiver, every socket declared. No track starts before this passes.",
+      "approve": "tool",
+      "feedback": "look",
+      "group": "core",
+      "ladder": [
+        "program",
+        "small",
+        "large"
+      ],
+      "program": "crosscheck",
+      "needs": {
+        "profile": [
+          "limits",
+          "file_schemas"
+        ],
+        "contracts": []
+      }
+    },
+    {
+      "id": "sketches",
+      "depends_on": [
+        "contracts"
+      ],
+      "inputs": [
+        "look",
+        "contracts"
+      ],
+      "outputs": {
+        "sketches": "sample"
+      },
+      "check": "Offer three to six clearly different directions. The owner picks one or combines them.",
+      "approve": "owner",
+      "feedback": "contracts",
+      "group": "creative",
+      "stop": "direction",
+      "when": "The look allows more than one direction."
+    },
+    {
+      "id": "split",
+      "depends_on": [
+        "sketches"
+      ],
+      "inputs": [
+        "look",
+        "sketches"
+      ],
+      "outputs": {
+        "parts": "application/json"
+      },
+      "check": "Define individually reviewable parts, shared variants, joins and budgets.",
+      "approve": "tool",
+      "feedback": "look",
+      "group": "creative"
+    },
+    {
+      "id": "blockout",
+      "depends_on": [
+        "split"
+      ],
+      "inputs": [
+        "look",
+        "parts",
+        "contracts"
+      ],
+      "outputs": {
+        "blockout": "application/json"
+      },
+      "check": "Make a rough block at true size and check reach, grip and collision. Bad designs fail here, before detail work.",
+      "approve": "tool",
+      "feedback": "split",
+      "group": "creative",
+      "when": "The item is held, worn or placed at a true size."
+    },
+    {
+      "id": "standin",
+      "depends_on": [
+        "blockout"
+      ],
+      "inputs": [
+        "blockout",
+        "contracts"
+      ],
+      "outputs": {
+        "standin": "application/json"
+      },
+      "check": "Show the grey block working in the game through the real interface. The owner plays this first version.",
+      "approve": "owner",
+      "feedback": "blockout",
+      "group": "creative",
+      "stop": "playable",
+      "when": "The item is used inside the game world."
+    },
+    {
+      "id": "target",
+      "depends_on": [
+        "standin"
+      ],
+      "inputs": [
+        "look",
+        "parts"
+      ],
+      "outputs": {
+        "target": "sample"
+      },
+      "check": "Approve an isolated reference for this part faithful to the agreed whole.",
+      "approve": "owner",
+      "feedback": "split",
+      "scope": "part",
+      "group": "creative",
+      "stop": "target"
+    },
+    {
+      "id": "build",
+      "depends_on": [
+        "target"
+      ],
+      "inputs": [
+        "target",
+        "parts"
+      ],
+      "outputs": {
+        "component": "application/octet-stream",
+        "preview": "sample"
+      },
+      "check": "Deliver a reusable component and matching view from the delivered asset.",
+      "approve": "tool",
+      "feedback": "target",
+      "scope": "part",
+      "group": "creative"
+    },
+    {
+      "id": "surfaces",
+      "depends_on": [
+        "build"
+      ],
+      "inputs": [
+        "target",
+        "component"
+      ],
+      "outputs": {
+        "surfaces": "application/json"
+      },
+      "check": "Make the UV layout, texture layers and wear masks for this part and check the sharpness per metre.",
+      "approve": "tool",
+      "feedback": "build",
+      "group": "creative",
+      "scope": "part",
+      "when": "The part has textured or layered materials."
+    },
+    {
+      "id": "bake",
+      "depends_on": [
+        "surfaces"
+      ],
+      "inputs": [
+        "target",
+        "component"
+      ],
+      "outputs": {
+        "bake": "application/json"
+      },
+      "check": "Bake normal, shadow and detail maps from the high model to the low model and report seams and errors.",
+      "approve": "tool",
+      "feedback": "build",
+      "group": "creative",
+      "scope": "part",
+      "when": "A high and a low model of the part exist."
+    },
+    {
+      "id": "judge",
+      "depends_on": [
+        "bake"
+      ],
+      "inputs": [
+        "target",
+        "component",
+        "preview"
+      ],
+      "outputs": {
+        "review": "receipt"
+      },
+      "check": "Compare this part with its target. Every criterion must reach eight.",
+      "approve": "independent",
+      "feedback": "build",
+      "scope": "part",
+      "group": "creative"
+    },
+    {
+      "id": "assemble",
+      "depends_on": [
+        "judge"
+      ],
+      "inputs": [
+        "look",
+        "parts",
+        "component",
+        "review"
+      ],
+      "outputs": {
+        "assembly": "application/octet-stream",
+        "view": "sample"
+      },
+      "check": "Assemble all passing parts. Check joins, layers, proportions and contact.",
+      "approve": "tool",
+      "feedback": "look",
+      "group": "creative"
+    },
+    {
+      "id": "judge_assembly",
+      "depends_on": [
+        "assemble"
+      ],
+      "inputs": [
+        "look",
+        "assembly",
+        "view"
+      ],
+      "outputs": {
+        "verdict": "receipt"
+      },
+      "check": "Compare the whole with the approved reference. Every criterion must reach eight.",
+      "approve": "independent",
+      "feedback": "assemble",
+      "group": "creative"
+    },
+    {
+      "id": "budgets",
+      "depends_on": [
+        "judge_assembly"
+      ],
+      "inputs": [
+        "assembly",
+        "verdict"
+      ],
+      "outputs": {
+        "budgets_report": "application/json"
+      },
+      "check": "Measure all levels of detail and enforce combined budgets.",
+      "approve": "tool",
+      "feedback": "look",
+      "group": "creative"
+    },
+    {
+      "id": "rig",
+      "depends_on": [
+        "budgets"
+      ],
+      "inputs": [
+        "assembly",
+        "contracts"
+      ],
+      "outputs": {
+        "rig": "application/json"
+      },
+      "check": "Add joints, weights and sockets with limits and run the range test.",
+      "approve": "tool",
+      "feedback": "assemble",
+      "group": "creative",
+      "when": "The item moves or bends."
+    },
+    {
+      "id": "simulate",
+      "depends_on": [
+        "rig"
+      ],
+      "inputs": [
+        "assembly",
+        "contracts"
+      ],
+      "outputs": {
+        "simulation": "application/json"
+      },
+      "check": "Simulate cloth, rope, fluid, fire or breaking. It stays stable and nothing tunnels through.",
+      "approve": "tool",
+      "feedback": "assemble",
+      "group": "creative",
+      "when": "Cloth, rope, fluid, fire or breaking is part of the item."
+    },
+    {
+      "id": "light",
+      "depends_on": [
+        "simulate"
+      ],
+      "inputs": [
+        "assembly",
+        "look"
+      ],
+      "outputs": {
+        "lighting": "application/json"
+      },
+      "check": "Set emission and judge the item in the game's own light by day, at night and in rain.",
+      "approve": "tool",
+      "feedback": "assemble",
+      "group": "creative",
+      "when": "The item gives light or is judged in game light."
+    },
+    {
+      "id": "lod",
+      "depends_on": [
+        "light"
+      ],
+      "inputs": [
+        "assembly"
+      ],
+      "outputs": {
+        "lods": "application/json"
+      },
+      "check": "Make the levels of detail and a far picture and measure the visible error in pixels.",
+      "approve": "tool",
+      "feedback": "assemble",
+      "group": "creative",
+      "when": "The game shows the item at several distances."
+    },
+    {
+      "id": "export",
+      "depends_on": [
+        "lod"
+      ],
+      "inputs": [
+        "assembly"
+      ],
+      "outputs": {
+        "package": "application/json"
+      },
+      "check": "Write the engine package with hashes and open it again unchanged.",
+      "approve": "tool",
+      "feedback": "assemble",
+      "group": "creative",
+      "when": "The item ships as an engine package."
+    },
+    {
+      "id": "motion",
+      "depends_on": [
+        "export"
+      ],
+      "inputs": [
+        "assembly",
+        "budgets_report"
+      ],
+      "outputs": {
+        "motion_report": "application/json"
+      },
+      "check": "Verify collision, mechanism travel, hand contacts, sockets and animation timing.",
+      "approve": "tool",
+      "feedback": "look",
+      "group": "creative",
+      "when": "The item moves."
+    },
+    {
+      "id": "sound",
+      "depends_on": [
+        "motion"
+      ],
+      "inputs": [
+        "assembly",
+        "motion_report"
+      ],
+      "outputs": {
+        "sound_report": "application/json"
+      },
+      "check": "Listen to real and designed layers bound to named mechanism events.",
+      "approve": "independent",
+      "feedback": "look",
+      "group": "creative",
+      "when": "The item makes a sound which must be measured."
+    },
+    {
+      "id": "wear",
+      "depends_on": [
+        "sound"
+      ],
+      "inputs": [
+        "assembly",
+        "sound_report"
+      ],
+      "outputs": {
+        "wear_report": "application/json"
+      },
+      "check": "Show fresh, worn, broken and repaired states through repair.",
+      "approve": "tool",
+      "feedback": "look",
+      "group": "creative",
+      "when": "The item shows wear which must be measured."
+    },
+    {
+      "id": "controller",
+      "depends_on": [
+        "wear"
+      ],
+      "inputs": [
+        "assembly",
+        "wear_report"
+      ],
+      "outputs": {
+        "controller_report": "application/json"
+      },
+      "check": "Check controller rumble, resistance and response at contact.",
+      "approve": "independent",
+      "feedback": "look",
+      "group": "creative",
+      "when": "A controller drives or feels the item."
+    },
+    {
+      "id": "reaction",
+      "depends_on": [
+        "controller"
+      ],
+      "inputs": [
+        "assembly",
+        "controller_report"
+      ],
+      "outputs": {
+        "reaction_report": "application/json"
+      },
+      "check": "Demonstrate surface effects and nearby world reactions.",
+      "approve": "tool",
+      "feedback": "look",
+      "group": "creative",
+      "when": "Creatures or players react to the item."
+    },
+    {
+      "id": "hands",
+      "depends_on": [
+        "reaction"
+      ],
+      "inputs": [
+        "assembly",
+        "reaction_report"
+      ],
+      "outputs": {
+        "hands_report": "application/json"
+      },
+      "check": "Show idle, inspect, handover, cold, rain, fatigue and injury.",
+      "approve": "independent",
+      "feedback": "look",
+      "group": "creative",
+      "when": "The item is held in hands."
+    },
+    {
+      "id": "first_use",
+      "depends_on": [
+        "hands"
+      ],
+      "inputs": [
+        "assembly",
+        "hands_report"
+      ],
+      "outputs": {
+        "first_use_report": "application/json"
+      },
+      "check": "Demonstrate visible controls, hints, first use, normal pace and early cancel.",
+      "approve": "independent",
+      "feedback": "look",
+      "group": "creative"
+    },
+    {
+      "id": "wire",
+      "depends_on": [
+        "first_use"
+      ],
+      "inputs": [
+        "contracts",
+        "first_use_report"
+      ],
+      "outputs": {
+        "wiring": "application/json"
+      },
+      "check": "Link every contract event to a sender and a receiver in code, motion, sound and effects. No link is missing and none is unused.",
+      "approve": "tool",
+      "feedback": "contracts",
+      "group": "core",
+      "ladder": [
+        "program",
+        "small",
+        "large"
+      ],
+      "program": "wiring",
+      "when": "The item has events which link code, motion, sound or effects."
+    },
+    {
+      "id": "integrate",
+      "depends_on": [
+        "wire"
+      ],
+      "inputs": [
+        "assembly",
+        "first_use_report"
+      ],
+      "outputs": {
+        "binding": "application/json",
+        "capture": "sample"
+      },
+      "check": "Load the delivered asset and demonstrate it in game.",
+      "approve": "tool",
+      "feedback": "look",
+      "group": "creative"
+    },
+    {
+      "id": "playtest",
+      "depends_on": [
+        "integrate"
+      ],
+      "inputs": [
+        "binding",
+        "capture"
+      ],
+      "outputs": {
+        "playtest": "application/json"
+      },
+      "check": "Run the scripted play test and record the first and third person film.",
+      "approve": "tool",
+      "feedback": "integrate",
+      "group": "core",
+      "when": "The item can be played or run."
+    },
+    {
+      "id": "compare",
+      "depends_on": [
+        "playtest"
+      ],
+      "inputs": [
+        "look",
+        "binding",
+        "capture"
+      ],
+      "outputs": {
+        "comparison": "image/png"
+      },
+      "check": "Review an in-game capture beside the target at matched framing and light.",
+      "approve": "independent",
+      "feedback": "look",
+      "group": "creative"
+    },
+    {
+      "id": "save",
+      "depends_on": [
+        "compare"
+      ],
+      "inputs": [
+        "comparison"
+      ],
+      "outputs": {
+        "saved_path": "application/json"
+      },
+      "check": "Save the path: the graph, the owner's answers, the costs and the failures become the next version of this path.",
+      "approve": "tool",
+      "feedback": "compare",
+      "group": "core",
+      "program": "savepath"
+    },
+    {
+      "id": "accept",
+      "depends_on": [
+        "save"
+      ],
+      "inputs": [
+        "look",
+        "capture",
+        "comparison"
+      ],
+      "outputs": {
+        "acceptance": "receipt"
+      },
+      "check": "Obtain owner acceptance of the reviewed comparison with all findings settled.",
+      "approve": "owner",
+      "feedback": "look",
+      "group": "core",
+      "stop": "finished"
+    }
+  ]
+}

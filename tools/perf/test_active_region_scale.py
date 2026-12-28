@@ -131,8 +131,8 @@ class ActiveRegionScaleReportContract(unittest.TestCase):
         self.assertIn('"${CMAKE_SOURCE_DIR}/tools/perf/test_active_region_scale.py"\n'
                       '            --binary "$<TARGET_FILE:luminumbra_active_regions_bench>" --records 1)', cmake)
         tools = (root / "tools/CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn('if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)\n'
-                      '    add_executable(luminumbra_active_regions_bench active_regions_bench.cpp)', tools)
+        self.assertIn('if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)', tools)
+        self.assertIn('    add_executable(luminumbra_active_regions_bench active_regions_bench.cpp)', tools)
 
     def test_producer_registrations_partition_the_matrix_and_preserve_repeats(self):
         cmake = (Path(__file__).resolve().parents[2] / "test/CMakeLists.txt").read_text(encoding="utf-8")

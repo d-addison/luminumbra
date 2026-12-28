@@ -34,6 +34,11 @@ struct HeldPath {
     }
 };
 
+// Use the same clearance above the feet for the socket and its attached shapes.
+[[nodiscard]] inline Vec3i GripOffset(const GripBinding& grip, Vec3i torso) {
+    return CarryOffset({grip.solids.shapes.data(), grip.solids.count}, torso);
+}
+
 // Applied once to the resolved parent. A body pose uses the feet as origin,
 // a detached object uses its primary socket.
 [[nodiscard]] SweepPose GripPose(const GripBinding& grip, Vec3i offset, const BodyState& state);

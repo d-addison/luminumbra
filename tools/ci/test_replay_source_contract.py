@@ -353,10 +353,17 @@ class ReplaySourceContract(unittest.TestCase):
             "auto start_world_creation =", 1)[0]
         staged = main.split("auto prepare_entry_horizon =", 1)[1].split(
             "auto drain_entry =", 1)[0]
-        for entry in (startup, staged):
-            self.assertIn("gameSession->PrepareInitialSimulation(", entry)
-            self.assertNotIn("EnsureSurfaceReadyNear(", entry)
+        self.assertIn("gameSession->PrepareInitialSimulation(", startup)
+        self.assertNotIn("EnsureSurfaceReadyNear(", startup + staged)
+        self.assertIn("entry_preparation.advance(", staged)
+        self.assertIn("session.PrepareInitialSimulation(", staged)
+        self.assertNotIn("gameSession->PrepareInitialSimulation(", staged)
+        self.assertNotIn(".finish()", staged)
         self.assertIn("entry_stop.get_token()", staged)
+        drain = main.split("auto drain_entry =", 1)[1].split("auto return_entry_to_menu =", 1)[0]
+        self.assertLess(drain.index("entry_stop.request_stop()"),
+                        drain.index("entry_preparation.poll()"))
+        self.assertLess(drain.index("entry_preparation.poll()"), drain.index("world->clear_world("))
         driver = read_source("src/luminumbra_client/core/scenarios/NetworkedSessionDriver.cpp")
         self.assertLess(driver.index("host_session->PrepareInitialSimulation("),
                         driver.index("Luminumbra::Replay::CaptureReplayHeader("))
@@ -367,10 +374,31 @@ class ReplaySourceContract(unittest.TestCase):
         entry = session.split("bool GameSession::PrepareInitialSimulation(", 1)[1].split(
             "bool GameSession::SettleInitialSimulation(", 1)[0]
         self.assertLess(entry.index("SetWaterBootPaused(true)"),
-                        entry.index("EnsureSurfaceReadyNear("))
-        self.assertLess(entry.index("SettleInitialSimulation("),
+                        entry.index("PrepareSurfaceNear("))
+        self.assertRegex(entry, r"PrepareSurfaceNear\([^;]*\bstop\s*\)")
+        self.assertLess(entry.index("SettleInitialSimulationSteps("),
                         entry.index("sync_water_authority()"))
-        self.assertIn("SettleInitialSimulation({}, stats, stop)", entry)
+        self.assertIn("co_await SettleInitialSimulationSteps({}, &stats, stop)", entry)
+        world = read_source("src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        # The blocking entry point only runs the steps, so the stop token has to reach them.
+        self.assertRegex(world, r"EnsureSurfaceReadyNear\([^{]*const std::stop_token& stop\)\s*\{\s*"
+                         r"return PrepareSurfaceNear\([^;]*\bstop\)\s*\.run\(\);")
+        surface = world.split("Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(", 1)[1].split(
+            "float SHIELD_WorldSystem::GetTerrainHeightAt(", 1)[0]
+        self.assertIn("std::stop_token stop", surface)
+        # A step cannot yield from inside a callback, so the batches are cut inline.
+        self.assertIn("World::NextStoppableBatchEnd(", surface)
+        self.assertLess(surface.index("World::NextStoppableBatchEnd("),
+                        surface.index("AddBoundaryTransitionSkirts("))
+        self.assertLess(surface.index("if (stop.stop_requested()"),
+                        surface.index("World::NextStoppableBatchEnd("))
+        self.assertRegex(surface, r"refresh_chunk_collisions\([^;]*\bstop\s*\)")
+        world_entry_test = read_source("test/client/world_entry_test.cpp")
+        self.assertIn("TEST(WorldEntry, CancellationStopsSurfaceBuildBetweenJoinedBatches)",
+                      world_entry_test)
+        budget_test = read_source("test/common/SurfaceWorkBudget_test.cpp")
+        self.assertIn("TEST(SurfaceWorkBudget, RunStoppableBatchesHaltsBetweenJoinedSlices)",
+                      budget_test)
         settle = session.split("bool GameSession::SettleInitialSimulation(", 1)[1].split(
             "struct GameSession::LoadedWorldState", 1)[0]
         self.assertIn("i < 400 && stable < 8", settle)
@@ -764,16 +792,16 @@ class ReplaySourceContract(unittest.TestCase):
         self.assertRegex(writer, r'SurfaceRadiiSupported\(header.surface_radius, '
                          r'header.collision_radius\)\)\s*return false;')
         primitive = read_source("src/luminumbra_common/systems/SHIELD_WorldSystem.cpp").split(
-            "bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(", 1)[1].split(
+            "Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(", 1)[1].split(
                 "\nfloat SHIELD_WorldSystem::GetTerrainHeightAt(", 1)[0]
         self.assertIn("World::SurfaceColumnCount(static_cast<std::uint64_t>(radius))", primitive)
         self.assertRegex(primitive, r'if \(!physics_system \|\| !column_count \|\|\s*'
                          r'!World::SurfaceRadiiSupported\(radius, collision_range\)\)\s*\{'
-                         r'\s*return false;')
+                         r'\s*co_return false;')
         self.assertLess(primitive.index("SurfaceRadiiSupported"),
                         primitive.index("wait_for_generation_jobs"))
         self.assertRegex(primitive, r'if \(!World::AddSurfaceColumnChunks\('
-                         r'span.min_y, span.max_y, surface_capacity\)\)\s*return false;')
+                         r'span.min_y, span.max_y, surface_capacity\)\)\s*co_return false;')
         self.assertLess(primitive.index("AddSurfaceColumnChunks"),
                         primitive.index("chunks_to_build.reserve(surface_capacity)"))
         self.assertLess(primitive.index("AddSurfaceColumnChunks"),
@@ -800,33 +828,43 @@ class ReplaySourceContract(unittest.TestCase):
 
     def test_surface_exact_admission_precedes_all_publication_drains(self):
         source = read_source("src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
-        primitive = source.split("bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(", 1)[1].split(
+        primitive = source.split("Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(", 1)[1].split(
             "\nfloat SHIELD_WorldSystem::GetTerrainHeightAt(", 1)[0]
         # The real function must finish every admission check before any drain;
         # searching the rest of the translation unit could accept a later call.
         admissions = [re.search(
             r'if \(!World::AddSurfaceColumnChunks\('
-            r'span.min_y, span.max_y, surface_capacity\)\)\s*return false;', primitive)]
+            r'span.min_y, span.max_y, surface_capacity\)\)\s*co_return false;', primitive)]
         for vector in ("chunks_to_build", "chunks_to_consider_for_collision"):
             admissions.append(re.search(
-                rf'if \(surface_capacity > {vector}\.max_size\(\)\)\s*return false;',
+                rf'if \(surface_capacity > {vector}\.max_size\(\)\)\s*co_return false;',
                 primitive))
         for admission in admissions:
             self.assertIsNotNone(admission)
-        drains = list(re.finditer(r'wait_for_(?:generation|meshing|promotion|streaming)_jobs\(\);',
-                                  primitive))
+        # The streaming barrier is a step, so it is awaited and not called.
+        drains = list(re.finditer(
+            r'wait_for_(?:generation|meshing|promotion)_jobs\(\);|co_await SettleStreamingJobs\(\);',
+            primitive))
+        # Each lane is awaited as a step, with the blocking drain as its fallback and as
+        # the closing call.
         self.assertEqual([drain[0] for drain in drains], [
-            "wait_for_generation_jobs();", "wait_for_meshing_jobs();",
-            "wait_for_streaming_jobs();"])
+            "wait_for_generation_jobs();", "wait_for_generation_jobs();",
+            "wait_for_meshing_jobs();", "wait_for_meshing_jobs();",
+            "co_await SettleStreamingJobs();"])
         # The full streaming barrier also settles deferred work. Pin both the
         # direct lane drains and the finite deferred loop, not just its name.
         admitted = source.split(
             "void SHIELD_WorldSystem::wait_for_admitted_streaming_jobs() {", 1)[1].split(
                 "\n}", 1)[0]
-        self.assertEqual(re.findall(r'wait_for_\w+_jobs\(\);', admitted), [
-            "wait_for_generation_jobs();", "wait_for_hydro_prefetch_jobs();",
-            "wait_for_meshing_jobs();", "wait_for_promotion_jobs();",
-            "wait_for_meshing_jobs();"])
+        # The lanes are one ordered table that the blocking barrier and the step share.
+        self.assertRegex(admitted, r'for \(const auto& lane : streaming_lanes\(\)\)\s*'
+                         r'lane\.settle\(\*this\);')
+        table = source.split("SHIELD_WorldSystem::streaming_lanes() {", 1)[1].split(
+            "return lanes;", 1)[0]
+        self.assertEqual(
+            re.findall(r'wait_for_(\w+)_jobs\(\);|^\s*(meshing),', table, re.M)[1:], [
+                ("generation", ""), ("hydro_prefetch", ""), ("", "meshing"),
+                ("promotion", ""), ("", "meshing")])
         streaming = source.split(
             "void SHIELD_WorldSystem::wait_for_streaming_jobs() {", 1)[1].split(
                 "\n}", 1)[0]
@@ -1014,29 +1052,33 @@ class ReplaySourceContract(unittest.TestCase):
         preload = main.split("auto wait_for_world_presentation =", 1)[1].split(
             "auto activate_loaded_world =", 1)[0]
         self.assertLess(preload.index("g_camera ="),
-                        preload.index("PrepareInitialWaterPresentationNear("))
+                        preload.index("PresentInitialWaterNear("))
         self.assertNotIn("world->update(", preload)
         self.assertIn("return entry_presentation_gate.waiting();", preload)
         self.assertRegex(main, r'if \(!gameSession->GetWorldSystem\(\)->EnsureSurfaceReadyNear\('
                          r'[^;]*, 4, 2\)\)\s*\{[^}]*return 2;')
         horizon = main.split("auto prepare_entry_horizon =", 1)[1].split(
             "auto drain_entry =", 1)[0]
-        self.assertRegex(horizon, r'entry_horizon_prepared = gameSession->'
-                         r'PrepareInitialSimulation\(\s*'
-                         r'capture_horizon \? scenario_config.horizon_radius : 12,\s*'
-                         r'capture_horizon \? scenario_config.collision_radius : 4,\s*'
-                         r'entry_stop.get_token\(\)\);\s*'
-                         r'return entry_horizon_prepared;')
+        self.assertIn("surface = capture_horizon ? scenario_config.horizon_radius : 12", horizon)
+        self.assertIn("collision = capture_horizon ? scenario_config.collision_radius : 4", horizon)
+        self.assertIn("stop = entry_stop.get_token()", horizon)
+        self.assertIn("session.PrepareInitialSimulation(surface, collision, stop)", horizon)
+        self.assertIn("entry_horizon_prepared = result == WorldEntryResult::Complete;", horizon)
         staged = main.split("case WorldEntryStage::PrepareHorizon:", 1)[1].split(
             "case WorldEntryStage::Activate:", 1)[0]
-        self.assertRegex(staged, r'if \(!prepare_entry_horizon\(\)\)\s*\{\s*'
+        self.assertRegex(staged, r'const auto horizon = prepare_entry_horizon\(\);\s*'
+                         r'if \(horizon == WorldEntryResult::Pending\)\s*return horizon;\s*'
+                         r'if \(horizon == WorldEntryResult::Failed\)\s*\{\s*'
                          r'refuse_world_entry\([^;]*;\s*return WorldEntryResult::Failed;')
         loading = main.split("case GameState::WORLD_LOADING: {", 1)[1].split(
             "case GameState::IN_GAME:", 1)[0]
-        self.assertRegex(loading, r'if \(!prepare_entry_horizon\(\)\)\s*\{[\s\S]*'
+        self.assertRegex(loading, r'const auto horizon = prepare_entry_horizon\(\);\s*'
+                         r'if \(horizon == WorldEntryResult::Pending\)\s*break;\s*'
+                         r'if \(horizon == WorldEntryResult::Failed\)\s*\{\s*'
+                         r'entry_save_allowed = false;[\s\S]*'
                          r'refuse_world_entry\([^;]*;\s*break;')
         self.assertIn('g_uiManager->RequestLoadDocument("main_menu.rml");', loading)
-        self.assertLess(loading.index("if (!prepare_entry_horizon())"),
+        self.assertLess(loading.index("if (horizon == WorldEntryResult::Failed)"),
                         loading.index("activate_loaded_world();"))
         backdrop = main.split('CreateTransientWorld("Menu Vista"', 1)[1].split(
             "int exit_code = 0;", 1)[0]
@@ -2499,14 +2541,16 @@ class SessionUsabilitySourceContract(unittest.TestCase):
     def test_every_plant_reader_admits_and_reads_the_same_regular_file_handle(self):
         source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
         entry = self.function(source, "load_plant_entities", "WorldSaveService::")
-        self.assertIn("ReadPlantMember(out, save_dir, errors, stop, true)", entry)
+        self.assertIn("ReadPlantMember(plants, save_dir, errors, stop, true)", entry)
         reader = self.function(source, "ReadPlantMember", "bool ")
         self.assertIn("const SavedInputFile input(WorldSaveService::plant_entities_path(save_dir));",
                       reader)
         self.assertNotIn("std::filesystem::exists(", reader)
         self.assertNotIn("ifstream", reader)
         self.assertLess(reader.index("input.read(bytes, SavedInputLimits::kPlantFileBytes, stop)"),
-                        reader.index("DecodeSessionPlants(bytes, candidate, error)"))
+                        reader.index("ReadPlants(bytes, error)"))
+        shared = self.function(source, "ReadPlants", "std::shared_ptr<PlantSnapshot> ")
+        self.assertIn("DecodeSessionPlants(bytes, *", shared)
         seam = self.function(read_source("src/luminumbra_common/persistence/SessionAuthority.cpp"),
                              "DecodeSessionPlants", "bool ")
         self.assertIn("DecodePlantSnapshot(", seam)
@@ -2539,7 +2583,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn("::ReadFile(m_handle, &trailing, 1, &received, nullptr) && received == 0",
                       admission)
         world = self.function(source, "load_world_impl", "WorldSaveService::")
-        self.assertIn("load_plant_entities(plants, save_dir, &errors, stop)", world)
+        self.assertIn("ReadPlantMember(decoded, save_dir, &errors, stop, true)", world)
         session = self.function(read_source("src/luminumbra_common/world/GameSession.cpp"),
                                 "ReadPreparedWorldState")
         self.assertRegex(session, r"WorldSaveService::load_plant_entities\(\s*state.plants, "
@@ -2679,7 +2723,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                         brush.index("GenerateChunkData(*chunk, 1)"))
         self.assertLess(brush.index("bump_far_lod_authority_revision("),
                         brush.index("GenerateChunkData(*chunk, 1)"))
-        surface = self.function(source, "EnsureSurfaceReadyNear", "SHIELD_WorldSystem::")
+        surface = self.function(source, "PrepareSurfaceNear", "SHIELD_WorldSystem::")
         self.assertIn("ChunkSdfProvenance::LoadedOrEdited", surface)
         self.assertLess(surface.index("ownership.emplace()"), surface.index("chunk->sdf_data.clear()"))
         self.assertLess(surface.index("ownership.emplace()"), surface.index("GenerateChunkData(*chunk)"))
@@ -2911,7 +2955,9 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                             adoption.index("m_worldUsable = true;"))
             self.assertIn("ResetWorldSystems();", adoption)
         creation = self.function(source, "AdoptCreatedWorld")
-        metadata_failure = creation.split("if (!transient && !SaveWorldMetadataTo(GetWorldSaveDir(), artifacts))", 1)[1]
+        metadata_failure = re.split(
+            r"if \(!transient &&\s+!SaveWorldMetadataTo\(GetWorldSaveDir\(\), artifacts",
+            creation, maxsplit=1)[1]
         self.assertLess(metadata_failure.index("m_worldUsable = false;"),
                         metadata_failure.index("return false;"))
         prepare = self.function(source, "PrepareWorldLoad")
@@ -2919,9 +2965,12 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                       prepare)
         self.assertLess(prepare.index("ReadPreparedWorldState("),
                         prepare.index("prepared->ready = true;"))
+        load = self.function(source, "AdoptWorldLoad")
+        self.assertIn("AdoptPreparedWorld(prepared)", load)
+        self.assertNotIn("m_worldUsable", load)
         for name in ("LoadWorld", "LoadWorldFrom"):
             body = self.function(source, name)
-            self.assertIn("AdoptPreparedWorld(PrepareWorldLoad(", body)
+            self.assertIn("AdoptWorldLoad(PrepareWorldLoad(", body)
             self.assertNotIn("m_saveRootPath =", body)
             self.assertNotIn("clear_world(", body)
             self.assertIn("!IsSimulationTickBoundary()", body)
@@ -3063,7 +3112,8 @@ class FarVolumeAdmissionSourceContract(unittest.TestCase):
                         path, "FarHandoffAdmissionPump FarVolumeHandoff::PumpAdmission(",
                         "bool FarVolumeHandoff::StageTarget(")
                     self.assertIn("while (result.work < budget && pending.tile < pending.count && "
-                                  "!pending.limits.ShouldYield())", pump)
+                                  "(result.work == 0 || !pending.limits.ShouldYield()))",
+                                  " ".join(pump.split()))
                     self.assertLess(pump.index("++result.work"),
                                     pump.index("AdmissionStep(pending)"))
                     self.assertNotIn("PrepareTarget(", pump)

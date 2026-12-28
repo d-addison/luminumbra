@@ -159,7 +159,13 @@ Never turn a held button into repeated presses unless a repeat rate is profiled.
    paths. Sort by typed persistent ID, never ECS iteration, pointer, Jolt
    allocation or packet order. Carry support displacement once. Sweep all
    structural shapes, solve coupled contacts in stable pairs, recheck world
-   clearance after each correction and keep the last safe pose on failure.
+   clearance after each correction. A fault that belongs to one body (a sweep,
+   cast, probe, pair or candidate budget, a refused gather, an arithmetic
+   overflow, a posture change that cannot be certified) ends only that body's
+   tick: it keeps the pose it stopped at, or its start pose with no velocity,
+   whichever is proven free at the end of the tick against the world and every
+   neighbour's final path, else its start pose marked unproven. The fault and
+   the outcome are counted and named in the step's outcomes.
    Derive new grounded, medium, speed, gait and energy values from actual
    displacement. Attached bodies follow their resolved parent once.
 5. **Pose and interact.** Build deterministic role transforms at both tick
@@ -168,7 +174,27 @@ Never turn a held button into repeated presses unless a repeat rate is profiled.
    legal actions and queue motion impulses for the next step. Commit state
    once, update transforms, ownership and anchors, then feed subsequent
    consumers, hash, save, record and replicate the same settled boundary.
-   A terminal fault blocks publication. Renderers interpolate published data.
+   A fault of shared state blocks publication: a fault after publication
+   began, a hook that changes shared state without staging, a step with no
+   checkpoint hook, a body whose begin state cannot be encoded or settled, a
+   step that keeps finding new module faults after four restarts. A fault of
+   one body never does, including a fault of its modules. Each module reports
+   one fault per body and the step answers it for that body only:
+   `decide_modules` holds the body (no turn, no motion, no cost; its modules
+   are put back as they were before the step), `attachments` drops the
+   attachment change (Rolled), an encoding or settlement that fails at the end
+   holds the body, and a melee pass whose `contacts` hook faults drops that
+   attacker's contacts for the tick (Rolled) and resolves the rest again from
+   the same snapshot, once per attacker at most. A held body counts its
+   consecutive held ticks in its outcome so a permanent fault shows (never
+   hashed or saved). Its ledger advances once like everyone's, it keeps its velocity
+   only if it stopped (a held body has none), its support and remainders stay as
+   at the start of the tick, its decision still costs stamina once (a held body:
+   none), and queued impulses from earlier ticks are consumed. The next tick decides afresh from
+   the new pose, so the body walks out of a trap. A prediction that does not run
+   the host's modules may end a held tick elsewhere until the host's correction
+   arrives; the correction replays the inputs after it and converges. Renderers interpolate
+   published data.
 
 Express positions in signed 64-bit millimetres, velocities in signed 32-bit
 mm/s, angles in signed 1/256 degrees and normalized weights in 0…65535.
@@ -359,7 +385,7 @@ windup/release/recovery. A server can choose any melee scheme independently.
 
 | Preset | Walk / sprint / crouch / prone | A/B | Yaw cap per tick, walk / sprint | Stance ticks | Queue and directional ticks |
 | --- | --- | --- | --- | --- | --- |
-| Balanced | 3.6 / 6.0 / 1.8 / 0.9 | 8 / 5 | 15° / 9° | 5 / 9 | 5 and 9/6/10 |
+| Balanced | 3.6 / 6.0 / 1.4 / 0.6 | 8 / 5 | 15° / 9° | 5 / 9 | 5 and 9/6/10 |
 | Agile | 4.2 / 7.2 / 2.1 / 1.2 | 6 / 4 | 18° / 12° | 4 / 7 | 4 and 7/5/8 |
 | Milsim | 3.0 / 5.4 / 1.5 / 0.6 | 10 / 7 | 12° / 6° | 6 / 12 | 6 and 11/7/12 |
 
@@ -410,9 +436,13 @@ stamina and fatigue. The optional `stamina` and `injury` features contribute
 only when authority enables them. The fixture rig has a 1.2 m stride. The
 shipped rig has 3.6 m, a full cycle of two steps at walking speed. Each preset
 scales the stride for its gaits and shortens it at lower speed, so Balanced
-walks at 2 steps per second and sprints at 3. The fixture uses a 65%
-injured stride and a dead zone of 1/32 of full travel. The step hooks stage
-the slice and clearance shapes until the entire roster can publish.
+walks at 2 steps per second and sprints at 3. At full speed each two-contact cycle
+covers twice the preset speed divided by the contact rate. Balanced crouch walk keeps
+140 contacts per minute and crawl keeps 80, which is 1.2 m and 0.9 m per cycle on the
+default rig, as the authored clips do. Agile and Milsim keep 90 and 45 contacts per
+minute. Footsteps follow half turns of the phase from actual supported travel. A blocked
+body takes no steps. The fixture uses a 65% injured stride and a dead zone of 1/32 of full
+travel. The step hooks stage the slice and clearance shapes until the entire roster can publish.
 
 The V1 stance edge has no direction payload. A second press reverses a
 transition. At crouch the fixture uses positive trim to rise and otherwise
@@ -426,6 +456,44 @@ Only the local eye pass omits the mesh's declared interior triangles.
 The body caster needs explicit startup selection and a prepared body frame
 for the shadow pass. Existing clients select none of these adapters.
 These fixture choices remain subject to review before live selection.
+
+### Sliding along walls {#body-wall-slide}
+
+The biped controller turns the previous (wall-clipped) velocity toward the
+wish by at most its turn cap and rescales it to the full desired speed. A
+body pressed into a wall at an angle steeper than the cap therefore slid at
+about cos(cap) of its walking speed whatever the angle, and on a lumpy voxel
+wall each facet re-inflated the speed so a head-on walk carried the body
+10 to 20 m along the wall (#2982).
+
+The controller now reports its horizontal wish. The sweep clips the wish by the
+same contacts as the velocity and, on a wall it cannot walk on, caps the
+horizontal speed at the clipped wish's share of the travel direction; the
+remaining displacement is scaled the same way. The result is integer math on
+the same inputs on every host, guest and prediction. It applies only while
+the velocity is still the controller's own: a later module that rewrites it
+(an action, a traversal, a fall recovery, buoyancy) turns the limit off, and
+a knock adds to the wish. Shallow approaches (velocity equal to the wish),
+open ground, walkable ground, solids that push, other bodies, coasting and
+bodies without a wish (creatures, AI) are unchanged. Two almost parallel facets
+of a lumpy wall differ by less than `kSlideToleranceMm`; the crease fold
+skips such a normal so the slide is not zeroed. A facet that leans against the
+travel by at least 90 degrees minus the approach angle stops the body, as it
+stops a straight-line walker.
+
+A contact no longer drops the turn (#3003). The sweep still turns only the
+part of the turn that came before the first contact, but it keeps the rest and,
+after the translation has ended, asks for it in a separate step. That step casts
+the pure rotation through the world and the peers' end paths, stops at the
+first closing contact, and then checks the end yaw with `Separation` against
+the pose the body already holds. It tries the whole remainder and then four halvings of it:
+the first yaw that does not close the gap (the body may already
+be touching, but may not get deeper) is granted, else none. It is integer math
+on the same inputs, so every host, guest and prediction agrees; it spends the
+body's cast budget and faults like any other cast. A body turning on the spot
+against a wall, in a corner, crouched or crawling therefore turns; a long
+crawling body whose end would swing into the wall turns only as far as it fits
+and finishes the turn once it has walked away.
 
 ### Isolated traversal fixture
 

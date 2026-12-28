@@ -1,5 +1,7 @@
 #include "../support/GameSessionTestWorld.h"
+#include "../support/IndexedSaveFixture.h"
 
+#include "luminumbra/core/Types.h"
 #include "luminumbra_client/app/TraceEvents.h"
 #include "luminumbra_client/rendering/TraceFieldRenderMirror.h"
 #include "luminumbra_common/components/CombustionComponents.h"
@@ -8,20 +10,28 @@
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/fields/SimulatedTraceField.h"
 #include "luminumbra_common/fields/TraceFieldReplication.h"
+#include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/net/LockstepSession.h"
 #include "luminumbra_common/net/ReplicationEndpoint.h"
 #include "luminumbra_common/net/ReplicationProtocol.h"
+#include "luminumbra_common/net/SessionJoin.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/TraceFieldPersistence.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/TraceWalkers.h"
+#include "luminumbra_common/world/WorldClock.h"
 
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -431,6 +441,328 @@ TEST(SimulatedTraceFieldTest, GameSessionSaveReloadPreservesTracesAndRefusesCorr
     }
 }
 
+// Compare the live cells independently of the codec and same_state(). A revision belongs
+// to one replication stream and starts again when a save or checkpoint is decoded.
+void ExpectTraceRecords(const SimulatedTraceField& expected, const SimulatedTraceField& actual) {
+    ASSERT_EQ(actual.cell_count(), expected.cell_count());
+    for (const auto& [key, cell] : expected.cells()) {
+        SCOPED_TRACE(::testing::Message() << "cell (" << key.x << ", " << key.z << ")");
+        const auto* found = actual.find_cell(key);
+        ASSERT_NE(found, nullptr);
+        EXPECT_EQ(found->height_mm, cell.height_mm);
+        EXPECT_EQ(found->flags, cell.flags);
+        EXPECT_EQ(found->actor, cell.actor);
+        EXPECT_EQ(found->dir_x_milli, cell.dir_x_milli);
+        EXPECT_EQ(found->dir_z_milli, cell.dir_z_milli);
+        EXPECT_EQ(found->last_stamp_tick, cell.last_stamp_tick);
+        EXPECT_EQ(found->burn_expiry_tick, cell.burn_expiry_tick);
+    }
+}
+
+struct TraceFrame {
+    std::uint64_t tick;
+    SimulatedTraceField field;
+    std::string composite;
+    std::optional<std::uint64_t> digest;
+};
+
+TraceFrame CaptureTraceFrame(GameSession& game) {
+    TraceFrame frame{game.GetSimulationTickCount(),
+                     game.GetTraceField(),
+                     CompositeHash(game),
+                     game.CaptureSessionDigest()};
+    EXPECT_FALSE(frame.composite.empty());
+    EXPECT_TRUE(frame.digest.has_value());
+    return frame;
+}
+
+void ExpectTraceFrame(const TraceFrame& expected, const TraceFrame& actual) {
+    SCOPED_TRACE(expected.tick);
+    ASSERT_EQ(actual.tick, expected.tick);
+    ExpectTraceRecords(expected.field, actual.field);
+    EXPECT_EQ(actual.composite, expected.composite);
+    EXPECT_EQ(actual.digest, expected.digest);
+}
+
+class TraceWorldTest : public ::testing::Test {
+protected:
+    static constexpr auto kFade =
+        SimulatedTraceField::kDefaultTrackMaxAgeTicks + SimulatedTraceField::kFadeStepTicks;
+    static constexpr std::uint64_t kTicksUntilFade = 8;
+    static constexpr auto kBorder = Luminumbra::CHUNK_SIZE_X;
+    static constexpr float kBorderX = static_cast<float>(kBorder);
+    static constexpr TraceCellKey kFadingCell{kBorder - 2, -3};
+    HeadlessRoot root;
+    JobSystem jobs;
+
+    void SetUp() override {
+        jobs.startup(1);
+    }
+
+    std::unique_ptr<GameSession> Fresh() {
+        auto game =
+            std::make_unique<GameSession>(W::OwnerContinuationOptions{.owner_continuation = true});
+        ConfigureSession(*game, root, jobs, true);
+        game->SetSimulatedTracesEnabled(true);
+        return game;
+    }
+
+    static void WearPath(GameSession& game) {
+        // Start close to a fade boundary without running thousands of empty ticks.
+        const auto save = game.GetWorldSaveDir();
+        const W::WorldClock clock(kFade - kTicksUntilFade - 1, game.GetWorldClock().calendar());
+        auto metadata = nlohmann::json::parse(ReadClockTestFile(save / "world_info.json"));
+        clock.write_metadata(metadata);
+        auto ledger = game.GetActiveRegionLedger();
+        ledger.restore_clock(clock);
+        ASSERT_TRUE(
+            P::WorldSaveService::save_metadata_and_active_regions(metadata.dump(), ledger, save));
+        ASSERT_TRUE(game.LoadWorldState()) << game.GetWorldOpenError();
+        game.SetReplicatedSimulationAnchors({});
+
+        auto& field = game.GetTraceField();
+        const Vec3 heading{-3.0f, 0.0f, 4.0f};
+        const Vec3 faded{4.5f, 2.0f, -2.5f};
+        const Vec3 older{5.5f, 2.0f, -2.5f};
+        ASSERT_TRUE(field.stamp_step(faded, heading, 0));
+        ASSERT_TRUE(field.stamp_step(older, heading, kFade / 2, TraceActorKind::Creature));
+        ASSERT_TRUE(field.stamp_step(
+            {kBorderX - 1.5f, 2.0f, -2.5f}, heading, SimulatedTraceField::kFadeStepTicks));
+        ASSERT_EQ(game.TickSimulation(game.GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(game.GetRegionSchedulerFault());
+        ASSERT_EQ(game.GetSimulationTickCount(), kFade - kTicksUntilFade);
+        ASSERT_EQ(field.find_cell({4, -3}), nullptr);
+        ASSERT_NE(field.find_cell(kFadingCell), nullptr);
+        const auto aged = field.query_track(older, game.GetSimulationTickCount());
+        if (!aged) {
+            FAIL() << "The partially faded track is missing";
+        }
+        EXPECT_GT(aged->freshness_milli, 0u);
+        EXPECT_LT(aged->freshness_milli, 1000u);
+
+        // Crossing back and forth leaves different wear and opposite headings at the seam.
+        const Vec3 west{kBorderX - 0.5f, 2.125f, -2.25f};
+        const Vec3 east{kBorderX, 2.375f, -2.625f};
+        for (const auto& position : std::to_array<Vec3>({west, east, west, east, west, east})) {
+            const std::pair<std::uint64_t, Vec3> mover{1, position};
+            game.ObserveSimulatedTraces({&mover, 1});
+        }
+        ASSERT_TRUE(game.RecordTraceBurn(east, 7));
+        ASSERT_TRUE(game.RecordTraceSpill({6.5f, 2.25f, -2.5f}, heading));
+        ASSERT_EQ(field.cell_count(), 5u);
+        const auto* left = field.find_cell({kBorder - 1, -3});
+        const auto* right = field.find_cell({kBorder, -3});
+        ASSERT_NE(left, nullptr);
+        ASSERT_NE(right, nullptr);
+        EXPECT_EQ(left->flags, 2u);
+        EXPECT_EQ(right->flags, 3u | SimulatedTraceField::kScorchBit);
+        EXPECT_GT(right->burn_expiry_tick, game.GetSimulationTickCount());
+        EXPECT_EQ(right->dir_x_milli, 800);
+        EXPECT_EQ(right->dir_z_milli, -600);
+    }
+
+    static bool Step(GameSession& game, std::uint64_t tick) {
+        if (game.TickSimulation(game.GetSimulationClock().fixed_dt()) != 1 ||
+            game.GetRegionSchedulerFault() || game.GetSimulationTickCount() != tick) {
+            return false;
+        }
+        // A new step after the old print fades must extend the saved wear.
+        if (tick == kFade + 1) {
+            return game.RecordTraceStep({kBorderX, 2.375f, -2.625f}, {-4.0f, 0.0f, 3.0f});
+        }
+        return true;
+    }
+
+    void ReloadAndJoin(bool populated) {
+        auto original = Fresh();
+        ASSERT_TRUE(original->CreateWorld("Tracks", "4242", "default"));
+        original->SetReplicatedSimulationAnchors({});
+        if (populated) {
+            ASSERT_NO_FATAL_FAILURE(WearPath(*original));
+        }
+        const auto saved = CaptureTraceFrame(*original);
+        ASSERT_EQ(saved.field.empty(), !populated);
+        const auto id = original->GetMetadata().worldId;
+        ASSERT_TRUE(original->SaveWorld());
+        const auto member = original->GetWorldSaveDir() / P::kTraceFieldStatePath;
+        ASSERT_EQ(fs::exists(member), populated);
+        if (populated) {
+            EXPECT_EQ(ReadClockTestFile(member), P::SerializeTraceField(saved.field));
+        }
+
+        // Keep an uninterrupted reference for every tick, then close the writer before open.
+        std::vector<TraceFrame> continuation;
+        for (std::uint64_t offset = 1; offset <= kTicksUntilFade + 4; ++offset) {
+            ASSERT_TRUE(Step(*original, saved.tick + offset));
+            continuation.push_back(CaptureTraceFrame(*original));
+            const auto& field = original->GetTraceField();
+            if (populated) {
+                EXPECT_EQ(field.find_cell(kFadingCell) != nullptr, saved.tick + offset < kFade);
+            } else {
+                EXPECT_TRUE(field.empty());
+            }
+        }
+        if (populated) {
+            const auto* path = original->GetTraceField().find_cell({kBorder, -3});
+            ASSERT_NE(path, nullptr);
+            EXPECT_EQ(path->flags & SimulatedTraceField::kPathWearMask,
+                      SimulatedTraceField::kMaxPathWear);
+        }
+        original.reset();
+
+        auto host = Fresh();
+        ASSERT_TRUE(host->LoadWorld(id)) << host->GetWorldOpenError();
+        host->SetReplicatedSimulationAnchors({});
+        ASSERT_NO_FATAL_FAILURE(ExpectTraceFrame(saved, CaptureTraceFrame(*host)));
+        ASSERT_NO_FATAL_FAILURE(Join(*host, saved, continuation));
+    }
+
+    void
+    Join(GameSession& host, const TraceFrame& saved, const std::vector<TraceFrame>& continuation) {
+        // Serve the reopened boundary even as the host advances during the handshake.
+        W::RuntimeCheckpointReport report;
+        const auto frozen = W::RuntimeCheckpoint::Capture(host, report);
+        ASSERT_TRUE(frozen) << report.error;
+        auto bytes = std::make_shared<std::string>();
+        ASSERT_TRUE(frozen->Encode(*bytes, report)) << report.error;
+        ASSERT_EQ(report.authority_hash, saved.composite);
+        N::SessionJoinHostConfig config;
+        config.fingerprint = W::RuntimeCheckpoint::Fingerprint(host);
+        config.completed_tick = saved.tick;
+        // No avatar is needed. Both worlds apply the same ground stamps at fixed ticks.
+        N::SessionJoinHost server(config,
+                                  {.checkpoint =
+                                       [&](N::JoinCheckpoint& out) {
+                                           out = {saved.tick, bytes};
+                                           return N::JoinWork::Ready;
+                                       },
+                                   .spawn =
+                                       [](std::uint64_t, std::vector<std::uint8_t>&) {
+                                           return true;
+                                       }});
+        auto [outbound, inbound] = N::MakeLoopbackPair();
+        ASSERT_TRUE(server.AddConnection(std::move(outbound)));
+        auto candidate = Fresh();
+        ASSERT_TRUE(candidate->CreateTransientWorld("Tracks", "4242", "default"));
+        ASSERT_TRUE(candidate->GetTraceField().empty());
+        N::SessionJoinClientConfig guest_config;
+        guest_config.fingerprint = W::RuntimeCheckpoint::Fingerprint(*candidate);
+        std::unique_ptr<W::RestoredCheckpointWorld> guest;
+        auto next = continuation.begin();
+        const auto restore = [&](std::uint64_t tick, const std::string& received) {
+            guest =
+                W::RuntimeCheckpoint::Restore(received, std::move(candidate), root.path(), report);
+            if (!guest || tick != saved.tick) {
+                return N::JoinWork::Failed;
+            }
+            ExpectTraceFrame(saved, CaptureTraceFrame(guest->session()));
+            return N::JoinWork::Ready;
+        };
+        const auto apply = [&](const N::SessionTickRecord& record,
+                               bool verify,
+                               std::optional<std::uint64_t>& hash) {
+            if (!guest || next == continuation.end() || record.tick != next->tick ||
+                !Step(guest->session(), record.tick)) {
+                return false;
+            }
+            const auto actual = CaptureTraceFrame(guest->session());
+            ExpectTraceFrame(*next, actual);
+            ++next;
+            if (verify) {
+                hash = actual.digest;
+            }
+            return true;
+        };
+        N::SessionJoinClient client(
+            std::move(inbound), guest_config, {.restore = restore, .apply = apply});
+
+        // A replication-only observer receives the same cells by delta, including removals.
+        auto [sender, receiver] = N::MakeLoopbackPair();
+        N::ReplicationServer publisher;
+        publisher.AddClient(1, sender.get());
+        N::ReplicationClient observer(1, receiver.get());
+        const auto replicate = [&] {
+            const auto& field = host.GetTraceField();
+            const auto tick = host.GetSimulationTickCount();
+            const bool changed = observer.trace_mirror().cells() != field.cells();
+            EXPECT_EQ(publisher.BroadcastTraceDeltas(tick, field), changed ? 1u : 0u);
+            observer.PumpInbound();
+            publisher.PumpInbound();
+            EXPECT_EQ(observer.trace_mirror().cells(), field.cells());
+            EXPECT_EQ(publisher.BroadcastTraceDeltas(tick, field), 0u);
+        };
+        replicate();
+        client.Poll();
+        for (const auto& frame : continuation) {
+            // The guest must see the fade and the next step while playing live.
+            if (frame.tick == saved.tick + kTicksUntilFade) {
+                ASSERT_EQ(client.phase(), N::SessionJoinPhase::Active);
+                ASSERT_EQ(client.completed_tick(), host.GetSimulationTickCount());
+            }
+            server.Poll();
+            ASSERT_EQ(server.BeginTick().tick, frame.tick);
+            ASSERT_TRUE(Step(host, frame.tick));
+            const auto actual = CaptureTraceFrame(host);
+            ExpectTraceFrame(frame, actual);
+            server.EndTick(actual.digest);
+            client.Poll();
+            ASSERT_NE(client.phase(), N::SessionJoinPhase::Failed)
+                << report.error << N::DescribeSessionJoinRefusal(client.refusal());
+            replicate();
+        }
+        EXPECT_EQ(client.phase(), N::SessionJoinPhase::Active);
+        EXPECT_EQ(client.completed_tick(), host.GetSimulationTickCount());
+        EXPECT_EQ(next, continuation.end());
+    }
+};
+
+TEST_F(TraceWorldTest, BorderPathAndFadingTracksSurviveReloadAndJoin) {
+    ReloadAndJoin(true);
+}
+
+TEST_F(TraceWorldTest, EmptyWorldStaysEmptyThroughReloadAndJoin) {
+    ReloadAndJoin(false);
+}
+
+TEST_F(TraceWorldTest, DroppedHeadingChangesStateAndHashes) {
+    auto original = Fresh();
+    ASSERT_TRUE(original->CreateWorld("Tracks", "4242", "default"));
+    ASSERT_NO_FATAL_FAILURE(WearPath(*original));
+    const auto saved = CaptureTraceFrame(*original);
+    ASSERT_TRUE(original->SaveWorld());
+    const auto id = original->GetMetadata().worldId;
+    const auto save = original->GetWorldSaveDir();
+    original.reset();
+
+    // Model a writer that silently defaulted one field. Both checksums must be valid
+    // so that the same comparison used for the good save has to detect the loss.
+    SimulatedTraceField altered;
+    std::string error;
+    const auto bytes = ReadClockTestFile(save / P::kTraceFieldStatePath);
+    ASSERT_TRUE(P::DecodeTraceField(bytes, altered, error)) << error;
+    ASSERT_NO_FATAL_FAILURE(ExpectTraceRecords(saved.field, altered));
+    const TraceCellKey key{kBorder, -3};
+    const auto* stored = altered.find_cell(key);
+    ASSERT_NE(stored, nullptr);
+    auto record = *stored;
+    ASSERT_NE(record.dir_z_milli, 0);
+    record.dir_z_milli = 0;
+    ASSERT_TRUE(altered.upsert_cell(key, record));
+    ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(
+        save, P::kTraceFieldStatePath, P::SerializeTraceField(altered)));
+    ASSERT_TRUE(P::WorldSaveService::validate_save(save));
+
+    auto reloaded = Fresh();
+    ASSERT_TRUE(reloaded->LoadWorld(id)) << reloaded->GetWorldOpenError();
+    reloaded->SetReplicatedSimulationAnchors({});
+    const auto changed = CaptureTraceFrame(*reloaded);
+    ASSERT_EQ(changed.tick, saved.tick);
+    ExpectTraceRecords(altered, changed.field);
+    EXPECT_NONFATAL_FAILURE(ExpectTraceRecords(saved.field, changed.field), "dir_z_milli");
+    EXPECT_NE(changed.composite, saved.composite);
+    EXPECT_NE(changed.digest, saved.digest);
+}
+
 TEST(SimulatedTraceFieldTest, ReplicationSyncsLiveClientsLateJoinersAndHandlesLossAndStaleFrames) {
     SimulatedTraceField server_field;
     N::ReplicationServer server;
@@ -622,6 +954,173 @@ TEST(SimulatedTraceFieldTest, RenderMirrorReflectsSimulatedFieldAndPreservesRend
     EXPECT_EQ(events.mirror.sample({30.5f, 2.0f, 30.5f}), 1u);
 }
 
+TEST(SimulatedTraceFieldTest, OldRoadsStayUnderSharedTracks) {
+    SimulatedTraceField sim;
+    Luminumbra::Client::TraceEvents events;
+    const auto roads = nlohmann::json::parse(R"({"old_roads":[[4.5,2,5.5],[9.5,2,5.5]]})");
+    events.seed(roads);
+    events.bind_simulated(&sim);
+    std::uint64_t tick = 0;
+    const auto expect = [&](unsigned first, unsigned second) {
+        events.mirror.publish(++tick);
+        EXPECT_EQ(events.mirror.sample({4.5f, 2.0f, 5.5f}), first);
+        EXPECT_EQ(events.mirror.sample({9.5f, 2.0f, 5.5f}), second);
+    };
+    expect(4, 4);
+    // Steps on a road leave it a road; blood shows on it and fades to the road again.
+    ASSERT_TRUE(sim.stamp_step({4.5f, 2.0f, 5.5f}, {1.0f, 0.0f, 0.0f}, 1));
+    ASSERT_TRUE(sim.stamp_spill({9.5f, 2.0f, 5.5f}, 1));
+    expect(4, 4 | TraceFieldRenderMirror::spill);
+    tick = SimulatedTraceField::kDefaultTrackMaxAgeTicks + SimulatedTraceField::kFadeStepTicks;
+    (void)sim.advance(tick);
+    ASSERT_TRUE(sim.empty());
+    expect(4, 4);
+
+    // A track far away shares the pixel of the first road, and gives it back.
+    ASSERT_TRUE(sim.stamp_step({516.5f, 2.0f, 5.5f}, {1.0f, 0.0f, 0.0f}, tick));
+    expect(0, 4);
+    EXPECT_EQ(events.mirror.sample({516.5f, 2.0f, 5.5f}), 1u);
+    ASSERT_TRUE(sim.erase_cell({516, 5}));
+    expect(4, 4);
+    // A reload replaces the whole field.
+    ASSERT_TRUE(sim.stamp_step({20.5f, 2.0f, 5.5f}, {1.0f, 0.0f, 0.0f}, tick));
+    events.mirror.publish(++tick);
+    sim.clear();
+    expect(4, 4);
+    EXPECT_EQ(events.mirror.sample({20.5f, 2.0f, 5.5f}), 0u);
+    events.bind_simulated(nullptr);
+    expect(4, 4);
+
+    // World entry may bind first.
+    Luminumbra::Client::TraceEvents late;
+    late.bind_simulated(&sim);
+    late.mirror.publish(1);
+    late.seed(roads);
+    late.mirror.publish(2);
+    EXPECT_EQ(late.mirror.sample({4.5f, 2.0f, 5.5f}), 4u);
+    EXPECT_TRUE(sim.empty()) << "roads stay out of the simulation";
+}
+
+// Tracks as a played session leaves them: many cells, worn at different times.
+TEST(SimulatedTraceFieldTest, SharedTracksReloadWithTheirCellsAgesAndOrder) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    ConfigureSession(session, root, jobs, false);
+    ASSERT_TRUE(session.CreateWorld("Shared tracks", "4242", "default"));
+    session.SetSimulatedTracesEnabled(true);
+    auto& field = session.GetTraceField();
+    // From the newest to the oldest, so the order of the cells is not the order of their ages.
+    for (std::uint64_t i = 0; i < 40; ++i) {
+        const float x = static_cast<float>(i % 8) - 3.5f, z = static_cast<float>(i / 8) - 1.5f;
+        const auto actor = i % 3 == 0 ? TraceActorKind::Creature : TraceActorKind::Player;
+        ASSERT_TRUE(field.stamp_step({x, 2.0f, z}, {0.6f, 0.0f, 0.8f}, 4'000 - 100 * i, actor));
+    }
+    ASSERT_TRUE(field.stamp_burn({30.5f, 2.0f, 0.5f}, 500, 70));
+    ASSERT_TRUE(field.seed_road({31.5f, 2.0f, 0.5f}, 3));
+
+    const fs::path save = root.path() / "shared-tracks";
+    ASSERT_TRUE(session.SaveWorldStateTo(save, nullptr, true));
+    GameSession reloaded;
+    ConfigureSession(reloaded, root, jobs, false);
+    ASSERT_TRUE(reloaded.CreateWorld("Shared tracks reload", "4242", "default"));
+    ASSERT_TRUE(reloaded.LoadWorldStateFrom(save)) << reloaded.GetWorldOpenError();
+    auto& loaded = reloaded.GetTraceField();
+
+    ASSERT_EQ(loaded.cell_count(), 42u);
+    auto want = field.cells().begin();
+    for (const auto& [key, cell] : loaded.cells()) {
+        EXPECT_EQ(key, want->first);
+        EXPECT_EQ(cell.last_stamp_tick, want->second.last_stamp_tick);
+        EXPECT_EQ(cell.burn_expiry_tick, want->second.burn_expiry_tick);
+        EXPECT_TRUE(cell.same_state(want->second));
+        ++want;
+    }
+    EXPECT_EQ(loaded.query_tracks_in_radius({0.5f, 2.0f, 0.5f}, 16, 5'000),
+              field.query_tracks_in_radius({0.5f, 2.0f, 0.5f}, 16, 5'000));
+    EXPECT_EQ(CompositeHash(reloaded), CompositeHash(session));
+
+    // The copy keeps fading in step with the original.
+    for (std::uint64_t tick = 500; tick <= 23'000; tick += 50) {
+        EXPECT_EQ(loaded.advance(tick), field.advance(tick));
+        ASSERT_TRUE(loaded.equivalent_state(field)) << tick;
+    }
+    EXPECT_EQ(loaded.cell_count(), 1u) << "only the road is left";
+}
+
+TEST(SimulatedTraceFieldTest, AFullFieldReloadsAndForgetsTheSameTracks) {
+    SimulatedTraceField field;
+    const auto at = [](std::size_t i) {
+        return Vec3{static_cast<float>(i % 256) + 0.5f, 2.0f, static_cast<float>(i / 256) + 0.5f};
+    };
+    constexpr std::uint64_t kFull = SimulatedTraceField::kMaxCells;
+    for (std::uint64_t i = 0; i < kFull; ++i)
+        ASSERT_TRUE(field.stamp_step(at(i), {1.0f, 0.0f, 0.0f}, kFull - i));
+    const auto bytes = P::SerializeTraceField(field);
+    SimulatedTraceField loaded;
+    std::string error;
+    ASSERT_TRUE(P::DecodeTraceField(bytes, loaded, error)) << error;
+    ASSERT_EQ(loaded.cell_count(), kFull);
+    for (auto* each : {&field, &loaded})
+        ASSERT_TRUE(each->stamp_step(at(kFull), {1.0f, 0.0f, 0.0f}, kFull + 1));
+    EXPECT_LT(loaded.cell_count(), kFull);
+    EXPECT_TRUE(loaded.equivalent_state(field));
+
+    // One cell too many, with a valid length and checksum: 34 bytes per cell after 10 of header.
+    std::string over = bytes;
+    std::string extra = bytes.substr(bytes.size() - 8 - 34, 34);
+    extra[0] = 0; // x 255 becomes 256, which keeps the keys sorted
+    extra[1] = 1;
+    over.insert(over.size() - 8, extra);
+    for (unsigned i = 0; i < 4; ++i)
+        over[6 + i] = static_cast<char>(((kFull + 1) >> (8u * i)) & 0xffu);
+    over = RecomputeTraceChecksum(over);
+    const auto before = P::SerializeTraceField(loaded);
+    EXPECT_FALSE(P::DecodeTraceField(over, loaded, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(P::SerializeTraceField(loaded), before) << "a refused file changes nothing";
+}
+
+// Damage in the middle of the file, and a file cut short, both keep the world shut.
+TEST(SimulatedTraceFieldTest, ASessionRefusesDamagedAndOverfullTracks) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    ConfigureSession(session, root, jobs, false);
+    ASSERT_TRUE(session.CreateWorld("Damaged tracks", "4242", "default"));
+    ASSERT_TRUE(session.RecordTraceStep({5.5f, 2.0f, 6.5f}, {1.0f, 0.0f, 0.0f}));
+    ASSERT_TRUE(session.RecordTraceStep({6.5f, 2.0f, 6.5f}, {1.0f, 0.0f, 0.0f}));
+    const fs::path save = root.path() / "good";
+    ASSERT_TRUE(session.SaveWorldStateTo(save, nullptr, true));
+    const std::string good = ReadClockTestFile(save / P::kTraceFieldStatePath);
+    ASSERT_GT(good.size(), 60u);
+    const auto hash = CompositeHash(session);
+
+    std::string flipped = good;
+    flipped[30] = static_cast<char>(flipped[30] ^ 0x10);
+    std::string overfull = good;
+    overfull[8] = 2; // the count says 131,074 cells
+    const std::array<std::pair<const char*, std::string>, 3> bad{
+        {{"flipped", flipped},
+         {"short", good.substr(0, good.size() / 2)},
+         {"overfull", RecomputeTraceChecksum(overfull)}}};
+    for (const auto& [name, bytes] : bad) {
+        SCOPED_TRACE(name);
+        const fs::path copy = root.path() / name;
+        fs::copy(save, copy, fs::copy_options::recursive);
+        {
+            std::ofstream out(copy / P::kTraceFieldStatePath, std::ios::binary | std::ios::trunc);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            ASSERT_TRUE(out.good());
+        }
+        EXPECT_FALSE(P::WorldSaveService::validate_save(copy));
+        EXPECT_FALSE(session.LoadWorldStateFrom(copy));
+        EXPECT_EQ(CompositeHash(session), hash);
+    }
+}
+
 TEST(SimulatedTraceFieldTest, SessionObserverRecordsMoversFiresAndCaughtCreatures) {
     using namespace Luminumbra::Components;
     const HeadlessRoot root;
@@ -695,6 +1194,103 @@ TEST(SimulatedTraceFieldTest, StandaloneMemberIoRefusesNonRegularAndInvalidPaylo
     EXPECT_FALSE(P::ReadTraceFieldMember(save_dir, loaded, error));
     EXPECT_FALSE(error.empty());
     EXPECT_EQ(loaded, "untouched");
+}
+
+TEST(SimulatedTraceFieldTest, TracksFadeOnTimeAndRoadsStay) {
+    SimulatedTraceField field;
+    ASSERT_TRUE(field.seed_road({0.5f, 2.0f, 0.5f}, 0));
+    ASSERT_TRUE(field.stamp_step({0.5f, 2.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, 0));
+    ASSERT_TRUE(field.stamp_step({5.5f, 2.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, 0));
+    ASSERT_TRUE(field.stamp_spill({6.5f, 2.0f, 0.5f}, 0));
+    constexpr auto kGone = SimulatedTraceField::kDefaultTrackMaxAgeTicks;
+    EXPECT_EQ(field.advance(kGone - 1), 0u);
+    EXPECT_EQ(field.cell_count(), 3u);
+    (void)field.advance(kGone);
+    ASSERT_EQ(field.cell_count(), 1u);
+    EXPECT_EQ(field.cells().begin()->second.actor, TraceActorKind::Road);
+}
+
+// A copy that joins late or was reloaded holds the same cells but not the same past.
+TEST(SimulatedTraceFieldTest, FadingDependsOnTheCellsAndNotOnTheirHistory) {
+    SimulatedTraceField lived;
+    for (std::uint64_t tick = 0; tick < 2'000; tick += 100) {
+        const float x = static_cast<float>(tick / 100) + 0.5f;
+        ASSERT_TRUE(lived.stamp_step({x, 2.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, tick));
+        lived.advance(tick);
+    }
+    SimulatedTraceField joined;
+    for (const auto& [key, cell] : lived.cells())
+        ASSERT_TRUE(joined.upsert_cell(key, cell));
+    ASSERT_TRUE(joined.equivalent_state(lived));
+    for (std::uint64_t tick = 17'000; tick <= 21'000; ++tick) {
+        lived.advance(tick);
+        joined.advance(tick);
+        ASSERT_TRUE(joined.equivalent_state(lived)) << tick;
+    }
+    EXPECT_TRUE(lived.empty());
+}
+
+TEST(SimulatedTraceFieldTest, AFullFieldForgetsItsOldestTracksAndKeepsRecording) {
+    SimulatedTraceField field;
+    const auto at = [](std::size_t i) {
+        return Vec3{static_cast<float>(i % 256) + 0.5f, 2.0f, static_cast<float>(i / 256) + 0.5f};
+    };
+    for (std::size_t i = 0; i < SimulatedTraceField::kMaxCells; ++i)
+        ASSERT_TRUE(field.stamp_step(at(i), {1.0f, 0.0f, 0.0f}, i));
+    ASSERT_EQ(field.cell_count(), SimulatedTraceField::kMaxCells);
+    const std::uint64_t now = SimulatedTraceField::kMaxCells;
+    ASSERT_TRUE(field.stamp_step(at(now), {1.0f, 0.0f, 0.0f}, now));
+    EXPECT_LE(field.cell_count(), SimulatedTraceField::kMaxCells);
+    EXPECT_TRUE(field.query_track(at(now), now).has_value());
+    EXPECT_EQ(field.find_cell({0, 0}), nullptr) << "the oldest track makes room";
+    EXPECT_TRUE(field.query_track(at(now - 1), now).has_value());
+    EXPECT_LT(P::SerializeTraceField(field).size(), std::size_t{3} << 20U);
+}
+
+TEST(SimulatedTraceFieldTest, ReadersLearnWhatChangedSinceTheyLooked) {
+    SimulatedTraceField field;
+    ASSERT_TRUE(field.stamp_step({0.5f, 2.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, 1));
+    const auto seen = field.generation();
+    auto changes = field.changes_since(seen);
+    if (!changes)
+        FAIL() << "the changes are gone";
+    EXPECT_TRUE(changes->empty());
+    ASSERT_TRUE(field.stamp_step({9.5f, 2.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, 2));
+    changes = field.changes_since(seen);
+    if (!changes)
+        FAIL() << "the changes are gone";
+    ASSERT_FALSE(changes->empty());
+    EXPECT_EQ(changes->back().x, 9);
+    EXPECT_FALSE(field.changes_since(field.generation() + 1).has_value());
+}
+
+TEST(SimulatedTraceFieldTest, WalkingAnimalsLeaveTracksAndRestingOnesDoNot) {
+    using namespace Luminumbra::Components;
+    entt::registry registry;
+    const auto animal = [&](const Vec3& at, float wish) {
+        const auto entity = registry.create();
+        registry.emplace<TransformComponent>(entity).position = at;
+        registry.emplace<CreatureComponent>(entity).wish_x = wish;
+        return entity;
+    };
+    const auto walker = animal({0.5f, 2.0f, 0.5f}, 1.0f);
+    animal({20.5f, 2.0f, 0.5f}, 0.0f);
+    const auto caught = animal({30.5f, 2.0f, 0.5f}, 1.0f);
+    registry.get<CreatureComponent>(caught).eaten = true;
+
+    const luminumbra::body::BodyRegistry nobody;
+    SimulatedTraceField field;
+    W::TraceWalkers::Record(field, nobody, registry, 10);
+    ASSERT_EQ(field.cell_count(), 1u);
+    const auto& cell = field.cells().begin()->second;
+    EXPECT_EQ(cell.actor, TraceActorKind::Creature);
+    EXPECT_EQ(cell.dir_x_milli, 1000);
+    const auto generation = field.generation();
+    W::TraceWalkers::Record(field, nobody, registry, 11);
+    EXPECT_EQ(field.generation(), generation) << "still the same step";
+    registry.get<TransformComponent>(walker).position.x = 1.5f;
+    W::TraceWalkers::Record(field, nobody, registry, 12);
+    EXPECT_EQ(field.cell_count(), 2u);
 }
 
 } // namespace

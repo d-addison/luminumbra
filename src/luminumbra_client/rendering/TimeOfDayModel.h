@@ -80,8 +80,6 @@ inline SeasonState ComputeSeason(const world::WorldClock& clock) {
 //
 // TRIG NOTE (byte-fragile — preserved verbatim from the inline code): the sun DIRECTION uses
 // UNQUALIFIED sin/cos (global::sin/::cos from <cmath>) exactly as update_time_of_day did --
-// NOT std::sin -- whereas the moon direction (ComputeMoonGeometry) uses std::sin/std::cos. This
-// per-site choice is intentional and load-bearing; unifying it would silently move the sun path.
 // (This header has no using-directives, so unqualified sin/cos here resolves to the same global
 // sin overload the pipeline TU used -> the extraction is bit-for-bit identical.)
 struct SunGeometry {
@@ -132,26 +130,16 @@ inline glm::vec3 SeasonPaletteTint(float seasonWave) {
     return tint;
 }
 
-// MOON GEOMETRY: the moon orbits OPPOSITE the sun. lightDir is the moon's TOWARD-LIGHT vector in
-// the same convention the lighting pass uses for the sun; it is overhead (0,-1,tiltZ) at midnight
-// (sun angle PI) -- exactly when the sun is below the horizon -- so it can re-key the shadow
-// cascade onto the moon at night. direction (= -sunDirection) is the moon TRAVEL dir for the disc.
-//
-// TRIG NOTE: the moon uses std::sin/std::cos (the FLOAT overload), distinct from the sun's
-// unqualified::sin (see ComputeSunGeometry) -- preserved verbatim from the inline code.
+// Both passes consume light travel. Only the sky converts it to a sightline.
 struct MoonGeometry {
-    glm::vec3 direction; // -sunDirection (moon travel dir, for placing the disc)
-    glm::vec3 lightDir;  // toward-moon-light dir; overhead at midnight
-    float upFactor;      // dot(lightDir,(0,-1,0)): >0 when the moon is up
+    glm::vec3 direction;
+    glm::vec3 lightDir;
+    float upFactor;
 };
 
-inline MoonGeometry
-ComputeMoonGeometry(float sunAngleRad, float sunTiltZ, const glm::vec3& sunDirection) {
-    MoonGeometry m;
-    m.direction = -sunDirection;
-    m.lightDir = glm::normalize(glm::vec3(-std::sin(sunAngleRad), std::cos(sunAngleRad), sunTiltZ));
-    m.upFactor = glm::dot(m.lightDir, glm::vec3(0.0f, -1.0f, 0.0f));
-    return m;
+inline MoonGeometry ComputeMoonGeometry(const glm::vec3& sunDirection) {
+    const glm::vec3 travel = -sunDirection;
+    return {travel, travel, -travel.y};
 }
 
 // Starlight floor: a new moon is dark but never pitch-zero (a deep new-moon night wants a torch).

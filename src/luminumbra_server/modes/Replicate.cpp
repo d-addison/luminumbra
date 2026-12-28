@@ -5,6 +5,7 @@
 
 #include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/net/NetworkSim.h"
+#include "luminumbra_common/simulation/SimulationIdentity.h"
 
 namespace fs = std::filesystem;
 
@@ -103,7 +104,8 @@ int RunReplicate(const ServerCliOptions& options) {
     }
     if (!runner.AttachClient(/*client_id=*/1, &host_gate))
         return 1;
-    Luminumbra::Net::ReplicationClient client(/*player_id=*/1, &join_gate);
+    Luminumbra::Net::ReplicationClient client(
+        /*player_id=*/1, &join_gate, runner.Session()->ItemContainerTraits());
     client.EnableBody();
     client.PumpInbound(); // the reliable control setup
     Luminumbra::Server::ServerMovementSender movement;
@@ -141,7 +143,7 @@ int RunReplicate(const ServerCliOptions& options) {
         const float wx = npc_origin.x + 2.0f;
         const float wz = npc_origin.z + 14.0f; // ahead of the NPC line
         const float wy = world_sys ? world_sys->GetTerrainHeightAt(wx, wz) : npc_origin.y;
-        water_opportunity = registry.create();
+        water_opportunity = Luminumbra::simulation::CreateSimulationParticipant(registry);
         auto& otf = registry.emplace<Luminumbra::Components::TransformComponent>(water_opportunity);
         otf.position = Luminumbra::Vec3(wx, wy, wz);
         auto& opp =
@@ -165,7 +167,7 @@ int RunReplicate(const ServerCliOptions& options) {
         const float bx = npc_origin.x + 6.0f + static_cast<float>(i) * 2.0f;
         const float bz = npc_origin.z - 4.0f;
         const float by = (world_sys ? world_sys->GetTerrainHeightAt(bx, bz) : npc_origin.y) + 1.5f;
-        auto e = registry.create();
+        auto e = Luminumbra::simulation::CreateSimulationParticipant(registry);
         auto& tf = registry.emplace<Luminumbra::Components::TransformComponent>(e);
         tf.position = Luminumbra::Vec3(bx, by, bz);
         auto& rep = registry.emplace<Luminumbra::Components::ReplicatedComponent>(e);
@@ -278,7 +280,8 @@ int RunReplicate(const ServerCliOptions& options) {
         if (arrow_active && physics && registry.valid(arrow_entity)) {
             // Jolt stepped the body in RunFixedTicks above; mirror its position.
             const Luminumbra::Vec3 apos = physics->get_body_position(arrow_body);
-            registry.get<Luminumbra::Components::TransformComponent>(arrow_entity).position = apos;
+            registry.patch<Luminumbra::Components::TransformComponent>(
+                arrow_entity, [&](auto& transform) { transform.position = apos; });
             // Despawn when the body comes to REST on the terrain (Jolt slept it), or it
             // fell below the world (no collision under it), or it times out -- whichever
             // first. Reliable removed_id that snapshot either way.
@@ -515,7 +518,7 @@ bool RunReplicate(Luminumbra::Net::NetworkSim& network,
     committed.resync_requested = owner->ledger.resync_requested();
     if (!server.CommitBodyTick(id, std::move(committed)))
         return false;
-    owner->ledger = body::IntentLedger(owner->ledger.state());
+    owner->ledger = body::IntentLedger(owner->ledger.state(), owner->ledger.verb_support());
     group = std::move(scratch);
     if (server.SendBodyState(id, bytes, tick) != net::ReplicationServer::BodySend::Sent ||
         server.BroadcastBodySnapshots(tick, visible, 48000).sent == 0)

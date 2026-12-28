@@ -16,6 +16,10 @@
 #include "app/FrameAudioState.h"
 #include "app/GaitRig.h"
 #include "app/PlaceMotes.h"
+#include "app/PlaceNotice.h"
+#include "app/ProfileFlyGround.h"
+#include "app/PropDraws.h"
+#include "app/VisitedAnimals.h"
 #include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
 #include "app/WorldKits.h"
@@ -25,13 +29,14 @@
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "player/FreeCamera.h"
+#include "rendering/DrawPreparationStats.h"
 #include "rendering/EffectAnchors.h"
 #include "rendering/EffectHost.h"
+#include "rendering/FoliageSurface.h"
 #include "rendering/LightningBolt.h"
 #include "rendering/LiveStrikeTracker.h"
 #include "rendering/ScentFieldRenderMirror.h"
 #include "rendering/SnowCoverModel.h"
-#include "rendering/passes/FoliagePass.h"
 
 #include <glm/glm.hpp>
 
@@ -48,12 +53,16 @@ namespace Luminumbra::Rendering {
 class CaptureVerdict;
 }
 
+namespace Luminumbra::Client::Input {
+class GamepadInput;
+}
+
 namespace Luminumbra::Client::App {
 
 using Rendering::CaptureFeaturePolicy;
 using Rendering::CaptureGameplayFeatures;
 
-struct HudGameState; // app/FarmSpeciesCache.h
+struct HudGameState; // app/HudGameState.h
 
 struct TimelapseDrainState {
     bool init = false;
@@ -88,7 +97,18 @@ struct HudState {
     // rebindCaptureAction >= 0 the next key press is captured as that action's
     // binding.
     bool paused = false; //  in-game pause overlay active
+    // The container whose screen is shown, or 0. The world goes on behind it. The largest
+    // number is the player's own pack without a container (ContainerScreen::kPackOnly).
+    std::uint32_t containerOpen = 0;
     int rebindCaptureAction = -1;
+    // The capture waits for a controller button instead of a key or mouse button.
+    bool rebindCapturePad = false;
+    int rebindPadModifier = -1; // bumper for a chord, or Back for capture commands
+    // A controller binding changed without the controller; the next poll applies it.
+    bool padBindingsChanged = false;
+    // The controller for tool and button names, and whether it was used last.
+    const Input::GamepadInput* pad = nullptr;
+    bool padLast = false;
     std::string rebindStatus; // why the last rebind was refused; empty otherwise
 };
 
@@ -136,8 +156,11 @@ struct CaptureModes {
     float timelapse_daystep =
         0.0f; // time-of-day advance per frame [0,1] (shade/sky drift); 0 = leave
     int timelapse_captured = 0;
-    int timelapse_settle = 0;   // post-readiness settle frames rendered so far
-    bool timelapse_dig = false; // progressively carve a trench mid-capture (terraform demo)
+    bool timelapse_fixed_clock = false; // presentation time counts settle frames only
+    int timelapse_settle = 0;           // post-readiness settle frames rendered so far
+    std::string timelapse_falling;      // "rain" or "snow" that falls in fixed steps
+    int timelapse_fallen = 0;           // the settle frame whose step was taken
+    bool timelapse_dig = false;         // progressively carve a trench mid-capture (terraform demo)
     bool timelapse_drain =
         false; //  money shot: anchor on a real river/lake, breach the bank, drain it
     bool timelapse_rain = false; // finite hydrology — rain fills the land, then drain stays drained
@@ -179,9 +202,8 @@ struct CaptureModes {
     // --effect-heat-shimmer or scene-config "heat_shimmer": warm haze over sunlit
     // ground. Off until the owner approves the look.
     bool heat_shimmer = false;
-    // --effect-place-motes or scene-config "place_motes": glow motes at lit
-    // landmarks and pollen, dust or frost by biome. Off until the owner approves
-    // the look.
+    // --effect-place-motes or scene-config "place_motes" enables landmark, cave,
+    // wildlife and biome particles. Off until the owner approves the look.
     bool place_motes = false;
     // --profile-fly <seconds> drives the player FORWARD at a constant noclip
     // speed in NORMAL-PLAY mode (no scenario, no gate-mode). 0 = off.
@@ -321,9 +343,10 @@ struct ProfileFlyState {
     double start = 0.0;
     // Measurement window: the first driven frame through the frame that closes the window.
     // Slow frames inside it are logged without the general slow-frame cap.
-    bool completed = false;        // elapsed passed the requested duration
-    double elapsed = 0.0;          // seconds since start at the last driven frame
-    std::uint64_t frames = 0;      // frames attributed inside the window
+    bool completed = false;   // elapsed passed the requested duration
+    double elapsed = 0.0;     // seconds since start at the last driven frame
+    std::uint64_t frames = 0; // frames attributed inside the window
+    ProfileFlyPath path;
     std::uint64_t slow_frames = 0; // SLOWFRAME records logged inside the window
 };
 
@@ -336,6 +359,9 @@ struct WorldDressingState {
     // Animals come from the session's founder list instead of the ambient ring.
     bool regionalWildlife = false;
     std::size_t wildlifeCursor = 0;
+    // The world is a visited one: its animals are simulated there and drawn from copies.
+    bool visitedWildlife = false;
+    VisitedAnimals visited;
     std::vector<WildlifeContact> wildlifeContacts;   // feet that landed in the last frame
     std::vector<WildlifeFootfall> wildlifeFootfalls; // the audible ones, ready to play
     bool dispatched = false;
@@ -349,28 +375,41 @@ struct LiveWeatherState {
     Luminumbra::Rendering::SnowCover::State snow;
 };
 
-struct FoliageScatterEntry {
-    bool accepted = false;
-    Luminumbra::Rendering::FoliagePass::ChunkScatter scatter;
-};
-
-// Live foliage setup and the normal-play per-chunk scatter cache.
 struct FoliageRenderState {
     bool loaded = false;
-    std::vector<Luminumbra::Rendering::FoliagePass::ChunkScatter> cachedScatter;
-    std::uint64_t cachedScatterSig = ~0ull;
-    std::unordered_map<Luminumbra::ChunkID, FoliageScatterEntry> scatterByChunk;
+    Luminumbra::Rendering::FoliageColumnCache columns;
 };
 
 // Edge-trigger bookkeeping for interactive farming and terraforming controls.
 struct InteractionEdgeState {
-    bool farmPlant = false;
+    bool toolKey = false;
+    bool plantKey = false;
+    bool plantButton = false;
+
+    // An older layout can give planting and use the same key. Remember even a refused
+    // key press until release, independently of the mouse and controller.
+    [[nodiscard]] bool PlantPressed(bool key, bool key_busy, bool button) {
+        const bool pressed = (key && !plantKey && !key_busy) || (button && !plantButton);
+        plantKey = key;
+        plantButton = button;
+        return pressed;
+    }
+
     bool farmWater = false;
     bool farmFertilize = false;
     bool farmHarvest = false;
     bool farmCycleSpecies = false;
     bool terraformDig = false;
     bool terraformFill = false;
+    // Loose props everywhere.
+    bool propUse = false;
+    bool foodUse = false;
+    bool containerUse = false;
+    bool putAway = false;
+    bool pack = false;
+    // Only while visiting a world.
+    bool visitThrow = false;
+    bool visitEquip = false;
     float waterProbeRing[5][2] = {
         {0.0f, 0.0f}, {4.0f, 0.0f}, {-4.0f, 0.0f}, {0.0f, 4.0f}, {0.0f, -4.0f}};
 };
@@ -407,6 +446,7 @@ struct RenderBenchmarkState {
     double power = 0.0;
     double clock = 0.0;
     double cpuPrepare = 0.0;
+    Rendering::DrawPreparationStats drawPreparation{};
     double cpuShadow = 0.0;
     double cpuGbuffer = 0.0;
     double cpuPost = 0.0;
@@ -442,6 +482,8 @@ struct ClientAppContext {
     // Any system may offer an anchor before UpdateEffectFrame binds the frame's set.
     Luminumbra::Rendering::EffectAnchorSet effectAnchors;
     PlaceMotes placeMotes;
+    PlaceNotice placeNotice;
+    PropDraws propDraws;
     FoliageRenderState foliage;
     Luminumbra::Client::App::WorldKits kits;
     InteractionEdgeState interactions;

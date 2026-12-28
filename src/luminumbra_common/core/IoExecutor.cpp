@@ -58,6 +58,10 @@ bool IoExecutor::is_current_worker() const noexcept {
     return CurrentIoExecutor() == this;
 }
 
+bool IoExecutor::is_worker_thread() noexcept {
+    return CurrentIoExecutor() != nullptr;
+}
+
 bool IoExecutor::dispatch(void (*task)(void*),
                           std::shared_ptr<void> payload,
                           std::string_view operation) {

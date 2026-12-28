@@ -5,7 +5,7 @@ body {
     font-family: Lora; line-height: 125%; color: $ink;
     decorator: radial-gradient(ellipse at 65% 43%, $paper22 8%, $paper66 60%, $paperdf 100%);
 }
-body#main_menu, body#settings, body#world_selection, .pause-overlay, .modal-overlay {
+body#main_menu, body#settings, body#world_selection, body#play_together, .pause-overlay, .modal-overlay {
     display: flex; align-items: center; justify-content: center;
 }
 h1, h2, h3 { font-weight: normal; }
@@ -119,6 +119,7 @@ body#main_menu {
     border-width: 0 0 1px 0; border-color: $rule; border-radius: 0;
     margin-bottom: 4dp; background-color: $paper44;
 }
+#nav button.hidden, .together-row.hidden { display: none; }
 #nav button.primary { background-color: $accent; margin-bottom: 12dp; border: 1dp $highlight; }
 #nav button:hover { background-color: $hover; }
 #nav button.primary:hover { background-color: $highlight; }
@@ -139,6 +140,67 @@ body#main_menu {
 .library { position: relative; width: 720dp; max-width: 90%; padding: 36dp 44dp; }
 .library h1 { margin: 6dp 0 28dp; }
 .list-container { max-height: 41vh; min-height: 150dp; overflow-y: auto; margin-bottom: 20dp; }
+.together-row { display: flex; align-items: center; margin: 6dp 10dp 6dp 0; }
+.together-text { flex: 1; }
+
+/* The chest and the pack. A dragged cell is drawn outside the page, so cells use classes only. */
+/* The places share the width of their panel, so four stand in a row at every window size and
+   interface size. */
+.slot-page { width: 820dp; max-width: 98%; max-height: 98%; overflow-y: auto; }
+.slot-panels { display: flex; justify-content: center; }
+.slot-panel {
+    box-sizing: border-box; flex: 0 1 398dp; margin: 0 6dp; padding: 12dp 10dp 12dp 14dp;
+    background-color: $panel; border: 1dp $rule; border-radius: 6dp;
+}
+.slot-panel.hidden { display: none; }
+.slot-panel.slot-full { border-color: #e88a70; }
+.slot-full .text-secondary { color: #e88a70; }
+.slot-heading { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8dp; }
+.slot-heading h2 { font-size: 1.5rem; color: $ink; }
+.slot-grid { display: flex; flex-wrap: wrap; max-height: 56vh; overflow-y: auto; }
+.slot { position: relative; box-sizing: border-box; width: 25%; height: 84dp; padding: 0 4dp 8dp 0; }
+.slot.hidden { display: none; }
+.slot-cell {
+    display: block; position: relative; box-sizing: border-box; width: 100%; height: 76dp;
+    min-width: 0; padding: 0; line-height: 120%; overflow: hidden; drag: clone; nav: auto;
+}
+.slot-cell.slot-empty { drag: none; }
+.slot-cell.slot-off { opacity: 0.55; }
+.slot-cell.slot-lit { border-color: $accent; background-color: $hover; }
+.slot-cell:drag { opacity: 0.85; border-color: $accent; }
+.slot-picture { position: absolute; left: 50%; margin-left: -20dp; top: 8dp; width: 40dp; height: 40dp; pointer-events: none; }
+.slot-picture.hidden { display: none; }
+.slot-count { position: absolute; right: 6dp; top: 3dp; font-size: 0.8125rem; color: $ink; pointer-events: none; }
+.slot-name {
+    position: absolute; left: 0; bottom: 4dp; width: 100%; font-size: 0.75rem; color: $ink;
+    text-align: center; white-space: nowrap; overflow: hidden; pointer-events: none;
+}
+.slot-eat {
+    position: absolute; left: 3dp; top: 3dp; min-width: 0; min-height: 0; padding: 0 5dp;
+    line-height: 18dp; font-size: 0.75rem;
+}
+.slot-eat.hidden { display: none; }
+.slot-bar { display: flex; align-items: center; margin: 10dp 6dp 0 6dp; }
+.slot-bar .slot { flex: none; width: 88dp; height: 76dp; padding-bottom: 0; }
+.slot-bar button { nav: auto; }
+.slot-hand { flex: 1; }
+#container_take_all { margin-right: 10dp; }
+.slot-notice { margin: 8dp 6dp 0 6dp; text-align: center; }
+/* Drawn shapes for things without a picture yet. */
+.item-berries { image-color: #c04a52; }
+.item-fish { image-color: #86a5ad; }
+.item-seeds { image-color: #d3b36e; }
+.item-greens { image-color: #7fa75c; }
+.item-log { image-color: #a97348; }
+.item-stone { image-color: #a5a297; }
+.item-root { image-color: #c27a3e; }
+#together_status { margin-bottom: 14dp; }
+#together_activity { color: $accent; }
+#play_together h2 { margin: 12dp 0 6dp; }
+#play_together .form-group { display: flex; align-items: center; margin: 6dp 10dp 6dp 0; }
+#play_together .form-group label { width: 120dp; }
+#play_together .form-control { flex: 1; }
+#play_together .form-group button { margin-left: 10dp; }
 .list-item { display: block; text-align: left; width: 100%; padding: 12dp 20dp; margin-bottom: 8dp;
     line-height: 145%; border-color: $rule77; border-left: 3dp $rule; }
 .list-item.selected { background-color: $hover; border-color: $accent; }
@@ -164,8 +226,8 @@ body#main_menu {
 #section_title { text-transform: capitalize; margin-bottom: 16dp; }
 #settings_body { flex: 1; overflow-y: auto; min-height: 0; padding-right: 10dp; }
 #settings_actions { margin-top: 12dp; }
-/* The key binding list is longer than the panel, so the Controls page scrolls on its own. */
-#page_controls { height: 100%; overflow-y: auto; }
+/* These lists are longer than the panel, so their pages scroll on their own. */
+#page_controls, #page_accessibility { height: 100%; overflow-y: auto; }
 .settings-row, .settings-row-inline, .keybind-row {
     display: flex; justify-content: space-between; align-items: center; min-height: 52dp;
 }
@@ -175,6 +237,11 @@ body#main_menu {
 .settings-value, .knob-value, .param-value, .keybind-chip { color: $accent; margin-left: 8dp; }
 #settings_body .btn { margin: 10dp 0; }
 .keybind-row { display: flex; width: 100%; min-height: 38dp; margin-bottom: 4dp; }
+/* The key and mouse button, then the controller button, in two even columns. */
+.keybind-row .keybind-label { flex: 1; text-align: left; }
+.keybind-row .keybind-chip { width: 24%; text-align: right; }
+.keybind-row .keybind-pad { tab-index: auto; cursor: pointer; }
+.keybind-row .keybind-pad:hover, .keybind-row .keybind-pad:focus-visible { color: $highlight; }
 .preset-tools { display: flex; align-items: center; margin-bottom: 10dp; }
 .preset-tools button { margin-left: 8dp; padding: 0 12dp; font-size: 0.9375rem; }
 #settings_body .preset-tools .settings-row { flex: 1; min-height: 38dp; border-width: 0; }
@@ -207,6 +274,13 @@ body#main_menu {
 #world_creation_form .form-group label { margin-bottom: 2dp; color: $muted; }
 #world_creation_form .form-control { width: 100%; }
 .preset-row, .param-tabs, .preview-weather-row { display: flex; flex-wrap: wrap; }
+.character-picker { display: flex; flex-direction: row; align-items: center; }
+.character-arrow { flex: none; min-width: 44dp; min-height: 96dp; line-height: 96dp; font-size: 1.5rem; padding: 0; }
+.character-card { flex: 1; margin: 0 8dp; text-align: center; }
+.character-figure { height: 200dp; margin-bottom: 4dp; border: 1dp $rule; border-radius: 3dp; background-color: $field; }
+/* The live figure, when a model is installed: the picture C++ keeps under this name. */
+.character-figure.live { decorator: image(live_character contain); }
+.character-name { font-size: 1.25rem; color: $highlight; }
 .preset-chip, .param-tab, .preview-weather, .preview-reset {
     font-size: 0.9375rem; padding: 0 10dp; margin: 0 5dp 4dp 0; line-height: 32dp;
 }
@@ -222,6 +296,8 @@ body#main_menu {
 .param-pane.active { display: block; }
 .save-preset-btn, .save-preset-name { margin: 5dp 0; }
 .preset-delete { padding: 0; margin-left: 6dp; }
+/* The label of a preset marked experimental: the chip's own colour, smaller type. */
+.preset-tag { font-size: 0.6875rem; letter-spacing: 1dp; margin-left: 8dp; text-transform: uppercase; }
 .preview-section { position: absolute; bottom: 5%; right: 4%; width: 392dp; max-width: 43%; padding: 16dp; }
 .preview-weather, .preview-reset { padding: 0 5dp; margin-right: 3dp; }
 .preview-tod-row label { margin-right: 16dp; }
@@ -253,7 +329,7 @@ button.btn-danger.primary:hover { background-color: $accent; }
 @media not (theme: A) {
     .motes { display: block; }
     .grain { display: none; }
-    .pause-panel, .settings-panel, .library, .creation-panel, .preview-section,
+    .pause-panel, .settings-panel, .library, .slot-panel, .creation-panel, .preview-section,
     .modal {
         background-color: $panelf2; box-shadow: $accent35 0 0 12dp, $paper99 0 6dp 12dp;
         decorator: radial-gradient(ellipse at 92% 0%, $accent0c, transparent 64%);
@@ -276,7 +352,7 @@ button.btn-danger.primary:hover { background-color: $accent; }
     #nav { margin: 0 auto; width: 320dp; }
     #nav button { border-radius: 12dp; border: 1dp $rule; background-color: $fieldaa; margin-bottom: 8dp; }
     #nav button.primary { box-shadow: $accent66 0 0 20dp; }
-    .settings-panel, .creation-panel, .preview-section, .library, .pause-panel, .modal { border-radius: 20dp; }
+    .settings-panel, .creation-panel, .preview-section, .library, .slot-panel, .pause-panel, .modal { border-radius: 20dp; }
     button, .btn, input, select, .preset-chip, .preview-weather, .preview-reset, .sample { border-radius: 8dp; }
     .settings-index { border-radius: 20dp 0 0 20dp; }
 }
@@ -297,7 +373,7 @@ body.backdrop-half #graphics_reset, body#pause.backdrop-half #nav button { backd
 body.backdrop-half .settings-panel, body.backdrop-half .creation-panel, body.backdrop-half .folio { backdrop-filter: blur(11px); }
 body.backdrop-off #graphics_reset, body#pause.backdrop-off #nav button, body.backdrop-off .settings-panel,
 body.backdrop-off .creation-panel, body.backdrop-off .folio { backdrop-filter: none; }
-body.contrast .settings-panel, body.contrast .library, body.contrast .pause-panel,
+body.contrast .settings-panel, body.contrast .library, body.contrast .slot-panel, body.contrast .pause-panel,
 body.contrast .creation-panel, body.contrast .preview-section, body#main_menu.contrast .folio, body.contrast .modal, body.contrast .hud-texture, body.contrast .hud-corner, body.contrast .hud-farming { background-color: $paper; }
 body.contrast label, body.contrast .text-secondary { color: #ffffff; }
 button:focus-visible, select:focus-visible, input:focus-visible, .keybind-rebind:focus-visible,

@@ -11,6 +11,8 @@
 #include "../../passes/PassUniformLocations.h"
 #include "../../passes/StaticDrawPass.h"
 #include "../DrawResources.h"
+#include "../GraphicsDevice.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "../SceneDraw.h"
 #include "Compute.h"
@@ -114,6 +116,7 @@ bool model_array(GLuint name, bool albedo) {
     GLint format = 0;
     glGetTextureLevelParameteriv(name, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
     return format == GL_RGBA8 || format == GL_COMPRESSED_RGBA_BPTC_UNORM ||
+           (!albedo && format == GL_COMPRESSED_RG_RGTC2) ||
            (albedo && (format == GL_SRGB8_ALPHA8 || format == GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM));
 }
 
@@ -344,6 +347,9 @@ struct PoseLocations {
     GLint enabled, model, morph;
 };
 
+constexpr std::size_t palette_bytes = 256 * sizeof(Mat4);
+
+// Without a name when there is no OpenGL.
 struct PaletteStorage {
     mutable PassParameterCache<ProgramHandle, PoseLocations> locations;
     GLuint name = 0;
@@ -442,13 +448,21 @@ u32 JointPalette::inventory_name() const {
 
 u64 JointPalette::capacity_bytes() const {
     const auto* storage = palettes().find(handle_);
+    if (storage && !storage->name)
+        return palette_bytes;
     return storage ? static_cast<u64>(buffer_size(storage->name)) : 0;
 }
 
 void JointPalette::create() {
     // Reserve the LMS2 skeleton limit up front. Publish only complete storage.
-    constexpr GLsizeiptr bytes = 256 * sizeof(Mat4);
+    constexpr GLsizeiptr bytes = palette_bytes;
     auto storage = std::make_unique<PaletteStorage>();
+    if (without_opengl()) {
+        // Each draw brings its own joints there, so only the handle counts.
+        reset();
+        handle_ = palettes().insert(1, std::move(storage));
+        return;
+    }
     glGenBuffers(1, &storage->name);
     const auto name = storage->name;
     if (!name)
@@ -483,6 +497,22 @@ bool Gl::draw_skinned(const SkinnedDraw& draw) {
     if (static_cast<GLuint>(bound) != fbo ||
         static_cast<GLuint>(active) != program_name(pipeline.program))
         return false;
+
+    const auto image = [&](TextureHandle handle) {
+        return Resources::sampled_name(stage.resources, handle, ViewDimension::Array2D);
+    };
+    const auto shared = stage.samples.skin ? stage.samples.skin : stage.samples.terrain;
+    const auto albedo = image(draw.maps[0] ? draw.maps[0] : shared);
+    if (draw.maps[0]) {
+        if (!model_array(albedo, true) ||
+            (draw.maps[1] && !model_array(image(draw.maps[1]), false)) ||
+            (draw.maps[2] && !model_array(image(draw.maps[2]), false)))
+            return false;
+        glBindTextureUnit(5, draw.maps[1] ? image(draw.maps[1]) : albedo);
+        glBindTextureUnit(6, draw.maps[2] ? image(draw.maps[2]) : albedo);
+    }
+    if (albedo) // The draw before may have used a page.
+        glBindTextureUnit(3, albedo);
 
     const auto bytes = static_cast<GLsizeiptr>(draw.matrices.size_bytes());
     const auto capacity = buffer_size(storage->name);
@@ -535,6 +565,8 @@ bool Gl::draw_skinned(const SkinnedDraw& draw) {
 }
 
 void finish_skinned() {
+    if (without_opengl())
+        return;
     // Leave the indexed slot live as before. Only the generic binding is cleared.
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 }
@@ -608,14 +640,15 @@ struct IndirectStreams {
 };
 
 struct InstanceStorage {
-    DrawCount counted = resolve_draw_count();
+    DrawCount counted = without_opengl() ? DrawCount{} : resolve_draw_count();
     GLuint matrices = 0, surfaces = 0, quads = 0, vao = 0;
     mutable PassParameterCache<ProgramHandle, BatchLocations> locations;
     ~InstanceStorage() {
         if (vao)
             glDeleteVertexArrays(1, &vao);
         const GLuint buffers[]{matrices, surfaces, quads};
-        glDeleteBuffers(3, buffers);
+        if (matrices)
+            glDeleteBuffers(3, buffers);
     }
 };
 
@@ -788,6 +821,12 @@ u32 InstanceStreams::inventory_name() const {
 
 void InstanceStreams::create() {
     auto storage = std::make_unique<InstanceStorage>();
+    if (without_opengl()) {
+        // Each draw brings its own rows there, so only the handle counts.
+        reset();
+        handle_ = instance_streams().insert(1, std::move(storage));
+        return;
+    }
     const auto allocate = [](GLuint& name, std::size_t stride, const char* label) {
         glGenBuffers(1, &name);
         if (!name)
@@ -908,7 +947,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     glUniform1i(loc.alpha, draw.alpha_test);
     glUniform1i(loc.normals_bound, texture != nullptr);
     glUniform1i(loc.surface, texture ? texture->surfaceLayer : -1);
-    glUniform1i(loc.two_sided, texture && texture->doubleSided);
+    glUniform1i(loc.two_sided, texture && texture->doubleSided && texture->flipBackNormals);
     if (texture)
         glUniform1f(loc.metallic, texture->metallicFactor);
     glUniform1f(loc.wind, draw.wind);
@@ -1018,8 +1057,14 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     return true;
 }
 
+// Other devices keep no state between draws.
+static bool on_opengl() {
+    return current_device().capabilities().backend == Backend::Gl;
+}
+
 void finish_instances(bool cull) {
-    set_cull(cull);
+    if (on_opengl())
+        set_cull(cull);
 }
 
 // ShadowDraw has already selected the layer, matrix and depth policy.
@@ -1028,6 +1073,13 @@ bool bind_casters(ProgramHandle program,
                   float time,
                   const RenderResourceRegistry* resources,
                   TextureHandle image) {
+    if (!on_opengl()) {
+        // Every caster names its program and images again, and there is no unit to fill.
+        if (!program || !streams || (image && !(resources && resources->valid(image))))
+            return false;
+        set_uniform(program, "u_time", time);
+        return true;
+    }
     const auto* storage = instance_streams().find(streams);
     if (!storage || !active_program(program))
         return false;
@@ -1070,6 +1122,8 @@ bool Gl::draw_casters(const CasterDraw& draw) {
     return true;
 }
 void finish_casters() {
+    if (!on_opengl())
+        return;
     glBindVertexArray(0);
     glEnable(GL_CULL_FACE);
 }
@@ -1136,6 +1190,8 @@ bool Gl::draw_impostors(const ImpostorDraw& draw) {
 }
 
 void GBufferCaller::save(const GBuffer& target, bool cull) {
+    if (without_opengl())
+        return;
     original_ = Resources::name(target.owner, target.target);
     cull_ = cull;
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao_);
@@ -1144,6 +1200,8 @@ void GBufferCaller::save(const GBuffer& target, bool cull) {
 }
 
 void GBufferCaller::restore(const GBuffer& target) const noexcept {
+    if (without_opengl())
+        return;
     const auto current = [&](int saved) {
         const auto name = static_cast<GLuint>(saved);
         return original_ && name == original_ ? Resources::name(target.owner, target.target) : name;
@@ -1163,9 +1221,13 @@ StaticCallerState authored_caller(const GBuffer& target) {
 }
 
 void finish_terrain() {
+    if (without_opengl())
+        return;
     glBindVertexArray(0);
 }
 void finish_gbuffer() {
+    if (without_opengl())
+        return;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 } // namespace Rhi
@@ -1173,6 +1235,11 @@ void finish_gbuffer() {
 void ImpostorAtlasTextures::discard() {
     if (albedoTex || normalTex)
         DeleteImpostorTextures(std::exchange(albedoTex, 0), std::exchange(normalTex, 0));
+    for (auto* image : {&albedoImage, &normalImage}) {
+        const auto old = std::exchange(*image, {});
+        if (auto* device = Rhi::PassResources::owner(old))
+            device->release(old);
+    }
 }
 
 void Rhi::ImpostorImages::retire(RenderResourceRegistry& resources) {
@@ -1186,12 +1253,22 @@ Rhi::ImpostorImages
 ImpostorAtlasTextures::adopt(RenderResourceRegistry& resources, u32 side, const std::string& part) {
     using Rhi::Gl::Resources;
     Rhi::ImpostorImages images;
+    const auto suffix = part.empty() ? std::string{} : "_" + part;
     try {
+        if (albedoImage || normalImage) {
+            if (!drawable() || !side || !ValidTreeAtlasGrid(side, grid) ||
+                albedoImage == normalImage || imageSide != side)
+                throw std::invalid_argument("Invalid baked impostor atlas");
+            images.albedo = resources.adopt_square(
+                "tree_impostor_albedo" + suffix, albedoImage, side, imagePacked);
+            images.normal = resources.adopt_square(
+                "tree_impostor_normal" + suffix, normalImage, side, imagePacked);
+            return images;
+        }
         if (!drawable() || !side || !ValidTreeAtlasGrid(side, grid) || albedoTex == normalTex ||
             static_cast<u32>(Rhi::atlas_side(albedoTex)) != side ||
             static_cast<u32>(Rhi::atlas_side(normalTex)) != side)
             throw std::invalid_argument("Invalid baked impostor atlas");
-        const auto suffix = part.empty() ? std::string{} : "_" + part;
         images.albedo = Resources::adopt_atlas_image(
             resources, ("tree_impostor_albedo" + suffix).c_str(), albedoTex, side);
         images.normal = Resources::adopt_atlas_image(

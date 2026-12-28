@@ -69,7 +69,7 @@ Luminumbra makes a clean save-format break at `v1.0.0`:
 
 Pre-1.0 identity constants such as `kContainerVersion` (`2`),
 `kIndexedMetadataVersion` (`3`), `kTerrainGenerationRevision` (`1`), and
-`kAuthorityRulesRevision` (`26`) are documented in
+`kAuthorityRulesRevision` (`27`) are documented in
 [engine-guide.md](engine-guide.md) and establish the baseline frozen or
 cleanly advanced at `v1.0.0`.
 
@@ -330,8 +330,8 @@ asynchronous streaming arrival order and arbitrary intermediate floats.
 
 | Identity | Pin |
 | --- | --- |
-| Active regions enabled | `kAuthorityRulesRevision = 26` |
-| Active regions disabled | `kNonRegionalAuthorityRulesRevision = 21` |
+| Active regions enabled | `kAuthorityRulesRevision = 27` |
+| Active regions disabled | `kNonRegionalAuthorityRulesRevision = 22` |
 | World hash revision | `1`, corresponding to `luminumbra.persistence.world_hash.v1` and `fnv1a_64_stable_json` |
 | Complete ordinary replay with boot descriptor | `LREC1` version `5` |
 | Replay of a session with script packages | `LREC1` version `11`, which holds one of the versions `3` to `10` |

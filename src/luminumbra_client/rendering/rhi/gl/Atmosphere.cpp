@@ -2,6 +2,8 @@
 #include "../../RenderContext.h"
 #include "../../Shader.h"
 #include "../../SkyAtmosphereLut.h"
+#include "../GraphicsDevice.h"
+#include "../PassResources.h"
 #include "Compute.h"
 #include "KitTexture.h"
 #include "LegacyLabels.h"
@@ -12,8 +14,10 @@
 #include <cstring>
 #include <glad/glad.h>
 #include <limits>
+#include <optional>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace Luminumbra::Rendering::Rhi {
 namespace {
@@ -71,13 +75,15 @@ bool dispatch_lut(const Program& program,
                   std::span<const SampleView> samples = std::span<const SampleView>(),
                   std::span<const ComputeValue> constants = std::span<const ComputeValue>()) {
     const std::array buffers{BufferView{output, NextUse::Storage | NextUse::CopySource}};
-    return Gl::dispatch({.program = program.handle(),
-                         .x = static_cast<u32>((shape.width + 7) / 8),
-                         .y = static_cast<u32>((shape.height + 7) / 8),
-                         .resources = &textures,
-                         .samples = samples,
-                         .buffers = buffers,
-                         .constants = constants});
+    const ComputeDispatch command{.program = program.handle(),
+                                  .x = static_cast<u32>((shape.width + 7) / 8),
+                                  .y = static_cast<u32>((shape.height + 7) / 8),
+                                  .resources = &textures,
+                                  .samples = samples,
+                                  .buffers = buffers,
+                                  .constants = constants};
+    return PassResources::current() ? current_device().graphics().dispatch(command)
+                                    : Gl::dispatch(command);
 }
 
 GLuint copy_source(BufferHandle output, LutShape shape) {
@@ -97,6 +103,20 @@ bool upload_from_gpu(BufferHandle output, GLuint texture, LutShape shape) {
     write_texture(texture, shape, nullptr);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
     return true;
+}
+
+bool write_device(PassResources& device, TextureHandle image, std::span<const Vec3> pixels) {
+    return device.write(
+        image, std::span(reinterpret_cast<const float*>(pixels.data()), pixels.size() * 3));
+}
+
+// No device copies three packed floats into an image of halves, so these go through memory.
+bool read_and_write(PassResources& device,
+                    BufferHandle output,
+                    TextureHandle image,
+                    std::span<Vec3> pixels) {
+    return device.read(output, std::as_writable_bytes(pixels)) &&
+           write_device(device, image, pixels);
 }
 } // namespace
 
@@ -139,9 +159,14 @@ struct Atmosphere::DeferredCopy {
 Atmosphere::Atmosphere() = default;
 Atmosphere::~Atmosphere() = default;
 
+PassResources* Atmosphere::device() const {
+    return PassResources::owner(m_skyview_tex);
+}
+
 void Atmosphere::reset() {
     release_deferred_readback();
     m_skyview_readback.shutdown();
+    m_device_read_tag = 0;
     m_output.reset();
     m_skyview_compute_prog.reset();
     m_transmittance_compute_prog.reset();
@@ -155,6 +180,11 @@ void Atmosphere::reset() {
 void Atmosphere::populate_sky(RenderContext& ctx) const {
     if (!ctx.registry)
         return;
+    if (device()) {
+        ctx.sky_view = m_skyview_tex;
+        ctx.transmittance = m_transmittance_tex;
+        return;
+    }
     ctx.sky_view = Gl::Resources::import_texture(*ctx.registry, "sky_view_lut", sky_view_texture());
     ctx.transmittance =
         Gl::Resources::import_texture(*ctx.registry, "transmittance_lut", transmittance_texture());
@@ -171,14 +201,17 @@ u32 Atmosphere::sky_view_texture() const {
 }
 
 bool Atmosphere::ready() const {
-    return transmittance_texture() && multiscatter_texture() && sky_view_texture();
+    return m_textures.valid(m_transmittance_tex) && m_textures.valid(m_multiscatter_tex) &&
+           m_textures.valid(m_skyview_tex);
 }
 
 bool Atmosphere::ensure_textures() {
     // A failed initial readback leaves all three allocations available for CPU upload.
     if (ready())
         return true;
-    const Gl::TextureUnpack unpack;
+    std::optional<Gl::TextureUnpack> unpack;
+    if (!PassResources::current())
+        unpack.emplace();
     m_transmittance_tex = allocate_texture(m_textures, kTransmittance);
     m_multiscatter_tex = allocate_texture(m_textures, kMultiscatter);
     m_skyview_tex = allocate_texture(m_textures, kSkyView);
@@ -195,6 +228,10 @@ bool Atmosphere::upload_textures(std::span<const Vec3> transmittance,
         multiscatter.size_bytes() != kMultiscatter.bytes() || sky.size_bytes() != kSkyViewBytes ||
         !ensure_textures())
         return false;
+    if (auto* other = device())
+        return write_device(*other, m_transmittance_tex, transmittance) &&
+               write_device(*other, m_multiscatter_tex, multiscatter) &&
+               write_device(*other, m_skyview_tex, sky);
     const Gl::TextureUnpack unpack;
     write_texture(transmittance_texture(), kTransmittance, transmittance.data());
     write_texture(multiscatter_texture(), kMultiscatter, multiscatter.data());
@@ -203,8 +240,12 @@ bool Atmosphere::upload_textures(std::span<const Vec3> transmittance,
 }
 
 bool Atmosphere::update_sky_view(std::span<const Vec3> sky) const {
+    if (readback_pending() || sky.size_bytes() != kSkyViewBytes)
+        return false;
+    if (auto* other = device())
+        return write_device(*other, m_skyview_tex, sky);
     const auto texture = sky_view_texture();
-    if (!texture || readback_pending() || sky.size_bytes() != kSkyViewBytes)
+    if (!texture)
         return false;
     const Gl::TextureUnpack unpack;
     write_texture(texture, kSkyView, sky.data());
@@ -253,16 +294,24 @@ bool Atmosphere::build_sky_lut_gpu_init(Kernels kernels, const Vec3& sun, std::s
         return false;
 
     const auto output = m_output.handle();
-    if (!dispatch_lut(m_transmittance_compute_prog, kTransmittance, output, m_textures) ||
-        !upload_from_gpu(output, transmittance_texture(), kTransmittance))
-        return false;
     // Complete each startup upload before the next kernel reuses the shared storage.
-    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    const auto publish = [&](TextureHandle image, LutShape shape) {
+        if (auto* other = device()) {
+            std::vector<Vec3> pixels(shape.bytes() / sizeof(Vec3));
+            return read_and_write(*other, output, image, pixels);
+        }
+        if (!upload_from_gpu(output, Gl::Resources::name(m_textures, image), shape))
+            return false;
+        glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        return true;
+    };
+    if (!dispatch_lut(m_transmittance_compute_prog, kTransmittance, output, m_textures) ||
+        !publish(m_transmittance_tex, kTransmittance))
+        return false;
     const std::array samples{SampleView{m_transmittance_tex}};
     if (!dispatch_lut(m_multiscatter_compute_prog, kMultiscatter, output, m_textures, samples) ||
-        !upload_from_gpu(output, multiscatter_texture(), kMultiscatter))
+        !publish(m_multiscatter_tex, kMultiscatter))
         return false;
-    glMemoryBarrier(GL_ALL_BARRIER_BITS);
     return build_sky_view_gpu(kernels.sky_view, sun, sky);
 }
 
@@ -275,7 +324,8 @@ bool Atmosphere::dispatch_sky_view_gpu(std::string_view kernel, const Vec3& sun)
             m_skyview_compute_prog, kSkyView, m_output.handle(), m_textures, samples, constants))
         return false;
     // Preserve the last sky sampler as the active unit for the subsequent upload.
-    glActiveTexture(GL_TEXTURE1);
+    if (!device())
+        glActiveTexture(GL_TEXTURE1);
     return true;
 }
 
@@ -284,13 +334,23 @@ bool Atmosphere::upload_sky_view_from_gpu() const {
 }
 
 std::uint64_t Atmosphere::completed_synchronous_tag() const {
+    if (device())
+        return m_device_read_tag == m_skyview_request_tag ? m_device_read_tag : 0;
     return m_skyview_readback.consumed(m_skyview_request_tag, kSkyViewBytes) ? m_skyview_request_tag
                                                                              : 0;
 }
 
 bool Atmosphere::build_sky_view_gpu(std::string_view kernel, const Vec3& sun, std::span<Vec3> sky) {
-    if (sky.size_bytes() != kSkyViewBytes || !dispatch_sky_view_gpu(kernel, sun) ||
-        !upload_sky_view_from_gpu() || !m_skyview_readback.ensure(kSkyViewBytes) ||
+    if (sky.size_bytes() != kSkyViewBytes || !dispatch_sky_view_gpu(kernel, sun))
+        return false;
+    if (auto* other = device()) {
+        const auto tag = ++m_skyview_request_tag;
+        if (!read_and_write(*other, m_output.handle(), m_skyview_tex, sky))
+            return false;
+        m_device_read_tag = tag;
+        return true;
+    }
+    if (!upload_sky_view_from_gpu() || !m_skyview_readback.ensure(kSkyViewBytes) ||
         !m_skyview_readback.begin())
         return false;
     const bool copied = m_skyview_readback.copy_region(m_output.handle(), 0, 0, kSkyViewBytes);
@@ -319,20 +379,36 @@ bool Atmosphere::build_sky_view_gpu(std::string_view kernel, const Vec3& sun, st
 }
 
 bool Atmosphere::readback_pending() const {
-    return m_deferred && m_deferred->fence;
+    return m_device_pending || (m_deferred && m_deferred->fence);
 }
 
 bool Atmosphere::deferred_mapping_retained() const {
+    if (device())
+        return m_skyview_readback.initialized();
     return m_deferred && m_deferred->mapped;
 }
 
 void Atmosphere::release_deferred_readback() {
     m_deferred.reset();
+    m_device_pending = false;
+    if (device())
+        m_skyview_readback.shutdown();
 }
 
 bool Atmosphere::submit_deferred_sky_view(std::string_view kernel, const Vec3& sun) {
     if (readback_pending() || !ready())
         return false;
+    if (device()) {
+        if (!m_skyview_readback.ensure(kSkyViewBytes) || !dispatch_sky_view_gpu(kernel, sun) ||
+            !m_skyview_readback.begin() ||
+            !m_skyview_readback.copy_region(m_output.handle(), 0, 0, kSkyViewBytes)) {
+            release_deferred_readback();
+            return false;
+        }
+        m_skyview_readback.submit();
+        m_device_pending = true;
+        return true;
+    }
     if (!m_deferred) {
         auto pending = std::make_unique<DeferredCopy>();
         if (!pending->allocate())
@@ -364,8 +440,29 @@ bool Atmosphere::submit_deferred_sky_view(std::string_view kernel, const Vec3& s
     return true;
 }
 
+Atmosphere::DeferredResult Atmosphere::adopt_from_device(std::span<Vec3> sky) {
+    const void* mapped = nullptr;
+    std::size_t bytes = 0;
+    if (sky.size_bytes() == kSkyViewBytes) {
+        if (!m_skyview_readback.consume(&mapped, &bytes))
+            return DeferredResult::Pending;
+        auto* other = device();
+        if (other && mapped && bytes == kSkyViewBytes) {
+            std::memcpy(sky.data(), mapped, kSkyViewBytes);
+            if (write_device(*other, m_skyview_tex, sky)) {
+                m_device_pending = false;
+                return DeferredResult::Adopted;
+            }
+        }
+    }
+    release_deferred_readback();
+    return DeferredResult::Failed;
+}
+
 Atmosphere::DeferredResult Atmosphere::adopt_deferred_sky_view(std::span<Vec3> sky) {
-    if (!readback_pending() || sky.size_bytes() != kSkyViewBytes ||
+    if (m_device_pending)
+        return adopt_from_device(sky);
+    if (!m_deferred || !readback_pending() || sky.size_bytes() != kSkyViewBytes ||
         m_deferred->source != m_output.handle()) {
         release_deferred_readback();
         return DeferredResult::Failed;

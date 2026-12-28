@@ -4,8 +4,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <istream>
+#include <span>
 
 namespace Luminumbra::Authoring {
 
@@ -18,7 +22,18 @@ inline constexpr std::uint32_t kLMeshMagic = 0x34534d4c;       // LMS4
 // LMS5 keeps the LMSH vertex and index offsets, then stores one normalized
 // RGBA8 wind tuple per compiled vertex, including fully anchored vertices.
 inline constexpr std::uint32_t kLMeshWindMagic = 0x35534d4c; // LMS5
+// LMS6 appends one binary32 growth order per vertex after the entire LMS5 wind stream.
+inline constexpr std::uint32_t kLMeshGrowthMagic = 0x36534d4c; // LMS6
 using WindWeights = std::array<std::uint8_t, 4>;
+
+inline constexpr bool HasLMeshWind(std::uint32_t magic) {
+    return magic == kLMeshWindMagic || magic == kLMeshGrowthMagic;
+}
+
+inline bool ValidGrowthOrder(float value) {
+    return std::isfinite(value) && value >= 0 && value <= 1;
+}
+
 struct LMeshHeader {
     std::uint32_t magic;
     std::uint32_t vertexCount;
@@ -26,6 +41,27 @@ struct LMeshHeader {
     float boundingSphere[4];
 };
 static_assert(sizeof(LMeshHeader) == 28);
+
+// Byte-backed readers may have unaligned storage. Validate even unreferenced vertices
+// before compacting individual draws or using just the position and index buffers.
+inline bool
+ValidGrowthMesh(std::span<const std::byte> bytes, std::uint32_t vertices, std::uint32_t indices) {
+    static_assert(sizeof(float) == 4);
+    const auto extent = sizeof(LMeshHeader) + 40ull * vertices + 4ull * indices;
+    if (!vertices || !indices || bytes.size() != extent) {
+        return false;
+    }
+    auto orders = bytes.last(sizeof(float) * vertices);
+    while (!orders.empty()) {
+        float value{};
+        std::memcpy(&value, orders.data(), sizeof(value));
+        if (!ValidGrowthOrder(value)) {
+            return false;
+        }
+        orders = orders.subspan(sizeof(value));
+    }
+    return true;
+}
 
 enum class LMeshAlphaMode : std::uint32_t {
     Opaque,
@@ -72,7 +108,7 @@ static_assert(sizeof(LMeshMaps) == 16);
 
 inline bool ReadLMeshMaterial(std::istream& input, std::uint32_t magic, LMeshMaterial& material) {
     material = {};
-    if (magic == kLMeshLegacyMagic || magic == kLMeshWindMagic)
+    if (magic == kLMeshLegacyMagic || HasLMeshWind(magic))
         return true;
     return magic == kLMeshMagic &&
            input.read(reinterpret_cast<char*>(&material), sizeof(material)) && material.valid();

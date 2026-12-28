@@ -309,28 +309,37 @@ int PositiveMod(int value, int divisor) {
 // While a worker steps one chunk of the parallel interior pass, the kernel's dirty marks are
 // only counted here. The marks feed shared, order-sensitive queues (distant-world change
 // notices and the water-change queue), so update() replays them in chunk-id order after the join.
-int*& DeferredWaterMarks() {
-    thread_local int* marks = nullptr;
+struct DeferredWaterMarkCounts {
+    int total = 0;
+    int geometry = 0;
+};
+
+DeferredWaterMarkCounts*& DeferredWaterMarks() {
+    thread_local DeferredWaterMarkCounts* marks = nullptr;
     return marks;
 }
 
-void MarkRuntimeWaterMutation(Chunk& chunk, bool make_authoritative = false) {
+void MarkRuntimeWaterMutation(Chunk& chunk,
+                              bool make_authoritative = false,
+                              bool geometry_changed = true) {
     if (DeferredWaterMarks() != nullptr && !make_authoritative) {
-        ++*DeferredWaterMarks();
+        ++DeferredWaterMarks()->total;
+        if (geometry_changed)
+            ++DeferredWaterMarks()->geometry;
         return;
     }
     if (make_authoritative || chunk.has_water_authority())
         chunk.mark_water_data_dirty();
     else
         chunk.mark_dirty_for_save();
-    chunk.mark_water_state_dirty();
+    chunk.mark_water_state_dirty(geometry_changed);
 }
 
 // Sleep flags and calm counters are saved with durable water. Admitted bookkeeping
 // claims water ownership; legacy bookkeeping preserves regenerable water.
 void MarkWaterBookkeeping(Chunk& chunk, bool make_authoritative = false) {
     if (make_authoritative || chunk.needs_authority()) {
-        MarkRuntimeWaterMutation(chunk, make_authoritative);
+        MarkRuntimeWaterMutation(chunk, make_authoritative, false);
     }
 }
 
@@ -341,8 +350,14 @@ void InvalidateWaterMesh(Chunk& chunk, std::unordered_set<ChunkID>& mesh_invalid
     ++chunk.water_mesh_invalidation_version;
 }
 
-//  integer virtual-pipes step for ONE chunk (INTERNAL edges only — cross-chunk flux
-// is ). Injects deterministic river sources, runs flux -> K outflow-clamp -> symmetric apply on
+enum class InteriorMode {
+    Immediate,
+    DeferActivity,
+    Staged
+};
+
+// Integer virtual-pipes step for one chunk (internal edges only). Injects
+// deterministic river sources, runs flux -> K outflow-clamp -> symmetric apply on
 // the int32 depth/bed/edge_flux, applies the sea/edge sink + evaporation, and regenerates the float
 // water_level_data mirror for the mesher. Accumulates per-tick source/sink mm into out_src/out_sink
 // for the mass-conservation invariant. Everything that feeds the hash is integer + row-major
@@ -371,7 +386,7 @@ void StepChunkWaterFixed(Chunk& c,
                          std::int32_t weather_scale_mm,
                          WaterKernels::Result& result,
                          WaterKernels::OverflowPolicy policy,
-                         bool advance_cadence) {
+                         InteriorMode mode) {
     const int res = GetWaterResolution(c);
     if (!HasCompleteIntegerWaterGrid(c, res))
         return;
@@ -380,13 +395,16 @@ void StepChunkWaterFixed(Chunk& c,
     // the historical zero-momentum initialization, bounded to 2 * 32 * 32 entries.
     if (c.water_edge_flux.size() != 2 * static_cast<std::size_t>(n)) {
         c.water_edge_flux.assign(2 * static_cast<std::size_t>(n), 0);
-        MarkRuntimeWaterMutation(c);
+        MarkRuntimeWaterMutation(c, false, false);
     }
 
-    // Refusal scratch is bounded by the validated 32x32 grid; the legacy path copies nothing.
+    // A regional transaction already owns a disposable copy. Keep the same refusal checks
+    // without copying it again or swapping worker-local capacity into a published grid.
     const bool refuse = policy == WaterKernels::OverflowPolicy::Refuse;
+    const bool staged = mode == InteriorMode::Staged;
+    const bool use_scratch = refuse && !staged;
     thread_local std::vector<std::int32_t> checked_depth, checked_flux, checked_sources;
-    if (refuse) {
+    if (use_scratch) {
         checked_sources.clear();
         checked_depth = c.water_depth_mm;
         checked_flux = c.water_edge_flux;
@@ -394,10 +412,10 @@ void StepChunkWaterFixed(Chunk& c,
             checked_sources = c.water_src_mm;
         }
     }
-    auto& depth = refuse ? checked_depth : c.water_depth_mm;
+    auto& depth = use_scratch ? checked_depth : c.water_depth_mm;
     const auto& bed = c.water_bed_mm;
-    auto& flux = refuse ? checked_flux : c.water_edge_flux;
-    auto& sources = refuse ? checked_sources : c.water_src_mm;
+    auto& flux = use_scratch ? checked_flux : c.water_edge_flux;
+    auto& sources = use_scratch ? checked_sources : c.water_src_mm;
     bool saturated = false;
     auto add_source = [&](std::int32_t& cell, std::int64_t amount) {
         const auto accepted = AddWaterDepth(cell, amount);
@@ -412,16 +430,16 @@ void StepChunkWaterFixed(Chunk& c,
         return static_cast<std::size_t>(z * res + x);
     };
 
-    // (Step 3) reuse scratch storage across calls (single-threaded, non-recursive sim) — fully
-    // overwritten each call, so byte-identical. assign keeps capacity, dropping the per-tick
-    // alloc.
+    // Each thread runs one chunk at a time and overwrites its bounded scratch on reuse.
     thread_local std::vector<std::int32_t> tl_depth_before;
     tl_depth_before.assign(depth.begin(), depth.end()); // for the activity delta + remesh signal
     const std::vector<std::int32_t>& depth_before = tl_depth_before;
     // Durable change is judged on the final state against kernel entry; tentative edge flux that
     // the outflow clamp returns to its entry value leaves the chunk clean.
     thread_local std::array<std::int32_t, 2 * 32 * 32> tl_flux_entry{};
-    std::copy(flux.begin(), flux.end(), tl_flux_entry.begin());
+    if (!staged) {
+        std::copy(flux.begin(), flux.end(), tl_flux_entry.begin());
+    }
     for (auto& d : depth)
         add_source(d, 0);
 
@@ -596,6 +614,8 @@ void StepChunkWaterFixed(Chunk& c,
             out_src = 0;
             return;
         }
+    }
+    if (use_scratch) {
         c.water_edge_flux = flux;
         if (!finite_hydrology) {
             c.water_src_mm.swap(checked_sources);
@@ -647,7 +667,7 @@ void StepChunkWaterFixed(Chunk& c,
                     static_cast<float>(static_cast<std::int64_t>(bed[i]) + depth[i]) /
                     static_cast<float>(MM_PER_M);
         }
-    if (refuse) {
+    if (use_scratch) {
         c.water_depth_mm = depth;
     }
     result.applied = true;
@@ -656,11 +676,13 @@ void StepChunkWaterFixed(Chunk& c,
     out_depth_before += sum_before;
     out_depth_after += sum_after;
     c.max_water_delta_last_tick = static_cast<float>(max_delta) / static_cast<float>(MM_PER_M);
-    if (advance_cadence && max_delta > 1) {
+    result.mesh_cadence_due = max_delta > 1;
+    if (mode == InteriorMode::Immediate && result.mesh_cadence_due) {
         result.water_mesh_invalidated = WaterKernels::AdvanceWaterMeshCadence(c);
     }
-    if (max_delta > 0 || !std::equal(flux.begin(), flux.end(), tl_flux_entry.begin())) {
-        MarkRuntimeWaterMutation(c);
+    if (!staged &&
+        (max_delta > 0 || !std::equal(flux.begin(), flux.end(), tl_flux_entry.begin()))) {
+        MarkRuntimeWaterMutation(c, false, max_delta > 0);
     }
 }
 
@@ -683,7 +705,7 @@ Result RunInterior(Chunk& chunk,
                    SHIELD_WorldSystem& shield,
                    const InteriorInputs& inputs,
                    OverflowPolicy policy,
-                   bool advance_cadence) {
+                   InteriorMode mode) {
     Result result;
     const int resolution = GetWaterResolution(chunk);
     if (!HasCompleteIntegerWaterGrid(chunk, resolution)) {
@@ -709,7 +731,7 @@ Result RunInterior(Chunk& chunk,
                         inputs.weather_scale_mm,
                         result,
                         policy,
-                        advance_cadence);
+                        mode);
     return result;
 }
 } // namespace
@@ -719,7 +741,13 @@ WaterKernels::Result WaterKernels::StepInterior(Chunk& chunk,
                                                 SHIELD_WorldSystem& shield,
                                                 const InteriorInputs& inputs,
                                                 OverflowPolicy policy) {
-    return RunInterior(chunk, shield, inputs, policy, true);
+    return RunInterior(chunk, shield, inputs, policy, InteriorMode::Immediate);
+}
+
+WaterKernels::Result WaterKernels::StepStagedInterior(Chunk& grid,
+                                                      SHIELD_WorldSystem& shield,
+                                                      const InteriorInputs& inputs) {
+    return RunInterior(grid, shield, inputs, OverflowPolicy::Refuse, InteriorMode::Staged);
 }
 
 void WaterKernels::ActivityBaseline::Reset() noexcept {
@@ -802,7 +830,7 @@ WaterKernels::Result WaterKernels::ActivityBaseline::StepInterior(Chunk& chunk,
         return {};
     }
     // Defer all cadence effects, including the mesh invalidation version.
-    return RunInterior(chunk, shield, inputs, policy, false);
+    return RunInterior(chunk, shield, inputs, policy, InteriorMode::DeferActivity);
 }
 
 WaterKernels::Result WaterKernels::ActivityBaseline::Finalize(Chunk& chunk, bool advance_calm) {
@@ -872,6 +900,8 @@ WaterKernels::StepSharedFace(Chunk& owner, Chunk& neighbor, bool is_x, OverflowP
     // Mutations are recorded once per chunk after the face pass, not per sample.
     bool mutated_a = false;
     bool mutated_b = false;
+    bool geometry_a = false;
+    bool geometry_b = false;
     for (int t = 0; t < res; ++t) {
         std::size_t ai, bi, slot;
         if (isX) {
@@ -947,6 +977,8 @@ WaterKernels::StepSharedFace(Chunk& owner, Chunk& neighbor, bool is_x, OverflowP
             B->is_water_sleeping.store(false, std::memory_order_relaxed);
             mutated_a = true;
             mutated_b = true;
+            geometry_a = true;
+            geometry_b = true;
             if (have_mirror_A)
                 A->water_level_data[ai] =
                     static_cast<float>(static_cast<std::int64_t>(A->water_bed_mm[ai]) +
@@ -960,9 +992,9 @@ WaterKernels::StepSharedFace(Chunk& owner, Chunk& neighbor, bool is_x, OverflowP
         }
     }
     if (mutated_a)
-        MarkRuntimeWaterMutation(*A);
+        MarkRuntimeWaterMutation(*A, false, geometry_a);
     if (mutated_b)
-        MarkRuntimeWaterMutation(*B);
+        MarkRuntimeWaterMutation(*B, false, geometry_b);
     result.applied = true;
     result.cells_visited = static_cast<std::size_t>(res);
     return result;
@@ -1038,6 +1070,7 @@ WaterSystem::WaterSystem(JobSystem* job_system, SHIELD_WorldSystem* shield_syste
 void WaterSystem::ResetRegionalTimeline() {
     m_last_regional_tick.reset();
     m_regional_work = {};
+    m_regional_worker_cells = 0;
     m_mesh_invalidations.clear();
     m_active_chunks = nullptr;
     m_cells_stepped_last_update = 0;
@@ -1395,6 +1428,7 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
     cp->has_water_sim.store(true);
     cp->water_mesh_generated.store(false);
     cp->water_mesh_dirty_ticks = 0;
+    cp->bump_water_geometry_revision();
 }
 
 const std::unordered_set<ChunkID>& WaterSystem::mesh_invalidations() const {
@@ -1487,8 +1521,9 @@ void WaterSystem::inject_water_sources(entt::registry& registry, bool determinis
                     std::numeric_limits<std::int32_t>::max()) {
                     activity_for(chunk).Capture(chunk);
                 }
-                m_debug_source_injected_mm +=
+                const auto added =
                     AddWaterDepth(chunk.water_depth_mm[static_cast<std::size_t>(index)], add_mm);
+                m_debug_source_injected_mm += added;
                 if (index < static_cast<int>(chunk.water_level_data.size()) &&
                     index < static_cast<int>(chunk.water_bed_mm.size())) {
                     chunk.water_level_data[static_cast<std::size_t>(index)] =
@@ -1500,7 +1535,7 @@ void WaterSystem::inject_water_sources(entt::registry& registry, bool determinis
                 }
                 // WAKE UP: An internal event occurred in this chunk.
                 chunk.is_water_sleeping.store(false, std::memory_order_relaxed);
-                MarkRuntimeWaterMutation(chunk, deterministic_authority);
+                MarkRuntimeWaterMutation(chunk, deterministic_authority, added != 0);
                 m_water_activity_cache.erase(chunk.get_id());
             }
         }
@@ -1658,6 +1693,7 @@ struct ParallelInteriorStep {
     std::vector<Chunk*> chunks;
     std::vector<WaterKernels::Result> results;
     std::vector<std::uint8_t> marks;
+    std::vector<std::uint8_t> geometry_marks;
     SHIELD_WorldSystem* shield = nullptr;
     WaterKernels::InteriorInputs inputs;
     bool boot_settle = false;
@@ -1676,9 +1712,9 @@ struct ParallelInteriorStep {
 
     void drain() {
         struct MarkScope {
-            int count = 0;
+            DeferredWaterMarkCounts counts{};
             MarkScope() {
-                DeferredWaterMarks() = &count;
+                DeferredWaterMarks() = &counts;
             }
             ~MarkScope() {
                 DeferredWaterMarks() = nullptr;
@@ -1693,7 +1729,8 @@ struct ParallelInteriorStep {
             try {
                 MarkScope scope;
                 results[i] = StepLegacyInterior(*chunks[i], *shield, inputs, boot_settle);
-                marks[i] = static_cast<std::uint8_t>(std::min(scope.count, 255));
+                marks[i] = static_cast<std::uint8_t>(std::min(scope.counts.total, 255));
+                geometry_marks[i] = static_cast<std::uint8_t>(std::min(scope.counts.geometry, 255));
             } catch (...) {
                 fail(std::current_exception());
                 return;
@@ -2077,6 +2114,7 @@ void WaterSystem::update(entt::registry& registry,
             }
             parallel->results.assign(chunks_to_sim.size(), WaterKernels::Result{});
             parallel->marks.assign(chunks_to_sim.size(), 0);
+            parallel->geometry_marks.assign(chunks_to_sim.size(), 0);
             parallel->shield = m_shield_system;
             parallel->inputs = interior_inputs;
             parallel->boot_settle = m_boot_settle_mode;
@@ -2110,7 +2148,8 @@ void WaterSystem::update(entt::registry& registry,
         } else if (parallel) {
             result = parallel->results[window_index];
             for (int mark = 0; mark < parallel->marks[window_index]; ++mark)
-                MarkRuntimeWaterMutation(*chunk);
+                MarkRuntimeWaterMutation(
+                    *chunk, false, mark < parallel->geometry_marks[window_index]);
         } else {
             result =
                 StepLegacyInterior(*chunk, *m_shield_system, interior_inputs, m_boot_settle_mode);
@@ -2391,7 +2430,7 @@ void WaterSystem::apply_displacement(const Vec3& world_pos, f32 volume) {
                     QuantizedWaterMm(add_m * 1000.0f + (add_m >= 0.0f ? 0.5f : -0.5f));
                 if (add_mm != 0 && index < static_cast<int>(target_chunk.water_depth_mm.size())) {
                     std::int32_t& d = target_chunk.water_depth_mm[static_cast<std::size_t>(index)];
-                    AddWaterDepth(d, add_mm);
+                    const auto added = AddWaterDepth(d, add_mm);
                     if (index < static_cast<int>(target_chunk.water_level_data.size()) &&
                         index < static_cast<int>(target_chunk.water_bed_mm.size())) {
                         target_chunk.water_level_data[static_cast<std::size_t>(index)] =
@@ -2403,7 +2442,7 @@ void WaterSystem::apply_displacement(const Vec3& world_pos, f32 volume) {
                     }
                     // WAKE UP: An external event disturbed this chunk.
                     target_chunk.is_water_sleeping.store(false, std::memory_order_relaxed);
-                    MarkRuntimeWaterMutation(target_chunk);
+                    MarkRuntimeWaterMutation(target_chunk, false, added != 0);
                     m_water_activity_cache.erase(target_chunk.get_id());
                 }
             }
@@ -2571,6 +2610,9 @@ bool WaterSystem::ResizeSimulationGrid(Chunk& chunk, WaterDetailLevel new_level)
             chunk.water_rest_level.clear();
         }
         if (rebuild_surface || rebuild_terrain || rebuild_flow) {
+            if (rebuild_surface) {
+                chunk.bump_water_geometry_revision();
+            }
             // Mirror repair changes render inputs, never integer authority or save ownership.
             InvalidateWaterMesh(chunk, m_mesh_invalidations);
         }

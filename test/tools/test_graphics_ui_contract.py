@@ -30,10 +30,11 @@ class GraphicsUiContract(unittest.TestCase):
         header = compact_cpp(ROOT / "src/luminumbra_common/core/GraphicsPresets.h")
         resolver = compact_cpp(ROOT / "src/luminumbra_common/core/GraphicsPresets.cpp")
         loader = compact_cpp(ROOT / "src/luminumbra_common/core/SystemConfig.cpp")
-        self.assertIn("kGraphicsPresetRevision=5;", header)
+        self.assertIn("kGraphicsPresetRevision=6;", header)
         self.assertIn("constexprstd::arraykRevision2{kUltraRevision1,kUltraRevision1,"
                       "kUltraRevision1,kUltraRevision1};", resolver)
-        self.assertIn("settings.preset_revision==kGraphicsPresetRevision?kRevision5[index]:"
+        self.assertIn("settings.preset_revision==kGraphicsPresetRevision?kRevision6[index]:"
+                      "settings.preset_revision==5?kRevision5[index]:"
                       "settings.preset_revision==4?kRevision4[index]:"
                       "settings.preset_revision==2?kRevision2[index]:kRevision1[index]", resolver)
         self.assertIn("autovalues=kRevision1;values[2].terrain_near_refinement=true;"
@@ -48,10 +49,12 @@ class GraphicsUiContract(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertIn("settings.preset_revision!=1&&settings.preset_revision!=2&&"
                       "settings.preset_revision!=3&&settings.preset_revision!=4&&"
+                      "settings.preset_revision!=5&&"
                       "settings.preset_revision!=kGraphicsPresetRevision", resolver)
         self.assertIn('parsed.preset_revision=graphics["preset_revision"].get<std::uint32_t>();', loader)
         self.assertIn('(graphics["preset_revision"]!=1&&graphics["preset_revision"]!=2&&'
                       'graphics["preset_revision"]!=3&&graphics["preset_revision"]!=4&&'
+                      'graphics["preset_revision"]!=5&&'
                       'graphics["preset_revision"]!=kGraphicsPresetRevision)', loader)
 
     def test_frame_pacing_choices_reach_resolved_graphics_and_persistence(self):

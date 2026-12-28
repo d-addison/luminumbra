@@ -7,7 +7,7 @@
 //
 // A player that is lost keeps its avatar, with neutral input, for a limited time. It comes
 // back by proving that it knows its credential, catches up, proves its hash and gets the same
-// avatar again. The credential itself crosses the link once, when the player first joins.
+// avatar again. Each join brings the credential for the next one. The link is encrypted.
 //
 // Single-threaded: call each object from the thread that steps its world. Protocol and
 // content admission (ReplicationAdmission) can wrap the transports passed in here.
@@ -15,6 +15,7 @@
 #include "BodyPrediction.h"
 #include "LockstepSession.h"
 #include "SessionJoinProtocol.h"
+#include "SessionLink.h"
 
 #include <algorithm>
 #include <chrono>
@@ -62,10 +63,19 @@ struct SessionJoinLimits {
     std::uint64_t input_hold_ticks = 15;
     // How long a lost player keeps its avatar and its place. Zero keeps nothing.
     std::uint64_t reserve_ticks = 9000;
+    // The same for a player that came back with a saved world, from the start of the host.
+    std::uint64_t restart_reserve_ticks = 54000;
     // How long a refused connection stays open so that its peer can read the reason.
     std::uint64_t close_ticks = 30;
-    // Accepts links that show the credential and the world to anybody between the two ends.
+    // Accepts links outside the local network without protection of their own. The session is
+    // encrypted, but nothing shows the player who the host is.
     bool allow_public_plaintext = false;
+    // The longest wait for a connection that has not encrypted its link, if below stall_ticks.
+    std::uint64_t unsealed_ticks = 150;
+    // From one network address. The players of one home can share an address, and all players on
+    // the computer of the host do. Links that cannot tell their address are not counted.
+    std::size_t connections_per_address = 4;
+    std::size_t players_per_address = 4;
 };
 
 struct JoinCheckpoint {
@@ -88,6 +98,26 @@ struct SessionJoinHostHooks {
     std::function<bool(std::uint64_t player, std::vector<std::uint8_t>& spawn)> spawn;
 };
 
+// A player with an avatar, as a saved world remembers it. The credential is not in it: the host
+// makes it again from its secret and the salt.
+struct SessionSavedMember {
+    std::uint64_t player = 0;
+    std::uint32_t epoch = 0;
+    bool suspended = false;
+    bool departing = false;
+    SessionCredential salt{};
+    // See SessionJoinRequest. No two members have the same one, except none.
+    SessionIdentity identity{};
+    // The oldest of its credentials that still works.
+    std::uint32_t credential_number = 1;
+};
+struct SessionSavedMembers {
+    // Ids are never given twice, so a stale credential cannot name another player.
+    std::uint64_t next_player = 0;
+    // Ascending by player.
+    std::vector<SessionSavedMember> members;
+};
+
 struct SessionJoinHostConfig {
     std::uint64_t fingerprint = 0;
     std::uint64_t rock_kit = 0;
@@ -97,6 +127,11 @@ struct SessionJoinHostConfig {
     std::size_t host_players = 1;
     std::uint64_t completed_tick = 0;
     SessionJoinLimits limits;
+    // With a secret the members can be saved and return to a later host with the same one.
+    std::optional<SessionCredential> secret = std::nullopt;
+    SessionSavedMembers saved = {};
+    // Told to anybody who asks. It is what discovery announces too.
+    SessionWorldInfo world = {};
 };
 
 struct SessionJoinStatus {
@@ -113,6 +148,9 @@ struct SessionJoinStatus {
     // Distinct checkpoints still held for a transfer.
     std::size_t checkpoints = 0;
     std::uint64_t ignored_inputs = 0;
+    // Those among them that named another epoch than the one of their player. Only a frame
+    // from an earlier link can do that, so a peer with no such frame sees none.
+    std::uint64_t other_epoch_inputs = 0;
     SessionJoinRefusal last_refusal = SessionJoinRefusal::None;
 };
 
@@ -185,8 +223,15 @@ class SessionJoinHost {
 public:
     // Throws std::invalid_argument for limits outside the protocol's own.
     SessionJoinHost(const SessionJoinHostConfig& config, SessionJoinHostHooks hooks);
+    // Leaves no secret in the config.
+    SessionJoinHost(SessionJoinHostConfig&& config, SessionJoinHostHooks hooks);
+    ~SessionJoinHost();
+    SessionJoinHost(const SessionJoinHost&) = delete;
+    SessionJoinHost& operator=(const SessionJoinHost&) = delete;
 
-    // False when too many connections wait already. The caller closes the transport.
+    // Encrypts the link; see SessionLink.h.
+    // False when too many connections wait already, in all or from this address, and none of them
+    // has had the time to join. The caller closes the transport.
     [[nodiscard]] bool AddConnection(std::shared_ptr<ILockstepTransport> link);
     void Poll();
     // The record for the next tick. local holds the inputs of the host's own players.
@@ -197,6 +242,13 @@ public:
     // Refuses one player. An avatar in the world departs in the next tick.
     void Remove(std::uint64_t player, SessionJoinRefusal reason = SessionJoinRefusal::Closed);
 
+    // The players whose avatars are in the world now. Without a secret there are none.
+    [[nodiscard]] SessionSavedMembers Save() const;
+    // The character that the player asked for when it first joined, empty when it asked for
+    // none, did not join in this run of the host or is not known. The host's spawn hook reads it
+    // and decides what the player gets.
+    [[nodiscard]] std::string_view RequestedCharacter(std::uint64_t player) const;
+
     [[nodiscard]] SessionJoinStatus status() const;
     [[nodiscard]] std::uint64_t completed_tick() const {
         return m_completed;
@@ -204,11 +256,12 @@ public:
 
 private:
     struct Connection {
-        std::shared_ptr<ILockstepTransport> link;
+        std::shared_ptr<SessionLink> link;
         std::uint64_t since = 0;
-        // Set for a return, until the player has answered the challenge.
+        // Set until the player has answered the challenge.
         std::optional<SessionJoinRequest> request;
         SessionNonce nonce{};
+        std::string address;
     };
     enum class Phase {
         AwaitCheckpoint,
@@ -216,8 +269,19 @@ private:
         Stream,
     };
     struct Member {
-        std::shared_ptr<ILockstepTransport> link;
-        SessionCredential credential{};
+        std::shared_ptr<SessionLink> link;
+        // Where the player last came from. Empty when unknown, and after a restart.
+        std::string address;
+        // Its credentials are made from the salt and counted. A new one ends the older ones when
+        // the player answers to the frame that brought it.
+        SessionCredential salt{};
+        std::uint32_t issued = 0;
+        std::uint32_t oldest = 1;
+        SessionIdentity identity{};
+        // See RequestedCharacter.
+        std::string character;
+        // How long the place is kept after `lost`.
+        std::uint64_t reserve = 0;
         // The answer to the latest return.
         std::optional<SessionProof> proof;
         Phase phase = Phase::AwaitCheckpoint;
@@ -262,18 +326,33 @@ private:
     };
     using Members = std::map<std::uint64_t, Member>;
 
-    void Admit(Connection& connection);
+    void RestoreMembers();
+    // The credential of a player, made from the host secret when there is one.
+    [[nodiscard]] SessionCredential
+    MakeCredential(std::uint64_t player, const SessionCredential& salt, std::uint32_t number) const;
+    void Admit(Connection& connection, SessionIdentity identity, std::string character);
+    // Gives a player that it knows its place again. True once the connection is dealt with.
+    // Clears the identity when it is in use by another connection.
+    [[nodiscard]] bool Recognise(Connection& connection, SessionIdentity& identity);
     // False once the connection belongs to a member or is refused.
     [[nodiscard]] bool Challenge(Connection& connection, const SessionFrame& frame);
-    void
-    Readmit(Connection& connection, const SessionJoinRequest& request, const SessionProof& proof);
+    void Readmit(Connection& connection,
+                 const SessionJoinRequest& request,
+                 const SessionProof& proof,
+                 const SessionProofContext& context);
     [[nodiscard]] SessionJoinAccept Answer(std::uint64_t player, const Member& member) const;
     void Attach(Member& member, Connection& connection);
+    // Closes the waiting connection that did the least with its time, if one had enough of it.
+    [[nodiscard]] bool Evict(const std::string* address);
+    // Makes room for a joiner from this address. Several joiners from another one give way.
+    [[nodiscard]] bool HasJoiningSlot(const std::string& address);
     void Receive(Member& member);
     [[nodiscard]] bool Handle(Member& member, const SessionFrame& frame, SessionJoinRefusal& why);
-    void Refuse(std::shared_ptr<ILockstepTransport> link,
+    void Refuse(std::shared_ptr<SessionLink> link,
                 SessionJoinRefusal reason,
                 std::string_view detail = {});
+    // Sends a last frame and gives the peer time to read it.
+    void Finish(std::shared_ptr<SessionLink> link, const SessionFrame& frame);
     // Ends the membership. Lose only ends the connection of a player with an avatar.
     void Drop(Member& member, SessionJoinRefusal reason);
     void Lose(Member& member, SessionJoinRefusal reason);
@@ -291,6 +370,8 @@ private:
     [[nodiscard]] std::size_t Joining() const;
 
     SessionJoinHostConfig m_config;
+    // Makes the credentials.
+    SessionCredential m_credentials{};
     SessionJoinHostHooks m_hooks;
     std::uint64_t m_completed = 0;
     std::uint64_t m_nextPlayer = 0;
@@ -307,6 +388,7 @@ private:
     };
     std::vector<HeldCheckpoint> m_checkpoints;
     std::uint64_t m_ignoredInputs = 0;
+    std::uint64_t m_otherEpochInputs = 0;
     SessionJoinRefusal m_lastRefusal = SessionJoinRefusal::None;
 };
 
@@ -331,6 +413,8 @@ struct SessionResume {
     std::uint64_t completed_hash = 0;
     // The player has had its avatar. Until then a host that forgot it cost it nothing.
     bool entered = false;
+    // Counts the credentials that the host gave to this player.
+    std::uint32_t credential_number = 0;
 };
 
 struct SessionJoinClientConfig {
@@ -340,6 +424,15 @@ struct SessionJoinClientConfig {
     // Set for a return. apply then continues the player's own world when the host still has
     // the records it missed. Otherwise restore replaces that world.
     std::optional<SessionResume> resume;
+    // The secret of a key pair that the player keeps for this world. A host that knows its public
+    // half gives the player its avatar back, also to another process. It never crosses the link,
+    // and a return above does not use it.
+    std::optional<SessionCredential> identity = std::nullopt;
+    // The world that the player prepared. What proves the player holds for this one alone.
+    SessionWorldInfo world = {};
+    // The character to begin as in a first join; see SessionJoinRequest. One that is not a valid
+    // id is not sent, which asks for the host's default.
+    std::string character = {};
     std::size_t checkpoint_bytes = kMaxJoinCheckpointBytes;
     // Records applied per Poll. More than one lets a joiner catch up.
     std::size_t ticks_per_poll = 8;
@@ -353,9 +446,16 @@ struct SessionJoinClientConfig {
 
 class SessionJoinClient {
 public:
+    // Encrypts the link; see SessionLink.h.
     SessionJoinClient(std::shared_ptr<ILockstepTransport> link,
                       const SessionJoinClientConfig& config,
                       SessionJoinClientHooks hooks);
+    SessionJoinClient(std::shared_ptr<SessionLink> link,
+                      const SessionJoinClientConfig& config,
+                      SessionJoinClientHooks hooks);
+    ~SessionJoinClient();
+    SessionJoinClient(const SessionJoinClient&) = delete;
+    SessionJoinClient& operator=(const SessionJoinClient&) = delete;
 
     void Poll();
     // False unless the player's avatar is active. The host repeats the newest input for a
@@ -399,8 +499,18 @@ public:
     [[nodiscard]] std::size_t staged_bytes() const {
         return m_staged.size();
     }
+    // Size of the checkpoint that the host sends. Zero before the answer, and for a return
+    // that continues the player's own world.
+    [[nodiscard]] std::size_t checkpoint_bytes() const {
+        return m_accept.checkpoint_bytes;
+    }
 
 private:
+    // Reaches the link, for tests that send frames that a client never would.
+    friend struct SessionJoinTestPeer;
+    // Opens the encrypted link first, then asks to join.
+    void Ask();
+    [[nodiscard]] SessionProofContext Context() const;
     void Handle(const SessionFrame& frame);
     void OnAccept(const SessionJoinAccept& accept);
     void OnPiece(SessionJoinPiece&& piece);
@@ -411,12 +521,14 @@ private:
     void SetEpoch(std::uint32_t epoch);
     void UpdatePrediction();
 
-    std::shared_ptr<ILockstepTransport> m_link;
+    std::shared_ptr<SessionLink> m_link;
     std::weak_ptr<BodyPrediction> m_prediction;
     SessionJoinClientConfig m_config;
     SessionJoinClientHooks m_hooks;
     SessionJoinRequest m_request;
     SessionCredential m_credential{};
+    std::uint32_t m_credentialNumber = 0;
+    bool m_asked = false;
     // Set once this connection has answered a challenge.
     std::optional<SessionNonce> m_challenge;
     SessionJoinPhase m_phase = SessionJoinPhase::Requesting;

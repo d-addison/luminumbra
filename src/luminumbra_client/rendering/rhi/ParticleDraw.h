@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <vector>
 
 namespace Luminumbra::Rendering {
 class Shader;
@@ -52,6 +53,8 @@ public:
     GeometryHandle handle() const {
         return handle_;
     }
+    // Hands the first records of a slot to the device. OpenGL reads them where they are.
+    void publish(std::size_t ring, std::size_t count) const;
     ParticleInstance* mapping(std::size_t ring) const {
         return mappings_.at(ring);
     }
@@ -72,6 +75,8 @@ public:
 
 private:
     GeometryHandle handle_;
+    std::vector<ParticleInstance> kept_; // Both slots, when no memory is shared.
+    std::vector<ParticleMotionHistory> kept_history_;
     std::array<ParticleInstance*, kRingFrames> mappings_{};
     std::array<ParticleMotionHistory*, kRingFrames> history_mappings_{};
     std::uint64_t history_allocations_ = 0;

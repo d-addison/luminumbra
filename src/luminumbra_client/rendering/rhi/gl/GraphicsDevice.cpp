@@ -3,9 +3,11 @@
 #include "../../FarWorldReplay.h"
 #include "../../RenderContext.h"
 #include "../AtlasBake.h"
+#include "../DecalBoxDraw.h"
 #include "../FoliageDraw.h"
 #include "../GBufferDraw.h"
 #include "../ParticleDraw.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "../SceneDraw.h"
 #include "../ShadowDraw.h"
@@ -14,10 +16,12 @@
 #include "../WaterfallDraw.h"
 #include "Compute.h"
 #include "Resources.h"
+#include "UiCommands.h"
 
 #include <array>
 #include <glad/glad.h>
 #include <limits>
+#include <utility>
 
 namespace Luminumbra::Rendering {
 Rhi::FullscreenInputs RenderContext::fullscreen_inputs() const {
@@ -557,19 +561,46 @@ void encode(const Draw& draw, const ResolvedDraw& r, Overlay) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
-void encode(const Draw& draw, const ResolvedDraw& r, Presentation) {
+// Blends by alpha and keeps the stored alpha, then restores the blend of the first output.
+void composite_over(const Draw& draw, const ResolvedDraw& r) {
+    constexpr std::array functions{
+        GL_BLEND_SRC_RGB, GL_BLEND_DST_RGB, GL_BLEND_SRC_ALPHA, GL_BLEND_DST_ALPHA};
+    std::array<GLint, 4> function{};
+    for (std::size_t i = 0; i < functions.size(); ++i)
+        glGetIntegeri_v(functions[i], 0, &function[i]);
+    GLint equation = 0, alpha_equation = 0;
+    glGetIntegeri_v(GL_BLEND_EQUATION_RGB, 0, &equation);
+    glGetIntegeri_v(GL_BLEND_EQUATION_ALPHA, 0, &alpha_equation);
+    glEnablei(GL_BLEND, 0);
+    glBlendFuncSeparatei(0, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    glBlendEquationSeparatei(0, GL_FUNC_ADD, GL_FUNC_ADD);
+    submit(draw, r, draw.program);
+    glDisablei(GL_BLEND, 0);
+    glBlendFuncSeparatei(0,
+                         static_cast<GLenum>(function[0]),
+                         static_cast<GLenum>(function[1]),
+                         static_cast<GLenum>(function[2]),
+                         static_cast<GLenum>(function[3]));
+    glBlendEquationSeparatei(0, static_cast<GLenum>(equation), static_cast<GLenum>(alpha_equation));
+}
+
+void encode(const Draw& draw, const ResolvedDraw& r, Presentation state) {
     const auto depth = glIsEnabled(GL_DEPTH_TEST);
     const auto blend = glIsEnabled(GL_BLEND);
     const auto cull = glIsEnabled(GL_CULL_FACE);
     GLint saved[4]{};
     glGetIntegerv(GL_VIEWPORT, saved);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, r.target);
-    clear_destination();
+    if (!state.over)
+        clear_destination();
     viewport({draw.width, draw.height});
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
     glDisable(GL_CULL_FACE);
-    submit(draw, r, draw.program);
+    if (state.over)
+        composite_over(draw, r);
+    else
+        submit(draw, r, draw.program);
     if (depth)
         glEnable(GL_DEPTH_TEST);
     if (blend)
@@ -614,8 +645,14 @@ private:
     bool draw_shadow(const ShadowDraw& command) override {
         return Gl::draw_shadow(command);
     }
+    bool draw_local_shadow(const LocalShadowDraw& command) override {
+        return Gl::draw_local_shadow(command);
+    }
     bool draw_static(const StaticBatch& batch) override {
         return Gl::draw_static(batch);
+    }
+    void prepare_static_casters(const StaticPreparation& batch) override {
+        Gl::prepare_static_casters(batch);
     }
     bool draw_static_casters(const StaticCasterBatch& batch) override {
         return Gl::draw_static_casters(batch);
@@ -665,6 +702,9 @@ private:
     BakedAtlas bake_atlas(const AtlasBake& command, std::string& error) override {
         return Gl::bake_atlas(command, error);
     }
+    u32 draw_decal_boxes(const DecalBoxes& command) override {
+        return command.storage.submit(command);
+    }
     bool begin_gbuffer(const GBufferBegin& command) override {
         return Gl::begin_gbuffer(command);
     }
@@ -698,7 +738,7 @@ private:
         const auto target = Resources::name(d.resources, d.target);
         const auto image = Resources::sampled_name(d.resources, d.image, ViewDimension::Image2D);
         const auto mask = Resources::sampled_name(d.resources, d.mask, ViewDimension::Image2D);
-        if (!Gl::program_name(d.program) || !vao || d.index_count <= 0 ||
+        if (!Gl::program_name(d.program) || !vao || d.index_count <= 0 || d.first_index < 0 ||
             (d.window ? static_cast<bool>(d.target) : !target) || (d.image && !image) ||
             (d.mask && (!mask || !image)))
             return false;
@@ -710,11 +750,21 @@ private:
         if (!d.keep_image)
             glBindTexture(GL_TEXTURE_2D, image);
         glBindVertexArray(vao);
-        AttributedGl::Submit(
-            glDrawElements, GLenum{GL_TRIANGLES}, d.index_count, GLenum{GL_UNSIGNED_INT}, nullptr);
+        AttributedGl::Submit(glDrawElements,
+                             GLenum{GL_TRIANGLES},
+                             d.index_count,
+                             GLenum{GL_UNSIGNED_INT},
+                             reinterpret_cast<const void*>(
+                                 static_cast<std::uintptr_t>(d.first_index) * sizeof(GLuint)));
         glBindVertexArray(0);
         glBindTexture(GL_TEXTURE_2D, 0);
         return true;
+    }
+    bool clear_ui(const UiClear& command) override {
+        return Gl::clear_ui(command);
+    }
+    bool copy_ui(const UiCopy& command) override {
+        return Gl::copy_ui(command);
     }
     bool present(const Blit& b) override {
         if (!bind_blit(b))
@@ -760,9 +810,24 @@ private:
         return true;
     }
 };
+// Null means OpenGL. Render thread only, like the device itself.
+Device*& scoped_device() {
+    static Device* device = nullptr;
+    return device;
+}
 } // namespace
 Device& current_device() {
     static GlDevice device;
-    return device;
+    return scoped_device() ? *scoped_device() : device;
+}
+DeviceScope::DeviceScope(Device& device)
+    : previous_(std::exchange(scoped_device(), &device)) {
+    exchange_uniform_receiver(device.uniforms());
+    PassResources::use(device.resources());
+}
+DeviceScope::~DeviceScope() {
+    scoped_device() = previous_;
+    exchange_uniform_receiver(previous_ ? previous_->uniforms() : nullptr);
+    PassResources::use(previous_ ? previous_->resources() : nullptr);
 }
 } // namespace Luminumbra::Rendering::Rhi

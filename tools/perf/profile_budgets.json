@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "description": "Hot-path budgets for tools/perf/profile.py check. Run: profile.py check --profile OUT/profile.json [--profile ...]. Work counts are exact; share rules need two documents and use their median. A rule that cannot be evaluated is reported as unevaluated, never as a pass.",
+  "rules": [
+    {
+      "id": "session-host-ticks",
+      "scenario": "session-host-alone",
+      "kind": "work",
+      "path": "ticks",
+      "min": 600,
+      "why": "The host must have run every requested tick, otherwise the shares below describe a different run."
+    },
+    {
+      "id": "session-host-hash-share",
+      "scenario": "session-host-alone",
+      "kind": "share",
+      "metric": "function_inclusive",
+      "name": "Luminumbra::world::SessionPlayers::Hash",
+      "max": 30,
+      "why": "The authority checksum was 88-92 % of the session host's CPU in the first profile (commit 90383776d); a checksum that serialises the whole world as JSON text every tick is not a budget the host can keep."
+    },
+    {
+      "id": "session-host-slow-steps",
+      "scenario": "session-host-alone",
+      "kind": "steps",
+      "field": "slow_share_of_step_time_pct",
+      "max": 50,
+      "why": "A hitch every tenth step took 97 % of all step time. Slow steps above this share mean the step cost is dominated by an outlier, not by the ordinary step."
+    },
+    {
+      "id": "session-join-guest-hash-share",
+      "scenario": "session-host-join",
+      "kind": "share",
+      "metric": "function_inclusive",
+      "name": "Luminumbra::world::SessionPlayers::Hash",
+      "process": "guest",
+      "max": 30,
+      "why": "The joining player spent 90 % of its CPU computing the same checksum while applying host ticks."
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 #include "../support/BodyAimFixture.h"
 #include "../support/GameSessionTestWorld.h"
+#include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/ComponentRegistry.h"
 #include "luminumbra_common/net/BodyPrediction.h"
@@ -47,7 +48,7 @@ server::ServerWorldRunnerConfig Config(const std::string& root) {
     spawn.policy_epoch = 3;
     spawn.join_epoch = 5;
     spawn.item_digest = body::Sha256Hex("marker/grip0/2000/80000000");
-    spawn.module_digest = body::Sha256Hex("biped/1");
+    spawn.module_digest = body::Sha256Hex(body::kBipedMovementPolicy);
     if (body::CompileShapeSet(rig, 0, spawn.standing) != body::SweepFault::None)
         throw std::runtime_error("standing rig");
     spawn.geometry.push_back(aim_fixture::Box(1, {0, -100000, 0}, {10000, 500, 10000}));
@@ -161,7 +162,7 @@ void CheckAdmission(Runner& runner, Peer& peer, const body::ContinuationPlan& sp
     EXPECT_EQ(identity.body_digest,
               "9aac3ae92129361bf3e46d213232354e911cc95d716803da6198efb3a2ebef3a");
     EXPECT_EQ(identity.module_digest,
-              "6a17541f71c42cbd38b796356a07008f0929f322f39698a1f0a2d781c6f0e91a");
+              "2f896a9ee192a6648a2332ac9e23cd6fac79632475823d4b87b4c23d86dd2115");
     EXPECT_EQ(identity.body_digest, spawn.profile->authority_sha256);
     EXPECT_EQ(identity.rig_digest, body::Sha256Hex(aim_fixture::kRig));
     EXPECT_EQ(identity.module_digest, body::ContinuationModuleDigest(spawn));
@@ -298,6 +299,7 @@ TEST(ServerWorldComponents, AttachedClientsReceiveWhatTheTickLeaves) {
         result.version = 1;
         result.required = true;
         result.state = &values;
+        result.max_record_bytes = ComponentCodec::kMaxRecordBytes;
         result.encode =
             [](const void* state, const entt::registry&, std::vector<ComponentRecord>& out) {
                 const auto& own = *static_cast<const Warmth*>(state);
@@ -328,9 +330,15 @@ TEST(ServerWorldComponents, AttachedClientsReceiveWhatTheTickLeaves) {
                Luminumbra::world::SessionModuleResult::Ok;
     };
     Peer peer;
-    Luminumbra::ComponentRegistry own;
-    const std::vector codecs{codec(received)};
-    ASSERT_EQ(own.Add(codecs), Luminumbra::ComponentResult::Ok);
+    // A client registers what the server does: the game's own parts, then the module.
+    Luminumbra::world::GameSession visitor;
+    std::string refused;
+    ASSERT_TRUE(visitor.RegisterPlayModules(refused)) << refused;
+    Luminumbra::world::SessionModule camp;
+    camp.components.push_back(codec(received));
+    ASSERT_EQ(visitor.RegisterModule("camp", std::move(camp)),
+              Luminumbra::world::SessionModuleResult::Ok);
+    const auto own = visitor.RegisteredComponents();
     peer.client.components().SetRegistry(own);
     Runner runner(config);
     ASSERT_TRUE(runner.Boot()) << runner.GetBootError();
@@ -354,8 +362,19 @@ TEST(ServerWorldComponents, AttachedClientsReceiveWhatTheTickLeaves) {
     served = {{7, "hot"}, {8, "cold"}};
     step();
     EXPECT_EQ(received, served);
+    const auto before = peer.client.components().blocks();
     step();
-    EXPECT_EQ(peer.client.components().sequence(), 2u) << "unchanged values are not sent again";
+    // Hunger and thirst fall on every tick, so that part moves on. Nothing else may.
+    const auto& after = peer.client.components().blocks();
+    ASSERT_EQ(before.size(), after.size());
+    std::vector<std::string> moved;
+    for (std::size_t i = 0; i < before.size(); ++i) {
+        if (before[i] != after[i])
+            moved.push_back(after[i].id);
+    }
+    EXPECT_EQ(moved, std::vector<std::string>{"game.body_needs"});
+    EXPECT_EQ(peer.client.components().sequence(), 3u);
+    EXPECT_EQ(received, served);
 
     served[99] = "cannot be encoded";
     const auto report = runner.RunFixedTicks(1);

@@ -425,7 +425,50 @@ struct SubtitleCue {
     double duration_s = 3.0;
     double remaining_s = 3.0;
     int priority = 0;
+    // Optional word timing: the age (seconds since the cue began) at which each word of `text`
+    // appears, never decreasing. Empty means the whole text shows at once, which is how every cue
+    // behaved before timing existed.
+    std::vector<double> word_reveal_s;
 };
+
+// Number of words: runs of characters between spaces.
+inline std::size_t SubtitleWordCount(const SubtitleCue& cue) {
+    std::size_t words = 0u;
+    bool in_word = false;
+    for (const char c : cue.text) {
+        const bool word_char = c != ' ';
+        words += (word_char && !in_word) ? 1u : 0u;
+        in_word = word_char;
+    }
+    return words;
+}
+
+// The part of the text to show now. Untimed cues show everything. Timed cues show the words whose
+// reveal time has been reached, in order. Words without a timing entry appear together with the
+// last timed one.
+inline std::string SubtitleVisibleText(const SubtitleCue& cue) {
+    if (cue.word_reveal_s.empty()) {
+        return cue.text;
+    }
+    const double age = cue.duration_s - cue.remaining_s;
+    std::size_t shown = 0u;
+    while (shown < cue.word_reveal_s.size() && cue.word_reveal_s[shown] <= age) {
+        ++shown;
+    }
+    if (shown == cue.word_reveal_s.size()) {
+        return cue.text;
+    }
+    std::size_t end = 0u;
+    for (std::size_t seen = 0u; seen < shown; ++seen) {
+        const std::size_t start = cue.text.find_first_not_of(' ', end);
+        if (start == std::string::npos) {
+            return cue.text;
+        }
+        const std::size_t space = cue.text.find(' ', start);
+        end = space == std::string::npos ? cue.text.size() : space;
+    }
+    return cue.text.substr(0u, end);
+}
 
 inline std::string FormatSubtitleCue(const SubtitleCue& cue, bool include_speaker) {
     std::string out;
@@ -436,7 +479,7 @@ inline std::string FormatSubtitleCue(const SubtitleCue& cue, bool include_speake
         out.append(cue.speaker);
         out.append(": ");
     }
-    out.append(cue.text);
+    out.append(SubtitleVisibleText(cue));
     return out;
 }
 
@@ -450,44 +493,35 @@ public:
                        std::string_view text,
                        double duration_s,
                        int priority = 0) {
-        const std::string sanitized_text = SanitizeSingleLineUtf8(text, kMaxSubtitleTextBytes);
-        if (sanitized_text.empty()) {
+        return PushCue(category, speaker, text, duration_s, {}, priority);
+    }
+
+    // A cue whose words appear at the given ages (seconds after the cue starts). It lasts exactly
+    // `window_s` (at most kMaxSubtitleDurationS, no minimum) so it never outlives the audio it
+    // captions. A non-positive or non-finite window is refused. Times are clamped into the window
+    // and made non-decreasing; with no times the cue is shown whole, for the window.
+    std::uint64_t PushTimed(CueCategory category,
+                            std::string_view speaker,
+                            std::string_view text,
+                            double window_s,
+                            std::vector<double> word_reveal_s,
+                            int priority = 0) {
+        if (!std::isfinite(window_s) || window_s <= 0.0) {
             return 0;
         }
-        const std::string sanitized_speaker =
-            SanitizeSingleLineUtf8(speaker, kMaxSubtitleSpeakerBytes);
-        const double safe_duration =
-            std::isfinite(duration_s)
-                ? std::clamp(duration_s, kMinSubtitleDurationS, kMaxSubtitleDurationS)
-                : 3.0;
-        if (m_active.size() >= m_max_active) {
-            std::size_t evict_index = 0;
-            for (std::size_t i = 1; i < m_active.size(); ++i) {
-                const bool lower_priority = m_active[i].priority < m_active[evict_index].priority;
-                const bool same_priority_older =
-                    m_active[i].priority == m_active[evict_index].priority &&
-                    m_active[i].id < m_active[evict_index].id;
-                if (lower_priority || same_priority_older) {
-                    evict_index = i;
-                }
-            }
-            if (priority < m_active[evict_index].priority) {
-                return 0;
-            }
-            m_active.erase(m_active.begin() + static_cast<std::ptrdiff_t>(evict_index));
+        const double window = (std::min)(window_s, kMaxSubtitleDurationS);
+        double previous = 0.0;
+        for (double& at : word_reveal_s) {
+            at = std::isfinite(at) ? std::clamp(at, previous, window) : previous;
+            previous = at;
         }
-
-        const std::uint64_t assigned_id = ++m_next_id;
-        m_active.push_back(SubtitleCue{
-            .id = assigned_id,
-            .category = category,
-            .speaker = sanitized_speaker,
-            .text = sanitized_text,
-            .duration_s = safe_duration,
-            .remaining_s = safe_duration,
-            .priority = priority,
-        });
-        return assigned_id;
+        return PushCue(category,
+                       speaker,
+                       text,
+                       window,
+                       std::move(word_reveal_s),
+                       priority,
+                       /*timed=*/true);
     }
 
     void Advance(double dt_s) {
@@ -518,6 +552,55 @@ public:
     }
 
 private:
+    std::uint64_t PushCue(CueCategory category,
+                          std::string_view speaker,
+                          std::string_view text,
+                          double duration_s,
+                          std::vector<double> word_reveal_s,
+                          int priority,
+                          bool timed = false) {
+        const std::string sanitized_text = SanitizeSingleLineUtf8(text, kMaxSubtitleTextBytes);
+        if (sanitized_text.empty()) {
+            return 0;
+        }
+        const std::string sanitized_speaker =
+            SanitizeSingleLineUtf8(speaker, kMaxSubtitleSpeakerBytes);
+        const double safe_duration =
+            timed ? duration_s
+                  : (std::isfinite(duration_s)
+                         ? std::clamp(duration_s, kMinSubtitleDurationS, kMaxSubtitleDurationS)
+                         : 3.0);
+        if (m_active.size() >= m_max_active) {
+            std::size_t evict_index = 0;
+            for (std::size_t i = 1; i < m_active.size(); ++i) {
+                const bool lower_priority = m_active[i].priority < m_active[evict_index].priority;
+                const bool same_priority_older =
+                    m_active[i].priority == m_active[evict_index].priority &&
+                    m_active[i].id < m_active[evict_index].id;
+                if (lower_priority || same_priority_older) {
+                    evict_index = i;
+                }
+            }
+            if (priority < m_active[evict_index].priority) {
+                return 0;
+            }
+            m_active.erase(m_active.begin() + static_cast<std::ptrdiff_t>(evict_index));
+        }
+
+        const std::uint64_t assigned_id = ++m_next_id;
+        m_active.push_back(SubtitleCue{
+            .id = assigned_id,
+            .category = category,
+            .speaker = sanitized_speaker,
+            .text = sanitized_text,
+            .duration_s = safe_duration,
+            .remaining_s = safe_duration,
+            .priority = priority,
+            .word_reveal_s = std::move(word_reveal_s),
+        });
+        return assigned_id;
+    }
+
     std::size_t m_max_active = kDefaultMaxActiveSubtitles;
     std::uint64_t m_next_id = 0;
     std::vector<SubtitleCue> m_active;

@@ -4,6 +4,7 @@
 #include "../../FarWorldReplay.h"
 #include "../../RenderInputs.h"
 #include "../../passes/PassUniformLocations.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "Resources.h"
 #include "core/Log.h"
@@ -14,10 +15,14 @@
 
 namespace Luminumbra::Rendering::Rhi {
 namespace {
+using Gl::program_name;
 using Gl::Resources;
 constexpr auto depth_key = "shadow_depth_cascades";
+constexpr auto background_key = "shadow_background";
 constexpr auto tint_key = "shadow_tint_cascades";
 constexpr auto quad_key = "shadow_quad";
+constexpr auto local_depth_key = "local_shadow_depth";
+constexpr auto local_target_key = "local_shadow_fbo";
 
 TextureDesc cascade_desc(u32 resolution, bool depth) {
     TextureDesc desc;
@@ -37,20 +42,24 @@ struct Atlas {
     GLuint depth, tint, depth_target, tint_target;
 };
 
-bool resolve(const RenderResourceRegistry& registry,
-             ShadowTargets targets,
-             u32 size,
-             Atlas& atlas) {
+bool current(const RenderResourceRegistry& registry, ShadowTargets targets, u32 size) {
     const auto matches = [&](const char* key, TextureHandle texture, StorageFormat format) {
         const auto* desc = registry.owned_texture_desc(key);
         return desc && desc->width == size && desc->height == size &&
                desc->layers == ShadowMap::CASCADE_COUNT && desc->format == format &&
                registry.texture(key) == texture;
     };
-    if (!matches(depth_key, targets.depth, StorageFormat::Depth32F) ||
-        !matches(tint_key, targets.tint, StorageFormat::RGBA8Unorm) ||
-        registry.fbo("shadow_fbo") != targets.depth_target ||
-        registry.fbo("shadow_tint_fbo") != targets.tint_target)
+    return matches(depth_key, targets.depth, StorageFormat::Depth32F) &&
+           matches(tint_key, targets.tint, StorageFormat::RGBA8Unorm) &&
+           registry.fbo("shadow_fbo") == targets.depth_target &&
+           registry.fbo("shadow_tint_fbo") == targets.tint_target;
+}
+
+bool resolve(const RenderResourceRegistry& registry,
+             ShadowTargets targets,
+             u32 size,
+             Atlas& atlas) {
+    if (!current(registry, targets, size))
         return false;
     atlas = {Resources::sampled_name(registry, targets.depth, ViewDimension::Array2D),
              Resources::sampled_name(registry, targets.tint, ViewDimension::Array2D),
@@ -90,10 +99,16 @@ bool publish(const RenderResourceRegistry& registry, ShadowMap& map, u32 resolut
                                 registry.texture(tint_key),
                                 registry.fbo("shadow_fbo"),
                                 registry.fbo("shadow_tint_fbo")};
-    Atlas atlas{};
-    if (!resolve(registry, targets, resolution, atlas))
-        return false;
-    clear_tint(atlas);
+    if (auto* device = PassResources::owner(targets.tint)) {
+        // Shadow draws look for the images by their handles, so there are no names to find.
+        if (!current(registry, targets, resolution) || !device->clear(targets.tint, 1))
+            return false;
+    } else {
+        Atlas atlas{};
+        if (!resolve(registry, targets, resolution, atlas))
+            return false;
+        clear_tint(atlas);
+    }
     map.targets = targets;
     map.resolution = resolution;
     map.owner = &registry;
@@ -154,32 +169,81 @@ GLint location(GLuint program, const char* name, GLenum type) {
     return static_cast<GLenum>(actual) == type ? glGetUniformLocation(program, name) : -1;
 }
 
-void draw_depth(const ShadowDraw& draw,
-                const Atlas& atlas,
-                TerrainParameters terrain,
-                GLint caster) {
+struct DepthParameters {
+    TerrainParameters terrain{};
+    GLint caster = -1;
+};
+
+// Checks the programs before anything is drawn.
+template<class Cache>
+bool depth_parameters(Cache& cache, const ShadowLayers& draw, DepthParameters& found) {
+    const auto terrain_program = program_name(draw.terrain);
+    if (!terrain_program || !draw.caller.valid() || draw.matrices.size() < draw.layers.size())
+        return false;
+    found.terrain = cache.terrain.Get(draw.terrain, [&] {
+        return TerrainParameters{location(terrain_program, "u_useInstanceOrigin", GL_INT),
+                                 location(terrain_program, "u_lightSpaceMatrix", GL_FLOAT_MAT4)};
+    });
+    if (found.terrain.origin < 0 || found.terrain.matrix < 0)
+        return false;
+    if (std::ranges::none_of(draw.layers, &ShadowLayer::caster))
+        return true;
+    const auto caster_program = program_name(draw.caster);
+    if (!caster_program)
+        return false;
+    found.caster = cache.caster.Get(
+        draw.caster, [&] { return location(caster_program, "u_lightSpaceMatrix", GL_FLOAT_MAT4); });
+    return found.caster >= 0;
+}
+
+void draw_depth(const ShadowLayers& draw,
+                GLuint image,
+                GLuint target,
+                DepthParameters found,
+                GLuint background = 0) {
+    glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
     const auto size = static_cast<GLsizei>(draw.resolution);
     glViewport(0, 0, size, size);
-    glBindFramebuffer(GL_FRAMEBUFFER, atlas.depth_target);
-    PreserveReplayObject(ReplayObjectKind::LayerFramebuffer, atlas.depth_target);
+    glBindFramebuffer(GL_FRAMEBUFFER, target);
+    PreserveReplayObject(ReplayObjectKind::LayerFramebuffer, target);
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
     glDepthFunc(GL_LESS);
     glClearDepth(1.0);
     glCullFace(GL_FRONT);
     bind_program(draw.terrain);
-    glUniform1i(terrain.origin, 1);
-    for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
-        const auto index = static_cast<std::size_t>(i);
+    glUniform1i(found.terrain.origin, 1);
+    for (std::size_t index = 0; index < draw.layers.size(); ++index) {
         if (!draw.layers[index].depth)
             continue;
-        glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, atlas.depth, 0, i);
-        glClear(GL_DEPTH_BUFFER_BIT);
-        glUniformMatrix4fv(terrain.matrix, 1, GL_FALSE, &draw.matrices[index][0][0]);
-        draw.submit_terrain(i);
+        const auto i = static_cast<int>(index);
+        glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, image, 0, i);
+        const auto load = draw.layers[index].load;
+        if (load == ShadowLoad::Clear) {
+            glClear(GL_DEPTH_BUFFER_BIT);
+            glUniformMatrix4fv(found.terrain.matrix, 1, GL_FALSE, &draw.matrices[index][0][0]);
+            draw.submit_terrain(i);
+        } else if (load == ShadowLoad::Save || load == ShadowLoad::Restore) {
+            const bool save = load == ShadowLoad::Save;
+            glCopyImageSubData(save ? image : background,
+                               GL_TEXTURE_2D_ARRAY,
+                               0,
+                               0,
+                               0,
+                               i,
+                               save ? background : image,
+                               GL_TEXTURE_2D_ARRAY,
+                               0,
+                               0,
+                               0,
+                               i,
+                               size,
+                               size,
+                               1);
+        }
         if (draw.layers[index].caster) {
             bind_program(draw.caster);
-            glUniformMatrix4fv(caster, 1, GL_FALSE, &draw.matrices[index][0][0]);
+            glUniformMatrix4fv(found.caster, 1, GL_FALSE, &draw.matrices[index][0][0]);
             draw.submit_caster(i);
             glCullFace(GL_FRONT);
             if (draw.caller.cull_enabled)
@@ -229,6 +293,43 @@ void draw_tint(const ShadowDraw& draw, const Atlas& atlas, GLuint quad, TintPara
     glDepthMask(GL_TRUE);
 }
 } // namespace
+
+TextureHandle
+create_shadow_background(RenderResourceRegistry& registry, u32 resolution, u32 layers) {
+    auto desc = cascade_desc(resolution, true);
+    desc.layers = layers;
+    desc.debug_label = "shadow.background";
+    return registry.create_texture(background_key, desc);
+}
+
+bool ShadowLayers::valid_loads(const RenderResourceRegistry& registry) const {
+    const auto* desc = background ? registry.owned_texture_desc(background_key) : nullptr;
+    if (background && (!desc || registry.texture(background_key) != background ||
+                       desc->format != StorageFormat::Depth32F || desc->width != resolution ||
+                       desc->height != resolution)) {
+        return false;
+    }
+    bool needsBackground = false;
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        const auto& layer = layers[i];
+        if (layer.caster && !layer.depth) {
+            return false;
+        }
+        if (layer.load == ShadowLoad::Clear) {
+            continue;
+        }
+        if (layers.size() != ShadowMap::CASCADE_COUNT || !layer.depth) {
+            return false;
+        }
+        if (layer.load != ShadowLoad::Keep) {
+            if (!desc || i >= desc->layers) {
+                return false;
+            }
+            needsBackground = true;
+        }
+    }
+    return !background || needsBackground;
+}
 
 bool init_shadow_map(RenderResourceRegistry& registry, ShadowMap& map) {
     ShadowTargets targets;
@@ -282,8 +383,10 @@ bool set_shadow_resolution(RenderResourceRegistry& registry, ShadowMap& map, u32
             RenderResourceRegistry::TargetExtent{depth_key, resolution, resolution},
             RenderResourceRegistry::TargetExtent{tint_key, resolution, resolution}};
         Atlas old{};
-        if (!resolve(registry, map.targets, map.resolution, old) ||
-            !registry.replace_targets(extents))
+        const bool known = PassResources::owner(map.targets.tint)
+                               ? current(registry, map.targets, map.resolution)
+                               : resolve(registry, map.targets, map.resolution, old);
+        if (!known || !registry.replace_targets(extents))
             return false;
     }
     return publish(registry, map, resolution);
@@ -301,6 +404,29 @@ GeometryHandle shadow_quad(RenderResourceRegistry& registry, const ShadowPassInp
     return registry.valid(input.pane) ? input.pane : GeometryHandle{};
 }
 
+LocalShadowTargets create_local_shadow(RenderResourceRegistry& registry, u32 resolution) {
+    auto desc = cascade_desc(resolution, true);
+    desc.layers = kLocalShadowFaces;
+    desc.debug_label = "shadow.local_depth";
+    LocalShadowTargets made{registry.create_texture(local_depth_key, desc), {}};
+    if (!made.depth)
+        return {};
+    FboDesc target;
+    target.attachments = {{AttachmentAspect::Depth, local_depth_key}};
+    target.no_color = true;
+    target.debug_label = "shadow.local_fbo";
+    made.target = registry.create_fbo(local_target_key, target);
+    if (!made.target)
+        destroy_local_shadow(registry, made);
+    return made;
+}
+
+void destroy_local_shadow(RenderResourceRegistry& registry, LocalShadowTargets& targets) {
+    (void)registry.release(targets.target);
+    (void)registry.release(targets.depth);
+    targets = {};
+}
+
 struct ShadowParameters::Storage {
     PassParameterCache<ProgramHandle, TerrainParameters> terrain;
     PassParameterCache<ProgramHandle, GLint> caster;
@@ -313,46 +439,37 @@ ShadowParameters::~ShadowParameters() = default;
 
 bool Gl::draw_shadow(const ShadowDraw& draw) {
     Atlas atlas{};
-    const auto terrain_program = program_name(draw.terrain);
-    if (!terrain_program || !draw.caller.valid() || draw.matrices.size() < draw.layers.size() ||
-        !resolve(draw.resources, draw.targets, draw.resolution, atlas))
+    const auto depth_layers = draw.depth_layers();
+    auto& cache = *draw.parameters.storage_;
+    DepthParameters depth;
+    if (!depth_layers.valid_loads(draw.resources) ||
+        !depth_parameters(cache, depth_layers, depth) ||
+        !resolve(draw.resources, draw.targets, draw.resolution, atlas)) {
         return false;
-    const bool panes = !draw.panes.empty();
-    bool any_tint = false, any_caster = false;
-    for (const auto& layer : draw.layers) {
-        if ((layer.caster && !layer.depth) || (panes && layer.tint != layer.depth))
-            return false;
-        any_caster |= layer.caster;
-        any_tint |= layer.tint;
     }
-    const auto caster_program = program_name(draw.caster);
-    const auto tint_program = program_name(draw.tint);
-    const auto quad = Resources::name(draw.resources, draw.quad);
-    if ((any_caster && !caster_program) ||
-        (panes && (!tint_program || !quad ||
-                   (draw.quad != Resources::imported_geometry(draw.resources, "glass_quad") &&
-                    (draw.quad != Resources::imported_geometry(draw.resources, quad_key) ||
-                     !valid_quad(quad))))) ||
-        (!panes && (draw.quad || draw.tint)))
+    GLuint background = 0;
+    if (draw.background) {
+        background =
+            Resources::sampled_name(draw.resources, draw.background, ViewDimension::Array2D);
+        if (!background) {
+            return false;
+        }
+    }
+    const bool panes = !draw.panes.empty();
+    const bool any_tint = std::ranges::any_of(draw.layers, &ShadowLayer::tint);
+    if ((panes && !any_tint) || (!panes && (draw.quad || draw.tint)))
         return false;
 
-    auto& cache = *draw.parameters.storage_;
-    const auto terrain = cache.terrain.Get(draw.terrain, [&] {
-        return TerrainParameters{location(terrain_program, "u_useInstanceOrigin", GL_INT),
-                                 location(terrain_program, "u_lightSpaceMatrix", GL_FLOAT_MAT4)};
-    });
-    if (terrain.origin < 0 || terrain.matrix < 0)
-        return false;
-    GLint caster = -1;
-    if (any_caster) {
-        caster = cache.caster.Get(draw.caster, [&] {
-            return location(caster_program, "u_lightSpaceMatrix", GL_FLOAT_MAT4);
-        });
-        if (caster < 0)
-            return false;
-    }
+    GLuint quad = 0;
     TintParameters tint{};
     if (any_tint && panes) {
+        const auto tint_program = program_name(draw.tint);
+        quad = Resources::name(draw.resources, draw.quad);
+        if (!tint_program || !quad ||
+            (draw.quad != Resources::imported_geometry(draw.resources, "glass_quad") &&
+             (draw.quad != Resources::imported_geometry(draw.resources, quad_key) ||
+              !valid_quad(quad))))
+            return false;
         tint = cache.tint.Get(draw.tint, [&] {
             return TintParameters{location(tint_program, "u_model", GL_FLOAT_MAT4),
                                   location(tint_program, "u_tint", GL_FLOAT_VEC3),
@@ -364,10 +481,32 @@ bool Gl::draw_shadow(const ShadowDraw& draw) {
     }
 
     ReplayRollback restore_raster([&draw]() noexcept { draw.caller.Restore(); });
-    glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
-    draw_depth(draw, atlas, terrain, caster);
+    draw_depth(depth_layers, atlas.depth, atlas.depth_target, depth, background);
     if (any_tint)
         draw_tint(draw, atlas, quad, tint);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return true;
+}
+
+bool Gl::draw_local_shadow(const LocalShadowDraw& draw) {
+    const auto& registry = draw.resources;
+    const auto* desc = registry.owned_texture_desc(local_depth_key);
+    DepthParameters depth;
+    if (!desc || desc->width != draw.faces.resolution || desc->height != draw.faces.resolution ||
+        desc->layers != kLocalShadowFaces || draw.faces.layers.size() != kLocalShadowFaces ||
+        registry.texture(local_depth_key) != draw.targets.depth ||
+        registry.fbo(local_target_key) != draw.targets.target ||
+        !draw.faces.valid_loads(registry) ||
+        !depth_parameters(*draw.parameters.storage_, draw.faces, depth)) {
+        return false;
+    }
+    const auto image =
+        Resources::sampled_name(registry, draw.targets.depth, ViewDimension::Array2D);
+    const auto target = Resources::name(registry, draw.targets.target);
+    if (!image || !target)
+        return false;
+    ReplayRollback restore_raster([&draw]() noexcept { draw.faces.caller.Restore(); });
+    draw_depth(draw.faces, image, target, depth);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     return true;
 }

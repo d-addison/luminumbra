@@ -346,6 +346,7 @@ TEST(FarWorldDiagnostics, SessionBenchmarkPreservesPublicationMetadata) {
     FillSessionManifest(*input);
     ProjectSessionManifest(*input, *output);
     ASSERT_TRUE(FarWorldReportState(*output).coverage_settled);
+    EXPECT_EQ(FarWorldDiagnosticJson(*output).at("coverage_settled"), true);
     ASSERT_NE(output->manifest_fingerprint, 0u);
     output->source_failure.source = FarWorldAuthorityProducer::Error::SourceReadExpired;
     EXPECT_FALSE(FarWorldReportState(*output).coverage_settled);
@@ -355,13 +356,14 @@ TEST(FarWorldDiagnostics, SessionBenchmarkPreservesPublicationMetadata) {
     output->source_failure = {};
     --output->serving_committed_generation;
     EXPECT_FALSE(FarWorldReportState(*output).coverage_settled);
+    EXPECT_EQ(FarWorldDiagnosticJson(*output).at("coverage_settled"), false);
     // An older serving cohort remains observable but cannot qualify as current.
     input->state.serving_serial = 6;
     input->state.serving_committed_generation = 8;
     ProjectSessionManifest(*input, *output);
     output->source_failure = {FarWorldAuthorityProducer::Error::SourceReadExpired,
                               FarFrozenCaptureError::DeadlineExceeded};
-    output->refresh_work = FarWorldRefreshWork{11, 12, 13, 14, 15, 16, 1.25};
+    output->refresh_work = FarWorldRefreshWork{11, 12, 13, 14, 15, 16, 1.25, 17};
     const auto diagnostic_work = FarWorldDiagnosticJson(*output)["refresh_work"];
     EXPECT_FALSE(FarWorldReportState(*output).coverage_settled);
     SampleRing ring(2);
@@ -394,6 +396,7 @@ TEST(FarWorldDiagnostics, SessionBenchmarkPreservesPublicationMetadata) {
                               {"source_decode_work", 13},
                               {"capture_work", 14},
                               {"admission_work", 15},
+                              {"admission_records", 17},
                               {"admission_height_observations", 16},
                               {"source_ms", 1.25}}));
     EXPECT_TRUE(parsed["far_world"]["frames"][1]["refresh_work"].is_null());
@@ -1819,4 +1822,33 @@ TEST(FarWorldHandoffDiagnostics, DrawArtifactKeepsServingChildIdentitiesAndAttem
         EXPECT_EQ(json["draws"][0]["children"][i]["content_hash"], 50 + i);
         EXPECT_EQ(json["draws"][0]["children"][i]["built_span"][1], 128 + i * 128);
     }
+}
+
+TEST(FarWorldHandoffDiagnostics, EqualIdentityStaleServingFlagSerializesAndResets) {
+    auto snapshot = std::make_unique<FarWorldHandoffDiagnosticSnapshot>();
+    snapshot->captured = true;
+    snapshot->state.world_epoch = 1;
+    snapshot->state.serving_serial = 1;
+    snapshot->state.target_serial = 2;
+    snapshot->tile_count = 1;
+    auto& tile = snapshot->tiles[0];
+    tile.key = {5, 0, 0};
+    auto& value = tile.observation;
+    auto& serving = value.serving.emplace();
+    auto& target = value.target.emplace();
+    serving.identity = target.identity = {1, 42, 0, tile.key, 1, 1};
+    value.serving_older_than_target = true;
+    EXPECT_TRUE(FarWorldHandoffDiagnosticJson(*snapshot)["tiles"][0]["serving_older_than_target"]
+                    .get<bool>());
+    // Clearing the stale flag after promotion restores current-serving diagnostics.
+    value.serving_older_than_target = false;
+    EXPECT_FALSE(FarWorldHandoffDiagnosticJson(*snapshot)["tiles"][0]["serving_older_than_target"]
+                     .get<bool>());
+    // Stale flag cannot report true without both serving and target present.
+    value.serving_older_than_target = true;
+    value.target.reset();
+    EXPECT_FALSE(FarWorldHandoffDiagnosticJson(*snapshot)["tiles"][0]["serving_older_than_target"]
+                     .get<bool>());
+    snapshot->Reset();
+    EXPECT_FALSE(snapshot->tiles[0].observation.serving_older_than_target);
 }

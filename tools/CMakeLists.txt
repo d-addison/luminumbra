@@ -17,8 +17,70 @@ if(MINGW)
 endif()
 endif()
 
+# The shaders of the Vulkan backend, compiled with the game and placed beside it.
+if(LUMINUMBRA_ENABLE_DILIGENT AND NOT LUMINUMBRA_ENGINE_ONLY)
+    add_executable(luminumbra_vulkan_modules rendering/vulkan_modules.cpp)
+    target_include_directories(luminumbra_vulkan_modules PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    target_include_directories(luminumbra_vulkan_modules SYSTEM PRIVATE
+        "${diligentcore_SOURCE_DIR}/Graphics/ShaderTools/include"
+        "${diligentcore_SOURCE_DIR}/ThirdParty/SPIRV-Tools/include")
+    target_link_libraries(luminumbra_vulkan_modules PRIVATE
+        luminumbra_rhi_vulkan Diligent-ShaderTools SPIRV-Tools-static nlohmann_json::nlohmann_json)
+    luminumbra_configure_first_party_target(luminumbra_vulkan_modules)
+    luminumbra_pin_fp_determinism(luminumbra_vulkan_modules)
+    if(MINGW)
+        target_link_options(luminumbra_vulkan_modules PRIVATE -municode)
+    endif()
+    file(GLOB _vulkan_shader_files CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/res/shaders/*.vert" "${CMAKE_SOURCE_DIR}/res/shaders/*.frag"
+        "${CMAKE_SOURCE_DIR}/res/shaders/*.comp" "${CMAKE_SOURCE_DIR}/res/shaders/*.glsl")
+    set(LUMINUMBRA_VULKAN_MODULES "${CMAKE_BINARY_DIR}/bin/vulkan.modules" CACHE INTERNAL
+        "Vulkan shaders compiled with the game")
+    add_custom_command(OUTPUT "${LUMINUMBRA_VULKAN_MODULES}"
+        COMMAND luminumbra_vulkan_modules --root "${CMAKE_SOURCE_DIR}"
+            --out "${LUMINUMBRA_VULKAN_MODULES}"
+        DEPENDS luminumbra_vulkan_modules ${_vulkan_shader_files}
+            "${CMAKE_CURRENT_SOURCE_DIR}/ci/shader_programs.json"
+        COMMENT "Compiling the Vulkan shaders" VERBATIM)
+    add_custom_target(vulkan_modules ALL DEPENDS "${LUMINUMBRA_VULKAN_MODULES}")
+endif()
+
 option(LUMINUMBRA_BUILD_TOOLS "Build optional command-line content tools" OFF)
 if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
+    # Embed exact bytes, including CRLF, without raw delimiters or MSVC literal limits.
+    set(_particle_schema "${CMAKE_SOURCE_DIR}/docs/schemas/particle-system.v1.schema.json")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_particle_schema}")
+    file(READ "${_particle_schema}" _particle_hex HEX)
+    string(REPEAT "[0-9a-f]" 32 _particle_line)
+    string(REGEX REPLACE "(${_particle_line})" "\\1\n" _particle_hex "${_particle_hex}")
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _particle_bytes "${_particle_hex}")
+    set(_particle_generated "${CMAKE_BINARY_DIR}/generated/particles")
+    file(MAKE_DIRECTORY "${_particle_generated}")
+    file(CONFIGURE OUTPUT "${_particle_generated}/ParticleSchema.h" CONTENT [=[
+#pragma once
+namespace Luminumbra::Authoring {
+inline constexpr unsigned char kParticleSchema[] = {
+@_particle_bytes@
+0};
+}
+]=] @ONLY)
+    add_library(luminumbra_particle_format STATIC
+        ../src/luminumbra_common/authoring/ParticleSystemData.cpp
+        ../src/luminumbra_common/authoring/ParticleBake.cpp)
+    target_include_directories(luminumbra_particle_format
+        PUBLIC "${CMAKE_SOURCE_DIR}/src" PRIVATE "${_particle_generated}")
+    target_link_libraries(luminumbra_particle_format
+        PUBLIC nlohmann_json::nlohmann_json luminumbra_file_support)
+    luminumbra_configure_first_party_target(luminumbra_particle_format)
+    luminumbra_pin_fp_determinism(luminumbra_particle_format)
+
+    add_executable(lumfx lumfx/main.cpp)
+    target_link_libraries(lumfx PRIVATE luminumbra_particle_format)
+    luminumbra_configure_first_party_target(lumfx)
+    if(MINGW)
+        target_link_options(lumfx PRIVATE -municode)
+    endif()
+
     add_executable(luminumbra_active_regions_bench active_regions_bench.cpp)
     target_include_directories(luminumbra_active_regions_bench PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_link_libraries(luminumbra_active_regions_bench PRIVATE luminumbra_common)
@@ -59,6 +121,7 @@ configure_file("${kit_finish_template}" "${kit_finish_header}" @ONLY)
 file(SHA256 "${kit_finish_header}" kit_finish_header_digest)
 file(WRITE "${kit_finish_header}.sha256" "${kit_finish_template_digest}\n${kit_finish_header_digest}\n")
 add_library(kit_mesh_codec STATIC kit/KitMeshCodec.cpp)
+target_include_directories(kit_mesh_codec PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_include_directories(kit_mesh_codec SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor/cgltf")
 target_link_libraries(kit_mesh_codec PRIVATE meshoptimizer nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(kit_mesh_codec)
@@ -115,6 +178,10 @@ luminumbra_pin_fp_determinism(kit_lod)
 
 add_executable(asset_processor
     asset_processor.cpp
+    ActionCompression.cpp
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/ActionSet.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/AnimationRuntime.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/BodyPose.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/materials/PhysicalMaterial.cpp"
     morph_asset_processor.cpp
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/BodyRootPath.cpp"
@@ -134,9 +201,18 @@ target_include_directories(asset_processor SYSTEM PRIVATE
 )
 # Vendor headers are SYSTEM includes: third-party code (stb, meshoptimizer)
 # is not held to the project's -Werror warning policy.
-target_link_libraries(asset_processor PRIVATE kit_lod kit_finish luminumbra_matlib meshoptimizer stb_headers nlohmann_json::nlohmann_json)
+target_link_libraries(asset_processor PRIVATE kit_lod kit_finish luminumbra_matlib meshoptimizer
+    stb_headers nlohmann_json::nlohmann_json entt)
 
 if(NOT LUMINUMBRA_ENGINE_ONLY)
+# CPU-only arrangement of one place, checked by tools/places/check_places.py.
+add_executable(luminumbra_places_arrange_dump places_arrange_dump.cpp)
+target_include_directories(luminumbra_places_arrange_dump PRIVATE ../src)
+target_link_libraries(luminumbra_places_arrange_dump PRIVATE luminumbra_common)
+luminumbra_configure_first_party_target(luminumbra_places_arrange_dump)
+luminumbra_pin_fp_determinism(luminumbra_places_arrange_dump)
+luminumbra_baseline_startup("${CMAKE_CURRENT_SOURCE_DIR}/places_arrange_dump.cpp")
+
 # CPU-only station discovery uses the common query surface without a server lifecycle.
 add_executable(luminumbra_station_discovery station_discovery.cpp HydroDomain.cpp)
 target_link_libraries(luminumbra_station_discovery PRIVATE luminumbra_common)
@@ -201,9 +277,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTI
     if(TARGET luminumbra_render_static)
         target_sources(kit_turntable PRIVATE
             ../src/luminumbra_common/animation/MorphMesh.cpp
+            ../src/luminumbra_common/materials/PhysicalMaterial.cpp
             ../src/luminumbra_common/core/FilesystemPath.cpp)
         target_compile_definitions(kit_turntable PRIVATE LUMINUMBRA_TURNTABLE_STANDALONE)
-        target_link_libraries(kit_turntable PRIVATE luminumbra_render_static glad glm spdlog entt nlohmann_json)
+        target_link_libraries(kit_turntable PRIVATE luminumbra_matlib luminumbra_render_static
+            luminumbra_prefab_runtime glad glm spdlog entt nlohmann_json)
     else()
         target_sources(kit_turntable PRIVATE
             ../src/luminumbra_common/authoring/PrefabScene.cpp
@@ -2917,6 +2995,7 @@ add_custom_command(OUTPUT "${kit_checker}"
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/asset_kit.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/physical_materials.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/matlib.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/cover_surface.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_finish.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_finish.json"
             "${CMAKE_CURRENT_SOURCE_DIR}/blender/kit_geometry.py"

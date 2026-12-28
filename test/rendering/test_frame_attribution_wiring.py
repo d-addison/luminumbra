@@ -378,6 +378,11 @@ class PlayerControllerRelease(unittest.TestCase):
     def setUp(self):
         self.main = read(CLIENT / "main_client.cpp")
 
+    def solo_quit(self):
+        callback = block(self.main, "WirePauseMenu(window, *g_uiManager, [&]")
+        self.assertIn("together->Leave();", block(callback, "if (gameSession.visiting())"))
+        return block(callback, "} else {")
+
     def test_release_leaves_the_free_camera_before_the_player_is_destroyed(self):
         release = compact(block(self.main, "auto release_player_controller ="))
         self.assertIn("if (g_camera) g_app.hud.freeCamera.Exit(*g_camera); "
@@ -392,7 +397,7 @@ class PlayerControllerRelease(unittest.TestCase):
         self.assertIn(reset, release)
 
     def test_quit_to_menu_releases_the_player_before_the_menu_preview(self):
-        quit_body = block(self.main, 'else if (act == "quit")')
+        quit_body = self.solo_quit()
         self.assertLess(quit_body.index("release_player_controller();"),
                         quit_body.index("GameState::MAIN_MENU"))
 
@@ -410,19 +415,20 @@ class PlayerControllerRelease(unittest.TestCase):
                       "m_weather_intensity = classification.intensity;", driven)
 
     def test_save_refusals_keep_the_player_and_free_camera(self):
-        quit_body = block(self.main, 'else if (act == "quit")')
+        quit_body = self.solo_quit()
         retirement = quit_body.index("release_player_controller();")
         self.assertIn("return;", block(quit_body, "if (!gameSession->SaveWorld())"))
         self.assertLess(quit_body.index("if (!gameSession->SaveWorld())"), retirement)
-        self.assertRegex(quit_body[:retirement],
-                         r"if \(!session_persistence_allowed\(\)\)\s+return;")
+        guard = block(quit_body[:retirement], "if (!session_persistence_allowed())")
+        self.assertEqual(compact(guard), "return;")
 
     def test_every_controller_retirement_uses_the_shared_release(self):
         # Includes quit, benchmark quit, immediate and staged load/create,
         # adopted-world refusal, rollback-to-menu and final shutdown.
         self.assertEqual(self.main.count("g_localPlayer.reset();"), 1)
+        self.assertIn("release_player_controller();", self.solo_quit())
         for marker in ("auto finish_world_replacement =", "auto refuse_world_entry =",
-                       "auto finish_world_entry =", 'else if (act == "quit")',
+                       "auto finish_world_entry =",
                        "auto drain_entry =", "auto return_entry_to_menu =",
                        "if (saved && main_menu)"):
             with self.subTest(site=marker):
@@ -749,7 +755,8 @@ class NamedPassWiring(unittest.TestCase):
         create = compact(block(registry, 'RenderResourceRegistry::create_texture('))
         self.assertIn('glBindTexture(target, gl_id)', block(registry, 'bool allocate_texture_storage('))
         self.assertLess(create.index('allocate_texture_storage(owned.gl_id, owned.desc)'),
-                        create.index('label_gl_object( GL_TEXTURE, owned.gl_id, desc.debug_label'))
+                        create.index('label_gl_object(GL_TEXTURE, owned.gl_id, label)'))
+        self.assertIn('label = desc.debug_label ? std::string(desc.debug_label) :', create)
 
     def test_shader_program_names_survive_cache_hits_and_reload(self):
         shader = read(CLIENT / 'rendering/Shader.cpp')
@@ -1479,6 +1486,8 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("exempt", 'Opt-in identity snapshot variant; developer diagnostics are off by default.'),
         ('rendering/rhi/gl/DebugView.cpp', 'DebugView::execute'):
             ("exempt", 'Opt-in contribution view variant; developer diagnostics are off by default.'),
+        ('rendering/rhi/gl/DebugView.cpp', 'DebugView::draw_without_opengl'):
+            ("exempt", 'The same opt-in views on Vulkan; developer diagnostics are off by default.'),
         ('rendering/passes/LightingPass.cpp', 'LightingPass::prepare_contributions'):
             ("exempt", 'Opt-in LUMIN_DIAG_CONTRIBUTIONS variant; developer diagnostics are off by default.'),
         ('rendering/passes/GBufferPass.cpp', 'GBufferPass::execute'):
@@ -1597,8 +1606,17 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertIn("renderer.set_authored_static_draws({});",
                       block(panel, "void KitBrowserPanel::Restore("))
         begin = compact(block(panel, "void KitBrowserPanel::BeginFrame("))
-        self.assertIn("if (!visible && !capture && browser.Active()) Stop();", begin)
-        self.assertIn("if (sceneCapture && !capture) { if (const auto setting = Core::ReadEnvironment(", begin)
+        # The decisions live in KitPreviewPlan (unit-tested in kit_browser_test). The panel
+        # must act only on the plan: ground items may not gate Restore or the preview branch.
+        self.assertIn("KitPreviewPlan::Begin( {browser.Active(), capture, sceneCapture, visible, placed != nullptr})", begin)
+        self.assertIn("if (plan.stopHidden) Stop();", begin)
+        self.assertIn("if (plan.restoreRenderer) Restore(renderer);", begin)
+        self.assertIn("if (plan.beginCapture) { if (const auto setting = Core::ReadEnvironment(", begin)
+        self.assertNotIn("browser.Active()) Restore", begin)
+        submit = compact(block(panel, "bool KitBrowserPanel::Submit("))
+        self.assertIn("if (KitPreviewPlan::EntersPreview(browser.Active(), count)) {", submit)
+        self.assertIn("const auto failure = KitPreviewPlan::OnPreviewFailure(capture);", submit)
+        self.assertIn("if (failure.restoreRenderer) Restore(renderer); if (failure.rethrow) throw;", submit)
         self.assertIn('Core::ReadEnvironment("LUMIN_KIT_PREVIEW")', read(ROOT / panel_file))
         main = compact(read(CLIENT / "main_client.cpp"))
         # main only clears draws. World kits reach the renderer through Submit, and startup
@@ -2008,6 +2026,21 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn('workload_observation_json', writer)
         self.assertIn('{"settling_passes", reload_settling_passes}', self.main)
 
+    def test_entry_charges_uncached_scatter_to_the_water_budget_before_rendering(self):
+        update = block(self.main, "static void UpdateFoliageScatter(")
+        call = update.index("g_app.foliage.columns.update(")
+        self.assertIn("admit, need_water", compact(update[call:]))
+        preload = block(self.main, "auto wait_for_world_presentation =")
+        # The water part is pumped in slices and ends the frame, so the shared
+        # budget starts again for the scatter that follows it.
+        water = preload.index("PresentInitialWaterNear(")
+        scatter = preload.index("UpdateFoliageScatter(g_app,")
+        render = preload.index("renderPipeline.render_frame(")
+        self.assertRegex(preload[water:scatter],
+                         r"if \(!prepared \|\| entry_water_prepared\)\s*return true;")
+        self.assertIn("std::ref(work)", preload[scatter:render])
+        self.assertRegex(preload[scatter:render], r"if \(yield_before_render\(\)\)\s*return true;")
+
     def test_all_foliage_update_callers_supply_free_camera(self):
         calls = re.findall(r"UpdateFoliageScatter\(g_app,(.*?)\);", self.main, re.S)
         self.assertEqual(len(calls), 3)
@@ -2016,7 +2049,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertEqual(len(preload_calls), 1)
         self.assertEqual(compact(preload_calls[0]),
                          "root_dir, scenario_config, g_camera.get(), gameSession.get(), "
-                         "renderPipeline, false, scatter_ms, foliage_ms")
+                         "renderPipeline, false, scatter_ms, foliage_ms, std::ref(work)")
         gameplay_calls = [call for call in calls if call != preload_calls[0]]
         self.assertEqual(len(gameplay_calls), 2)
         for call in gameplay_calls:
@@ -2026,15 +2059,50 @@ class FrameAttributionWiring(unittest.TestCase):
                              ("scatter_ms, foliage_ms" if "rb_scatter_ms" not in call
                               else "rb_scatter_ms, rb_foliage_ms"))
 
+    def test_foliage_column_cache_carries_admission_budget_and_defers_water_capture(self):
+        sig_start = self.main.index("static void UpdateFoliageScatter(")
+        header = self.main[sig_start:self.main.index("{", sig_start)]
+        update = block(self.main, "static void UpdateFoliageScatter(")
+        self.assertIn("const std::function<bool()>& admit = nullptr", header)
+        self.assertIn("StageTimer scatter_timer(rb_scatter_ms, true);", update)
+        call = update.index("g_app.foliage.columns.update(")
+        guard = update.index("if (!g_app.foliage.columns.complete())", call)
+        stop = update.index("scatter_timer.stop();", call)
+        rebuild = update.index("foliage->rebuild_instances(", call)
+        plants = update.index("g_app.kits.UpdatePlants(", call)
+        self.assertIn("admit, need_water", compact(update[call:guard]))
+        self.assertIn("return;", update[guard:stop])
+        self.assertLess(guard, stop)
+        self.assertLess(stop, rebuild)
+        self.assertLess(rebuild, plants)
+        self.assertIn("foliage->contributes_to_scatter(column, g_camera->Position)", update)
+        self.assertIn("g_app.kits.NeedsPlants(*foliage, column, g_camera->Position)", update)
+        self.assertIn("foliage->has_finished_ground_samples(column)", update)
+        surface = read(CLIENT / "rendering/FoliageSurface.cpp")
+        cache = block(surface, "FoliageColumnCache::update(")
+        miss = cache.index("if (miss)")
+        miss_guard = cache.index("if (admit && !admit())", miss)
+        terrain = cache.index("TerrainColumn(world, chunk->get_coords())", miss)
+        self.assertLess(miss_guard, terrain)
+        self.assertIn("return visible;", cache[miss_guard:terrain])
+        self.assertLess(cache.index("entries.emplace("), cache.index("visible.resize(count);"))
+        self.assertLess(cache.index("visible.resize(count);"), cache.index("last_complete = true;"))
+        observe = block(surface, "FoliageWaterStamp::observe(")
+        self.assertIn("selected->water_geometry_revision()", observe)
+        self.assertNotIn("water_revision()", observe)
+        finished = block(self.foliage, "FoliagePass::finished_ground_samples(")
+        self.assertIn("if (refresh_water_mask(chunk, surface_key))", finished)
+        self.assertIn("cached->second.visibility_dirty = true;", finished)
+
     def test_capture_simulation_decision_covers_ticks_physics_and_water(self):
         main = compact(self.main)
         self.assertIn('const bool fixed_view_capture = benchmark_v3 && !traversal && '
                       'g_app.capture.profile_fly_seconds <= 0.0 && '
                       'g_app.capture.timelapse_frames <= 0;', main)
-        self.assertIn('const bool simulate_frame = !timelapse_waiting && !scenario_config.temporal_audit && Measurement::frame_simulation_enabled('
+        self.assertIn('const bool simulate_frame = !timelapse_held && !scenario_config.temporal_audit && Measurement::frame_simulation_enabled('
                       'benchmark_v4, traversal.has_value(), fixed_view_capture, measuring_v3, '
                       'g_app.hud.paused, g_app.capture.timeScale);', main)
-        self.assertIn('const bool advance_frame_simulation = !timelapse_waiting && !scenario_config.temporal_audit && (!g_rb_active || simulate_frame);', main)
+        self.assertIn('const bool advance_frame_simulation = !timelapse_held && !scenario_config.temporal_audit && (!g_rb_active || simulate_frame);', main)
         session = block(self.main, 'if (!scenario_config.networked_session_smoke())')
         ticking = block(session, 'if (simulate_frame)')
         self.assertEqual(session.count('gameSession->TickSimulation('),
@@ -2046,7 +2114,11 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn('g_app.capture.profile_fly_seconds > 0.0 && g_localPlayer && g_camera && '
                       'advance_frame_simulation)', main)
         anchors = block(session, 'if (advance_frame_simulation)')
-        self.assertEqual(anchors.count('SetLocalPlayerSimulationPosition('), 2)
+        # The camera's, the player's, and the spawn point's while real animals are photographed.
+        self.assertEqual(anchors.count('SetLocalPlayerSimulationPosition('), 3)
+        self.assertIn('if (PhotographsWildlife(g_app, gameSession.get())) '
+                      'gameSession->SetLocalPlayerSimulationPosition( '
+                      'gameSession->GetMetadata().spawnPoint, true);', compact(anchors))
         # The streaming call stays outside the tick gate on held warmup/menu frames.
         self.assertNotIn('GetWorldSystem()->update(', ticking)
         self.assertIn('gameSession->GetWorldSystem()->update(gameSession->GetRegistry(), '
@@ -2151,7 +2223,8 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertRegex(compact(self.main),
                          r"menuPreviewState.schedule = \{\}; "
                          r"menuPreviewState.last_menu_frame = \{\}; "
-                         r"//[^\n]*? if \(g_app.capture.timelapse_creatures\) "
+                         r"//[^\n]*? if \(g_app.capture.timelapse_creatures && "
+                         r"!UsesRegionalWildlife\(\*gameSession\)\) "
                          r"DrawCreatureNameplates\(")
 
     def test_timelapse_day_drift_overrides_live_clock_by_frame_order(self):
@@ -2518,7 +2591,9 @@ class FrameAttributionWiring(unittest.TestCase):
             self.assertIn(f"Program {member}{{}};", atmosphere)
         backend = read(CLIENT / "rendering/rhi/gl/Atmosphere.cpp")
         self.assertIn("dispatch_lut(const Program& program", backend)
-        self.assertIn("Gl::dispatch({.program = program.handle()", block(backend, "bool dispatch_lut("))
+        dispatch = block(backend, "bool dispatch_lut(")
+        self.assertIn("ComputeDispatch command{.program = program.handle()", dispatch)
+        self.assertIn("Gl::dispatch(command)", dispatch)
         self.assertIn("m_atmosphere.prewarm(kAtmosphereKernels)",
                       block(read(CLIENT / "rendering/SkyAtmosphereLut.ipp"),
                             "void SkyAtmosphereLut::prewarm_gpu_compute("))
@@ -2636,7 +2711,21 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("bool rendered = false;", refresh)
         preview = compact(block(refresh, "if (previewActive)"))
         self.assertEqual(preview,
-                         "rendered = worldgenPreview->render_to_backbuffer(renderPipeline, render_delta);")
+                         "if (uiManager && worldgenPreview) DrawCharacterPreview(app, window, "
+                         "render_delta, renderPipeline, *uiManager, *worldgenPreview); rendered = "
+                         "worldgenPreview->render_to_backbuffer(renderPipeline, render_delta);")
+        # A replayed frame leaves the figure alone, and so does a refused one: the diorama refuses
+        # only without a world, and then the figure returns before it moves or draws.
+        source = read(CLIENT / "app/MenuScreens.cpp")
+        self.assertEqual(source.count("DrawCharacterPreview("), 2)
+        figure = compact(block(source, "void DrawCharacterPreview("))
+        self.assertIn("auto* world = diorama.figure_world(); if (!state.active || !world) {", figure)
+        self.assertLess(figure.index("!world"), figure.index("figure.Advance(delta);"))
+        self.assertLess(figure.index("!world"), figure.index("figure.Draw("))
+        # Only the diorama's frame moves the sky and the weather.
+        draw = compact(read(CLIENT / "game/CharacterPreviewDraw.cpp"))
+        self.assertEqual(draw.count("pipeline.render_frame("), 1)
+        self.assertIn("pipeline.render_frame(m_scene, world, camera, 0.0f, false);", draw)
         scenic = compact(block(refresh, "else"))
         self.assertTrue(scenic.endswith("rendered = true;"))
         self.assertLess(scenic.index("renderPipeline.render_frame("), scenic.index("rendered = true;"))
@@ -3163,8 +3252,7 @@ class FrameAttributionWiring(unittest.TestCase):
         constructor = block(pipeline, "RenderPipeline::RenderPipeline()")
         self.assertIn("m_foliage_pass->begin_ground_frame();", constructor)
         render = block(pipeline, "void RenderPipeline::render_frame(")
-        self.assertIn("m_prev_time = static_cast<float>(Client::presentation_clock().now(glfwGetTime));",
-                      render)
+        self.assertIn("m_prev_time = m_wall_clock_time;", render)
         self.assertEqual(render.count("m_foliage_pass->begin_ground_frame();"), 1)
         self.assertGreater(render.index("m_foliage_pass->begin_ground_frame();"),
                            render.index("dispatch_stages(camera, deferred_only_capture);"))
@@ -3401,7 +3489,11 @@ class FrameAttributionWiring(unittest.TestCase):
         main = read(CLIENT / "main_client.cpp")
         stage = main.split("case WorldEntryStage::PrepareHorizon:", 1)[1].split(
             "case WorldEntryStage::Activate:", 1)[0]
-        self.assertEqual(main.count("renderPipeline.prewarm_lazy_programs();"), 1)
+        # A visited world has no entry stages, so entering it builds the programs itself.
+        visit = block(main, "const auto enter_visited_world =")
+        self.assertEqual(stage.count("renderPipeline.prewarm_lazy_programs();"), 1)
+        self.assertEqual(visit.count("renderPipeline.prewarm_lazy_programs();"), 1)
+        self.assertEqual(main.count("renderPipeline.prewarm_lazy_programs();"), 2)
         self.assertLess(stage.index("return WorldEntryResult::Failed;"),
                         stage.index("renderPipeline.prewarm_lazy_programs();"))
         self.assertRegex(compact(read(CLIENT / "rendering/RenderPipeline.h")),
@@ -3767,7 +3859,8 @@ class FrameAttributionWiring(unittest.TestCase):
         data = json.loads(read(ROOT / "test/fixtures/deterministic-work-budgets.json"))
         self.assertEqual(data["schema"], "luminumbra.deterministic_work_budgets.v1")
         self.assertEqual(set(data["limits"]),
-                         {"idle", "foliage", "simulation", "terrain_upload", "water_upload"})
+                         {"idle", "foliage", "simulation", "terrain_upload", "water_upload",
+                          "worldgen_sampling", "session_digest", "regional_seed_staging"})
         for limits in data["limits"].values():
             self.assertTrue(limits)
             for name, limit in limits.items():
@@ -3837,7 +3930,6 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("new SHIELD_WorldSystem(*this, WaterSeedSamplerTag{})", capture)
         constructor = compact(block(world, "SHIELD_WorldSystem::SHIELD_WorldSystem("
                                     "const SHIELD_WorldSystem& source"))
-        self.assertIn("hydro_lock(source.m_hydro_mutex)", constructor)
         self.assertIn("m_hydro_cache = source.m_hydro_cache", constructor)
         self.assertIn("m_job_system(nullptr)", world)
         self.assertIn("m_params(source.m_params)", world)
@@ -3875,7 +3967,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertLess(mesh.index("mesh_batch.chunks.push_back("), mesh.index(request))
         self.assertLess(mesh.index(request), mesh.index("lane_jobs.emplace_back("))
         worker = compact(block(mesh_source, "lane_jobs.emplace_back("))
-        compute = "ComputeHighWaterSeedInputs(*seed_inputs, scratch.get_coords(), *this);"
+        compute = "ComputeHighWaterSeedColumn( *seed_inputs, scratch.get_coords(), WaterSeedSite::MeshingScratch);"
         self.assertIn(compute, worker)
         self.assertLess(worker.index("acquire_worldgen_sample_scope()"), worker.index(compute))
         self.assertNotIn("request_water_seed_inputs", worker)
@@ -3890,7 +3982,7 @@ class FrameAttributionWiring(unittest.TestCase):
         preparation = compact(block(worker_source, "if (prepare_water)"))
         self.assertLess(preparation.index("stage_water_seed_inputs({})"),
                         preparation.index("request_water_seed_inputs(*chunk)"))
-        self.assertIn("ComputeHighWaterSeedInputs(*inputs, coords, *this);", preparation)
+        self.assertIn("ComputeHighWaterSeedColumn(*inputs, coords, WaterSeedSite::DurableLoad);", preparation)
         restore = compact(block(world, "bool SHIELD_WorldSystem::restore_authoritative_chunk("))
         self.assertIn("read_committed_chunk(coords, true)", restore)
         self.assertLess(restore.index("take_water_seed_inputs()"),
@@ -4114,8 +4206,10 @@ class CloudRenderingWiring(unittest.TestCase):
         fade = block(source, "float cloudHorizonFade(")
         expression = re.search(r"return (.*?);", fade, re.S).group(1)
         march = block(source, "vec3 renderClouds(")
-        self.assertIn("if (viewDir.y <= 0.0) return baseColor;", march)
-        self.assertIn("cloudHorizonFade(viewDir.y, structureWeight)", march)
+        self.assertNotIn("if (viewDir.y <= 0.0) return baseColor;", march)
+        self.assertIn("float elevation = abs(viewDir.y);", march)
+        self.assertIn("cloudHorizonFade(elevation, structureWeight)", march)
+        self.assertIn("smoothstep(0.0, 60.0, insideDepth)", march)
         for structure in (0.0, 0.5, 1.0):
             def sample(elevation):
                 return self.scalar(expression, elevation=elevation, structureWeight=structure)
@@ -4124,6 +4218,62 @@ class CloudRenderingWiring(unittest.TestCase):
             self.assertLess(sample(0.00001), 1e-6)
             self.assertLess(abs(sample(0.020001) - sample(0.019999)), 0.0001)
             self.assertEqual(sample(1.0), 1.0)
+
+    def test_cloud_intersection_clips_both_signed_plane_hits_to_the_forward_ray(self):
+        march = compact(block(read(ROOT / "res/shaders/skybox.frag"), "vec3 renderClouds("))
+        self.assertIn("float toBase = cloudSlabBottom() - u_cloudEye.y;", march)
+        self.assertIn("float toTop = cloudSlabTop() - u_cloudEye.y;", march)
+        self.assertIn("float insideDepth = min(-toBase, toTop);", march)
+        self.assertIn("if (elevation < 1e-6) { if (insideDepth <= 0.0) return baseColor;", march)
+        self.assertIn("if (tExit <= tEnter) return baseColor;", march)
+        self.assertIn("if (insideDepth > 0.0) tExit = min(tExit, kInsideReach);", march)
+        self.assertIn("vec3 p = u_cloudEye + viewDir * t;", march)
+        signed = march[march.index("float baseHit ="):]
+        expressions = {key: re.search(rf"\b{key} = ([^;]+);", signed).group(1)
+                       for key in ("baseHit", "topHit", "tEnter", "tExit")}
+        for eye, direction, expected in (
+            (500, 1, (400, 820)), (500, -1, None), (900, -1, None),
+            (1110, 1, (0, 210)), (1110, -1, (0, 210)),
+            (1320, -1, (0, 420)), (1320, 1, None),
+            (1500, -.5, (360, 1200)), (1500, 1, None),
+        ):
+            values = dict(toBase=900 - eye, toTop=1320 - eye, dy=direction, min=min, max=max)
+            for key, expression in expressions.items():
+                values[key] = self.scalar(expression.replace("viewDir.y", "dy"), **values)
+            start, end = values["tEnter"], values["tExit"]
+            self.assertEqual((start, end) if end > start else None, expected, (eye, direction))
+
+    def test_one_projected_cloud_field_serves_every_receiver(self):
+        shaders = ROOT / "res/shaders"
+        renderer = CLIENT / "rendering"
+        pipeline = read(renderer / "RenderPipeline.cpp")
+        self.assertEqual(pipeline.count("m_lighting_pass->prepare_cloud_shadows("), 1)
+        for name in ("foliage", "water"):
+            context = block(pipeline, f"RenderContext RenderPipeline::make_{name}_context(")
+            self.assertIn("ctx.cloud_field = m_frame_lighting_ctx.cloud_field;", context)
+            self.assertIn("ctx.cloud_state = m_cloud_state;", context)
+        for file, point in (("lighting_pass", "FragPos"), ("foliage", "fs_in.worldPos"),
+                            ("water", "fs_in.world_pos")):
+            source = read(shaders / (file + ".frag"))
+            self.assertIn('#include "cloud_shadow.glsl"', source)
+            self.assertEqual(source.count(f"cloudShadow({point})"), 1)
+            self.assertNotIn("cloud_fbm", source)
+        field = read(shaders / "cloud_shadow.glsl")
+        self.assertEqual(field.count("textureLod(u_cloudField,"), 1)
+        self.assertNotIn("noise", field)
+        for file in ("LightingPass", "WaterPass"):
+            source = read(renderer / "passes" / (file + ".cpp"))
+            self.assertIn('"u_cloudField", ctx.cloud_field.texture', source)
+            self.assertIn('"u_cloudFieldMap", ctx.cloud_field.map', source)
+        for backend in ("gl", "diligent"):
+            source = read(renderer / "rhi" / backend / "FoliageDraw.cpp")
+            self.assertIn("draw.inputs.cloud_field.texture", source)
+            self.assertIn('"u_cloudFieldMap"', source)
+        dome = block(read(renderer / "passes/SkyboxPass.cpp"), "void SkyboxPass::execute(")
+        self.assertIn('setVec3("u_cloudEye", camera.Position)', dome)
+        for unused in ("u_cloudShadowStrength", "u_sunIntensity"):
+            self.assertNotIn(unused, dome)
+            self.assertNotIn(unused, read(shaders / "skybox.frag"))
 
     def test_cloud_volume_has_independent_height_and_advects_both_scales(self):
         source = read(ROOT / "res/shaders/skybox.frag")
@@ -4783,7 +4933,10 @@ class TerrainMaterialWiring(unittest.TestCase):
         self.assertIn("dot(fs_in.GroundWeights, vec4(1.0)) + fs_in.DeepslateWeight", main)
         self.assertIn("for (int lane = 0; lane < 5; ++lane)", blend)
         lane = block(blend, "if (weight > 0.0)")
-        self.assertIn("weight / coverage", lane)
+        self.assertIn("float w = weight / coverage;", lane)
+        self.assertIn("w = max(w + min(w, 0.35 * nearFade * relief), 0.0);", lane)
+        self.assertIn("total += w;", lane)
+        self.assertIn("float inverseTotal = 1.0 / max(total, 1e-5);", blend)
         self.assertIn("terrainSurface(uint(lane + 1)", lane)
         self.assertIn("vec3 laneN = geomN;", lane)
         for output, sampled in (("albedo", "laneAlbedo"), ("worldN", "laneN"),
@@ -4791,7 +4944,12 @@ class TerrainMaterialWiring(unittest.TestCase):
                                 ("metallic", "laneMetallic"), ("ao", "laneAO")):
             with self.subTest(channel=output):
                 self.assertRegex(blend, rf"{output} = (vec3\()?0\.0")
-                self.assertIn(f"{output} += {sampled} * normalizedWeight;", lane)
+                self.assertIn(f"{output} += {sampled} * w;", lane)
+                if output != "worldN":
+                    self.assertIn(f"{output} *= inverseTotal;", blend)
+        self.assertIn("groundMix[lane % 4] += w;", lane)
+        self.assertIn("groundMix *= inverseTotal;", blend)
+        self.assertIn("u_surfaceGround * groundMix", main)
         self.assertIn("worldN = normalize(worldN);", blend)
         surface = block(self.fragment, "void terrainSurface(")
         self.assertIn("float matIndex = float(materialId) / 255.0;", surface)
@@ -4848,7 +5006,7 @@ class TerrainMaterialWiring(unittest.TestCase):
         self.assertIn("vnoise(worldPos * 0.13)", sand)
         for name in ("albedo", "normal", "roughness"):
             self.assertIn("triplanar_" + name + "(detailPos,", sand)
-        self.assertEqual(sand.count("detailDx, detailDy)"), 3)
+        self.assertEqual(sand.count("detailDx, detailDy"), 3)
         self.assertIn("if (u_terrainRoughnessValid == 1)", sand)
         self.assertNotIn("gl_FragCoord", sand)
         self.assertNotIn("u_time", sand)
@@ -4959,19 +5117,25 @@ class TemporalSweepRuntimeWiring(unittest.TestCase):
                          compact(self.main))
         self.assertIn("deltaTime = static_cast<float>(scenario_config.temporal_presentation_delta);",
                       self.main)
+        # Only the search for a living animal lets the world run before the first picture.
+        self.assertIn("const bool timelapse_held = timelapse_waiting && !seeking_wildlife;",
+                      self.main)
+        self.assertIn("const bool seeking_wildlife = timelapse_waiting && "
+                      "currentState == GameState::IN_GAME && "
+                      "PhotographsWildlife(g_app, gameSession.get())", compact(self.main))
         simulation = re.search(r"const bool simulate_frame = (.*?);", self.main, re.S).group(1)
         simulation = re.sub(r"Measurement::frame_simulation_enabled\([^;]+\)",
                             "ordinary", simulation)
-        advancement = re.search(r"const bool advance_frame_simulation = (.*?);",
+        advancement = re.search(r"const bool advance_frame_simulation =\s+(.*?);",
                                 self.main, re.S).group(1)
         for temporal in (False, True):
             for waiting in (False, True):
                 for ordinary in (False, True):
-                    self.assertEqual(cpp_expression(simulation, timelapse_waiting=waiting,
+                    self.assertEqual(cpp_expression(simulation, timelapse_held=waiting,
                         ordinary=ordinary, **{"scenario_config.temporal_audit": temporal}),
                         not waiting and not temporal and ordinary)
                     for benchmark in (False, True):
-                        self.assertEqual(cpp_expression(advancement, timelapse_waiting=waiting,
+                        self.assertEqual(cpp_expression(advancement, timelapse_held=waiting,
                             g_rb_active=benchmark, simulate_frame=ordinary,
                             **{"scenario_config.temporal_audit": temporal}),
                             not waiting and not temporal and (not benchmark or ordinary))
@@ -5069,6 +5233,7 @@ class TemporalSweepRuntimeWiring(unittest.TestCase):
         self.assertIn("Rendering::Rhi::capture_error()", complete)
         adapter = read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp")
         self.assertEqual(compact(block(adapter, "bool capture_error(")),
+                         "if (without_opengl()) return !current_device().loss().empty(); "
                          "return glGetError() != GL_NO_ERROR;")
         self.assertIn("width != kCapturePinnedWidth", complete)
         self.assertIn("height != kCapturePinnedHeight", complete)
@@ -5857,7 +6022,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         bake = compact(block(adapter, "BakedAtlas Gl::bake_atlas("))
         self.assertLess(bake.index("resolve(command, materials)"), bake.index("const BakeGlState gl_state;"))
         self.assertIn("static_cast<GLsizei>(command.rgba.size()), command.rgba.data()", bake)
-        normal = compact(block(adapter, "bool BakedAtlas::read_normal_rgb("))
+        normal = compact(block(block(adapter, "struct Colors final"), "bool read_normal_rgb("))
         self.assertIn("const BakeGlState gl_state;", normal)
         self.assertIn("static_cast<GLsizei>(pixels.size()), pixels.data()", normal)
 
@@ -6022,7 +6187,9 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
         gather = block(source, "void DebugView::finish_frame(")
         self.assertIn('"Identity snapshot (incomplete coverage)"', gather)
         inspect = block(source, "void DebugView::inspect_snapshot(")
-        self.assertIn('{"identity_complete", m_snapshot->identity_complete}', inspect)
+        self.assertIn("describe_pixel(", inspect)
+        described = block(source, "void DebugView::describe_pixel(")
+        self.assertIn('{"identity_complete", m_snapshot->identity_complete}', described)
         self.assertIn("m_snapshot->identity_complete && kind != Pass::ProducerKind::Unsupported", gather)
         readback = block(read(CLIENT / "rendering/DiagnosticReadback.h"),
                          "class DiagnosticFrameCapture")
@@ -6738,9 +6905,9 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0xd0dbf88d2f4d69ed)
+                         0xf38524ce78dc9237)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x37883d9993af396c)
+                         0xde49c39dd79be05c)
 
     def test_ground_contact_runs_on_solid_props_only(self):
         pipeline = read(ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp")
@@ -6763,8 +6930,8 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         solid = source[source.index("const LibraryObject* bound = nullptr;"):]
         solid = solid[:solid.index("++batch.stats.draws;")]
         # Unconditional, so one draw's grain never carries over to the next.
-        self.assertRegex(solid, r"\n        upload_grain\(program, grain\);\n        submit\(batch,")
-        self.assertLess(solid.index("glBindTextureUnit(grain_unit"), solid.index("upload_grain("))
+        self.assertRegex(solid, r"\n        grain_parameters\(program, grain\);\n        submit\(batch,")
+        self.assertLess(solid.index("glBindTextureUnit(grain_unit"), solid.index("grain_parameters("))
         restore = block(source, "~GlState()")
         self.assertIn("GL_TEXTURE0 + grain_unit", restore)
 
@@ -6801,15 +6968,17 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
         self.assertEqual(aerial.count("groundFog *= clamp(u_skyDayFactor, 0.0, 1.0);"), 1)
-        self.assertLess(aerial.index("groundFog *= clamp(u_skyDayFactor"),
-                        aerial.index("fog = max(fog, clamp(groundFog"))
+        cap = aerial.index("groundFog = clamp(groundFog, 0.0, 0.55);")
+        self.assertLess(aerial.index("groundFog *= clamp(u_skyDayFactor"), cap)
+        self.assertLess(cap, aerial.index("fog = max(fog, groundFog);"))
+        self.assertLess(cap, aerial.index("float mistShare = clamp(groundFog /"))
 
     def test_lunar_fill_uses_the_shipping_terrain_and_foliage_paths(self):
         for path in ("lighting_pass.frag", "foliage.frag"):
             shader = read(ROOT / "res/shaders" / path)
             scale = re.search(r"const float kMoonKeyScale = ([0-9.]+);", shader)
             self.assertIsNotNone(scale)
-            self.assertEqual(float(scale.group(1)), 0.16)
+            self.assertEqual(float(scale.group(1)), 0.26)
             self.assertIn("kMoonAlbedoDesaturation * moonAmbientWeight", shader)
         native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
         self.assertIn("ProductionMoonlitGroundIsDimAndKeepsMaterialChroma", native)
@@ -6820,6 +6989,13 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         sky = block(pipeline, "RenderContext RenderPipeline::make_skybox_context(")
         self.assertIn("ctx.moon_illumination = m_moonIllumination;", sky)
+        dome = read(CLIENT / "rendering/passes/SkyboxPass.cpp")
+        self.assertIn('setFloat("u_moonIllum", ctx.moon_illumination)', dome)
+        for stage in ("skybox", "lighting"):
+            context = block(pipeline, f"RenderContext RenderPipeline::make_{stage}_context(")
+            self.assertIn("ctx.volumetric_quality = m_volumetric_quality;", context)
+            upload = read(CLIENT / f"rendering/passes/{stage.title()}Pass.cpp")
+            self.assertIn('setInt("u_nightDetail", ctx.volumetric_quality > 0 ? 1 : 0)', upload)
 
     def test_lunar_albedo_retains_material_chroma_in_both_shipping_paths(self):
         for path in ("lighting_pass.frag", "foliage.frag"):
@@ -6833,7 +7009,8 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         import hashlib
         inventory = json.loads(read(ROOT / "test/rendering/shader_scenes/scenes.json"))
         self.assertEqual(set(inventory["regression_inputs"]),
-                         {"res/shaders/froxel_inject.comp", "res/shaders/water.frag",
+                         {"res/shaders/cloud_shadow.comp", "res/shaders/water_motion.vert",
+                          "res/shaders/froxel_inject.comp", "res/shaders/water.frag",
                           "res/shaders/skinned_mesh.vert", "res/shaders/shadow_map.vert",
                           "res/shaders/volumetric_lighting.frag"})
         for path, expected in inventory["regression_inputs"].items():
@@ -6971,7 +7148,10 @@ class FroxelShadowFetchBudget(unittest.TestCase):
         revision5 = block(presets, "constexpr auto kRevision5")
         self.assertRegex(revision5, r"auto values\s*=\s*kRevision4;")
         self.assertNotIn("volumetric_quality", revision5)
-        self.assertRegex(header, r"kGraphicsPresetRevision\s*=\s*5;")
+        revision6 = block(presets, "constexpr auto kRevision6")
+        self.assertRegex(revision6, r"auto values\s*=\s*kRevision5;")
+        self.assertNotIn("volumetric_quality", revision6)
+        self.assertRegex(header, r"kGraphicsPresetRevision\s*=\s*6;")
         validation = re.findall(r'if \(key == "volumetric_quality" && (.*?)\)\s*\{', presets)
         self.assertEqual(validation, ["(*number == 0.0 || *number == 1.0)"],
                          "A new volumetric quality level needs its own row in the froxel "
@@ -8181,7 +8361,8 @@ class PassCallerStateContract(unittest.TestCase):
         stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
         self.assertRegex(stage, r"m_shadow_pass->execute\(shadow_ctx,\s*shadow_input,\s*caller\)")
         self.assertIn("current_device().graphics().draw_shadow(draw)", execute)
-        paths = (stage, execute, encode, block(adapter, "void draw_depth("),
+        paths = (stage, execute, encode, block(adapter, "bool Gl::draw_local_shadow("),
+                 block(adapter, "void draw_depth("),
                  block(adapter, "void draw_tint("), block(adapter, "bool resolve("),
                  block(adapter, "GeometryHandle shadow_quad("),
                  block(depth, "void RasterState::Restore()"),
@@ -8199,8 +8380,39 @@ class PassCallerStateContract(unittest.TestCase):
             self.assertNotIn("execute_external(", path)
             self.assertNotIn("glPolygonOffset", path)
         self.assertIn("draw.caller.Restore()", encode)
-        self.assertLess(encode.index("ReplayRollback restore_raster"), encode.index("glClipControl("))
         self.assertLess(encode.index("draw_depth("), encode.index("draw_tint("))
+        local = block(adapter, "bool Gl::draw_local_shadow(")
+        self.assertIn("draw.faces.caller.Restore()", local)
+        # The first state change is the clip control in draw_depth, after the rollback is armed.
+        self.assertIn("glClipControl(", block(adapter, "void draw_depth("))
+        for entry in (encode, local):
+            armed = entry.index("ReplayRollback restore_raster")
+            self.assertLess(armed, entry.index("draw_depth("))
+            self.assertNotRegex(entry[:armed], r"\bgl[A-Z]\w*\s*\(")
+
+    def test_campfire_views_follow_the_sun_and_leave_its_culling_history_alone(self):
+        stage = block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                      "void RenderPipeline::execute_stage_shadow(")
+        order = [stage.index(step) for step in (
+            "m_shadow_pass->execute(", "WithoutOcclusion all_chunks(m_mdi_stream)",
+            "m_local_shadow_pass.execute(")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("if (m_local_shadow_light >= 0)", stage)
+
+    def test_equipment_uses_pixel_motion_and_filters_camera_draws_on_both_backends(self):
+        vertex = compact(read(ROOT / "res/shaders/static_asset.vert"))
+        fragment = compact(read(ROOT / "res/shaders/static_asset.frag"))
+        self.assertIn("vec4 prior = u_previousModel * vec4(a_position, 1.0)", vertex)
+        self.assertIn("previousWorldPosition = windSway(prior.xyz, u_previousModel[3].xz", vertex)
+        self.assertIn("vec2 delta = previous.xy / previous.w - current.xy / current.w; "
+                      "gMotionVector = delta * vec2(0.5, -0.5) / u_inv_screen_size;", fragment)
+        for backend in ("gl", "diligent"):
+            source = compact(read(CLIENT / "rendering/rhi" / backend / "StaticDraw.cpp"))
+            self.assertIn("view_parameters(batch)", source)
+            self.assertIn("batch.write_identity(draw)", source)
+            self.assertRegex(source, r"if \((draws\[i\]|draw)\.shadow_only \|\| "
+                             r"\1\.material->alpha_mode == StaticAlphaMode::Blend\) continue;")
+            self.assertRegex(source, r"if \((snapshot->draws\[index\]|draw)\.shadow_only\) continue;")
 
     def test_tree_caster_gate_clock_and_scheduled_submission_are_wired(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
@@ -8211,8 +8423,24 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertRegex(compact(stage), r"set_tree_caster_frame\( ?camera.Position, m_wall_clock_time, "
                          r"!m_gbuffer_pass->shadow_caster_positions\(\).empty\(\) \|\| "
                          r"m_gbuffer_pass->has_authored_casters\(\)\)")
-        self.assertRegex(compact(stage), r"prepare_authored_casters\( ?shadow_ctx.frozen_replay \? "
-                         r"nullptr : m_authored_draws.get\(\), camera.Position\)")
+        gate = compact(block(stage, "if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired &&"))
+        # Authored casters upload only when GBufferPass::execute will render the authored
+        # world and publish its residency: the Terrain layer.
+        self.assertIn("const auto authored = m_isolation_config.renders("
+                      "Client::ScenarioHarness::IsolationLayer::Terrain) ? m_authored_draws : nullptr;", gate)
+        self.assertIn("if (authored && authored->equipment_count) "
+                      "m_gbuffer_pass->prewarm_world_draws(m_root_path)", gate)
+        self.assertIn("shadow_ctx.render_view = m_authored_view.get()", gate)
+        self.assertIn("prepare_shadow_casters(shadow_ctx, *m_frame_prepared.registry, "
+                      "tree_impostor_enabled(), authored, texture_pool_meter().config)", gate)
+        self.assertLess(gate.index("prewarm_world_draws("), gate.index("prepare_shadow_casters("))
+        self.assertLess(stage.index("prepare_shadow_casters("), stage.index("m_shadow_pass->execute("))
+        gbuffer = read(CLIENT / "rendering/passes/GBufferPass.cpp")
+        casters = block(gbuffer, "void GBufferPass::prepare_shadow_casters(")
+        order = [casters.index(step) for step in (
+            "authored->equipment_count", "m_treeCasterIndex->Visit(", "SelectStaticCasters(",
+            "m_authoredCasterScratch.equipment_groups", "m_authored_pass->PrepareCasters(")]
+        self.assertEqual(order, sorted(order))
         context = block(pipeline, "RenderContext RenderPipeline::make_gbuffer_context(")
         self.assertIn("ctx.time_seconds = m_wall_clock_time", context)
         constructor = block(pipeline, "RenderPipeline::RenderPipeline()")

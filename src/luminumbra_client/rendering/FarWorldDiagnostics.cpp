@@ -82,6 +82,7 @@ nlohmann::json FarWorldRefreshWorkJson(const std::optional<FarWorldRefreshWork>&
             {"source_decode_work", work->source_decode_work},
             {"capture_work", work->capture_work},
             {"admission_work", work->admission_work},
+            {"admission_records", work->admission_records},
             {"admission_height_observations", work->admission_height_observations},
             {"source_ms", work->source_ms}};
 }
@@ -463,6 +464,7 @@ nlohmann::json FarWorldDiagnosticJson(const FarWorldDiagnosticSnapshot& s) {
             {"numeric_policy", static_cast<int>(s.numeric)},
             {"captured", s.captured},
             {"complete", s.complete},
+            {"coverage_settled", FarWorldReportState(s).coverage_settled},
             {"advancement_occurred", s.advanced},
             {"submission_occurred", s.submission_occurred},
             {"draws", s.draws},

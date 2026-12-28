@@ -29,6 +29,8 @@ struct ShadowAtlasConfig {
     // frame (e.g. 0.25 grants a 25% retention bonus) to prevent shadow popping
     // under small camera motion.
     float hysteresis_bonus = 0.25f;
+    // Local fires compete by distance. Other atlas users rank by visible contribution.
+    bool prefer_nearest = false;
 
     bool operator==(const ShadowAtlasConfig&) const = default;
 };

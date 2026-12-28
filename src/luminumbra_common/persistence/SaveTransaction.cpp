@@ -3145,6 +3145,7 @@ bool member_path_allowed(std::string_view relative_path) {
         relative_path == "chunks/region/container-state.ctn" ||
         relative_path == "chunks/region/trace-field.trc" ||
         relative_path == "chunks/region/explored-areas.exa" ||
+        relative_path == "chunks/region/discovered-places.dpl" ||
         relative_path == "chunks/region/components.cmp" ||
         relative_path == SimulationPendingState::kMember ||
         relative_path == "chunks/region/ground-objects.json" ||

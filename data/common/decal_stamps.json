@@ -1,6 +1,6 @@
 {
   "schema": "luminumbra.decal_stamps.v1",
-  "summary": "Deferred decal stamp manifest: receiver classes, a procedural atlas, six prop-kit stamps and per-role placement slots. Stamps are derived from part role, seed and retained state keys; nothing here is saved.",
+  "summary": "Deferred decal stamp manifest: receiver classes, a procedural atlas, six prop-kit stamps, two ground tracks and per-role placement slots. Stamps are derived from part role, seed and retained state keys; nothing here is saved.",
   "classes": ["earth", "fabric", "glass", "masonry", "metal", "organic", "wood"],
   "atlas": {"cell_px": 64, "columns": 4},
   "stamps": [
@@ -10,6 +10,20 @@
       "size_m": [0.30, 0.30], "depth_m": 0.06, "tint": [0.05, 0.05, 0.05],
       "opacity": 0.85, "normal_strength": 1.5, "roughness_delta": 0.10,
       "angle_fade_deg": [50.0, 80.0], "edge_fade": 0.20
+    },
+    {
+      "id": "footprint_boot", "kind": "bootprint", "layer": "damage",
+      "receivers": ["earth"],
+      "size_m": [0.30, 0.34], "depth_m": 0.60, "tint": [0.10, 0.07, 0.045],
+      "opacity": 0.75, "normal_strength": 1.2, "roughness_delta": 0.10,
+      "angle_fade_deg": [50.0, 75.0], "edge_fade": 0.05
+    },
+    {
+      "id": "footprint_paw", "kind": "pawprint", "layer": "damage",
+      "receivers": ["earth"],
+      "size_m": [0.16, 0.16], "depth_m": 0.60, "tint": [0.10, 0.07, 0.045],
+      "opacity": 0.75, "normal_strength": 1.2, "roughness_delta": 0.10,
+      "angle_fade_deg": [50.0, 75.0], "edge_fade": 0.05
     },
     {
       "id": "glyph_trade_mark", "kind": "glyph", "layer": "trade",

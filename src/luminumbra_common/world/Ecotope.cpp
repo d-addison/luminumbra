@@ -533,10 +533,16 @@ std::span<const std::string> EcotopeRules::canonicalFiles() const {
 }
 
 void EcotopeRules::Program::link() {
-    std::array<int, passes> serverPadding{}, clientPadding{};
+    // How far each pass reads. The server counts whole cells. The client adds the metres of its
+    // passes first: two short reads after each other do not need two cells of halo.
+    std::array<int, passes> serverPadding{}, clientMetres{};
     for (auto& reader : rules) {
-        auto& padding = reader.tier == Tier::SimData ? serverPadding : clientPadding;
-        auto& margin = padding[static_cast<std::size_t>(reader.pass)];
+        const bool server = reader.tier == Tier::SimData;
+        const auto pass = static_cast<std::size_t>(reader.pass);
+        const auto reads = [&](int metres) {
+            auto& margin = server ? serverPadding[pass] : clientMetres[pass];
+            margin = std::max(margin, server ? (metres + cell - 1) / cell : metres);
+        };
         for (auto& condition : reader.conditions) {
             const bool direct = !condition.pool.empty();
             if (!direct && condition.field == attractField) {
@@ -578,19 +584,21 @@ void EcotopeRules::Program::link() {
                     Require(masks.size() < 8, "too many distinct halo masks");
                     masks.push_back({condition.pool, condition.radius});
                 }
-                margin = std::max(margin, 1);
+                reads(std::max(condition.radius, 1));
             } else {
                 // Include the texel edge in the radius for conservative exclusions.
                 const int metres = condition.radius + 3;
                 reach[condition.field] = std::max(reach[condition.field], metres);
-                margin = std::max(margin, (metres + cell - 1) / cell);
+                reads(metres);
             }
         }
     }
+    int metres = 0;
     for (std::size_t i = 0; i < passes; ++i) {
         serverHalo += serverPadding[i];
-        clientHalo += clientPadding[i];
+        metres += clientMetres[i];
     }
+    clientHalo = (metres + cell - 1) / cell;
     std::stable_sort(
         rules.begin(), rules.end(), [](const Rule& a, const Rule& b) { return a.pass < b.pass; });
 }

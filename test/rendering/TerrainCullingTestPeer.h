@@ -6,13 +6,33 @@
 #include "rendering/rhi/gl/Resources.h"
 
 #include <algorithm>
+#include <functional>
 #include <glad/glad.h>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <utility>
 
 namespace Luminumbra::Rendering {
 
 struct TerrainCullingTestPeer {
+    static std::size_t PrepareInventory(RenderPipeline& pipeline,
+                                        const std::vector<Chunk*>& chunks) {
+        pipeline.m_last_render_pass_stats.preparation = {};
+        pipeline.m_last_mesh_upload_stats = {};
+        pipeline.build_chunk_snapshots(chunks);
+        pipeline.manage_water_gpu_resources(pipeline.m_frame_prepared.renderable_chunk_snapshots,
+                                            Camera{});
+        return pipeline.m_terrain_residency.size();
+    }
+
+    static Rhi::GeometryHandle WaterGeometry(const RenderPipeline& pipeline, ChunkID id) {
+        return pipeline.m_scene.water.at(id).geometry;
+    }
+
+    static void SetUploadClock(RenderPipeline& pipeline, std::function<double()> clock) {
+        pipeline.m_upload_elapsed_clock = std::move(clock);
+    }
+
     // Seed the public tree bake hosts without starting the whole pipeline.
     static void TreeMaterial(RenderPipeline& pipeline,
                              const std::string& key,

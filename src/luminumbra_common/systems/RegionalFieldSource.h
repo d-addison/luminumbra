@@ -22,6 +22,14 @@ public:
     virtual ~RegionalFieldSource() = default;
 
     [[nodiscard]] virtual const world::WorldClock& GetWorldClock() const = 0;
+    // Opt in only for deterministic concurrent reads of the frozen tick, including
+    // all nested samplers. Workers cannot acquire locks held by the simulation owner.
+    [[nodiscard]] virtual bool CanSampleRegionalWindInParallel() const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual bool CanSampleRegionalWeatherInParallel() const noexcept {
+        return false;
+    }
     [[nodiscard]] virtual Vec2 SampleRegionalWind(const Vec3& position, WindLayer layer) const = 0;
     [[nodiscard]] virtual WeatherSample SampleRegionalWeather(const Vec3& position) const = 0;
     [[nodiscard]] virtual float SampleRegionalAether(const Vec3& position) const = 0;

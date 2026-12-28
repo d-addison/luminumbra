@@ -39,6 +39,7 @@ public:
                       std::string_view operation,
                       Priority priority = Priority::Blocking);
     bool is_current_worker() const noexcept;
+    static bool is_worker_thread() noexcept;
 
 private:
     struct Task {

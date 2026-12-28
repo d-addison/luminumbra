@@ -3,10 +3,8 @@
 # Vendor Diligent Engine through FetchContent. This deliberately differs from
 # the local vendor/ convention because FetchContent avoids the worktree and
 # worktree/junction hazard a vendored submodule tree hits on this box. GL + Vulkan
-# device backends only. Diligent is used for device bring-up validation, not by
-# links into the RhiDeviceBringupGpu ctest ONLY -- never a shipping binary -- so
-# building luminumbra_server_app never compiles Diligent and --smoke stays
-# byte-identical by construction.
+# device backends only. The client links the Vulkan engine when the option is on; the
+# OpenGL engine serves the device bring-up tests. The server never links Diligent.
 #
 # PREREQUISITES (Windows / ucrt64), documented like the Vulkan-SDK note in the
 # gpu-modernization plan:
@@ -28,7 +26,7 @@
 # targets on pristine flags so nothing about the sim build (or its hash) changes.
 
 option(LUMINUMBRA_ENABLE_DILIGENT
-    "Build the opt-in Diligent RHI pilot and its GPU tests" OFF)
+    "Build the Vulkan backend of the client on Diligent, and its GPU tests" OFF)
 
 if(LUMINUMBRA_ENABLE_DILIGENT)
     include(FetchContent)
@@ -61,7 +59,31 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
     FetchContent_MakeAvailable(DiligentCore)
     set(CMAKE_CXX_FLAGS "${_lumin_saved_cxx_flags}")
 
-    # The RHI pilot links ONLY the -static engine libs (test/CMakeLists.txt). Diligent
+    # Placing plants takes 64-bit integers in a shader. Diligent has no name for that Vulkan
+    # feature and never turns it on. Compile a copy of its factory that does, wherever the
+    # driver has the feature. The fetched sources stay as they are.
+    set(_lumin_vk_dir "${diligentcore_SOURCE_DIR}/Graphics/GraphicsEngineVulkan")
+    set(_lumin_vk_factory "${_lumin_vk_dir}/src/EngineFactoryVk.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_lumin_vk_factory}")
+    file(READ "${_lumin_vk_factory}" _lumin_vk_text)
+    set(_lumin_vk_anchor "        vkEnabledFeatures.shaderImageGatherExtended               = vkDeviceFeatures.shaderImageGatherExtended;\n")
+    string(FIND "${_lumin_vk_text}" "${_lumin_vk_anchor}" _lumin_vk_at)
+    if(_lumin_vk_at EQUAL -1)
+        message(FATAL_ERROR "EngineFactoryVk.cpp no longer has the line that enables shaderInt64 beside it")
+    endif()
+    string(REPLACE "${_lumin_vk_anchor}"
+        "${_lumin_vk_anchor}        vkEnabledFeatures.shaderInt64 = vkDeviceFeatures.shaderInt64;\n"
+        _lumin_vk_text "${_lumin_vk_text}")
+    set(_lumin_vk_copy "${CMAKE_BINARY_DIR}/diligent/EngineFactoryVk.cpp")
+    file(CONFIGURE OUTPUT "${_lumin_vk_copy}" CONTENT "${_lumin_vk_text}" @ONLY NEWLINE_STYLE UNIX)
+    get_target_property(_lumin_vk_sources Diligent-GraphicsEngineVk-static SOURCES)
+    list(TRANSFORM _lumin_vk_sources REPLACE "^(.*/)?src/EngineFactoryVk\\.cpp$" "${_lumin_vk_copy}")
+    if(NOT _lumin_vk_copy IN_LIST _lumin_vk_sources)
+        message(FATAL_ERROR "Diligent-GraphicsEngineVk-static no longer compiles EngineFactoryVk.cpp")
+    endif()
+    set_property(TARGET Diligent-GraphicsEngineVk-static PROPERTY SOURCES "${_lumin_vk_sources}")
+
+    # We link ONLY the -static engine libs. Diligent
     # also defines -shared DLL targets that a bare `cmake --build` (the `all` target)
     # tries to build; the GL/Vk shared DLLs fail to link under Ninja+mingw because their
     # `-Wl,--version-script=export.map` link option (GraphicsEngineVulkan/CMakeLists.txt:293,
@@ -85,5 +107,5 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         endif()
     endforeach()
 
-    message(STATUS "Diligent Engine vendored via FetchContent (GL + Vulkan, ctest-only linkage)")
+    message(STATUS "Diligent Engine vendored via FetchContent (GL + Vulkan)")
 endif()

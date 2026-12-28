@@ -72,8 +72,8 @@ class CommonLibraryIsaContract(unittest.TestCase):
         # The shared object libraries need real toolchain targets; only the entry
         # properties matter here.
         lines += ["add_library(" + name + " INTERFACE)"
-                  for name in ("luminumbra_look_model", "luminumbra_hybrid_rt_gi",
-                               "luminumbra_hybrid_lighting")]
+                  for name in ("luminumbra_look_model", "luminumbra_cloth",
+                               "luminumbra_hybrid_rt_gi", "luminumbra_hybrid_lighting")]
         for application in ("client", "server"):
             prefix = root + '/src/luminumbra_' + application
             lines.extend(['include("' + prefix + '/sources.cmake")',

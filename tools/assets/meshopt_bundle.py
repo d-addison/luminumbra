@@ -24,11 +24,16 @@ def encode(kit, source, output, processor):
     """Keep the approved tree, pins and optional sound sidecar untouched."""
     parts.acquire.verify_install(source, kit.members)
     manifest = parse_json((source / parts.MANIFEST).read_bytes())
+    plants = parts.plant_files(manifest, source, processor=processor)
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
         stage = Path(work) / "candidate"
         for name in sorted(manifest["glbs"]):
             original, encoded = source / name, stage / name
             encoded.parent.mkdir(parents=True, exist_ok=True)
+            if name in plants:
+                # The plant reader consumes the original streams for both sway and growth.
+                shutil.copyfile(original, encoded)
+                continue
             # The sidecar binds the exact fragment mesh, including rest transforms.
             sidecar = name.removesuffix(".glb") + ".fracture.json"
             if sidecar in manifest.get("fracture_sidecars", {}):

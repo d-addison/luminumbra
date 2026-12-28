@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "id": "speed",
+  "extends": "code",
+  "focus": "Make a measured thing faster without changing its result: profile first, change one thing at a time, keep the result equal.",
+  "steps": [],
+  "add": [
+    {
+      "id": "hot_path",
+      "after": "profile",
+      "inputs": [
+        "project_profile"
+      ],
+      "outputs": {
+        "hot_path": "application/json"
+      },
+      "check": "Find the real hot path with a profiler on a named scene and record the numbers before any change.",
+      "approve": "tool",
+      "feedback": "profile",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    }
+  ]
+}

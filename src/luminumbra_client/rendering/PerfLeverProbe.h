@@ -4,8 +4,12 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 
 namespace Luminumbra::Rendering {
+namespace Rhi {
+struct CasterDraw;
+}
 
 // One synchronous QA render on the GL thread. No process environment mutation,
 // timing queries or changes to other render threads during a comparison.
@@ -47,8 +51,15 @@ struct PerfLeverProbe {
 
     // Count completed work at the consumer, independently of the requested switches.
     std::size_t prop_population = 0, prop_candidates = 0, prop_cells = 0;
+    std::size_t vulkan_material_view_builds = 0;
+    std::size_t tree_caster_regions = 0, bush_caster_regions = 0;
     unsigned caustics_draws = 0, opaque_copies = 0;
+    // The timing sweep fixes a dry scene. Pixel comparisons can retain live water.
+    bool dry_water = true;
     unsigned sky_submitted = 0, sky_adopted = 0, sky_synchronous = 0;
+
+    // The instance span is valid only during the callback.
+    std::function<void(int cascade, const Rhi::CasterDraw&)> held_caster_submitted;
 
     class Interval {
     public:

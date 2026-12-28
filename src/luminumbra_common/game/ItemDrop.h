@@ -1,25 +1,12 @@
 #pragma once
 
+#include <string>
+#include <string_view>
+
 namespace luminumbra::game {
 
-/// Tracks whether the last seed-drop sample can arm a new press.
-struct FarmDropSeedEdge {
-    bool previous = false;
-    bool eligible = false;
-
-    /// Discard a release if ownership changed between frame samples.
-    void Invalidate() {
-        eligible = false;
-    }
-};
-
-/// Sample every frame. Only an eligible release followed by an eligible press fires.
-inline bool FarmDropSeedPressed(bool down, bool gameplay, bool allowed, FarmDropSeedEdge& edge) {
-    const bool eligible = gameplay && allowed;
-    const bool pressed = eligible && edge.eligible && down && !edge.previous;
-    edge.previous = down;
-    edge.eligible = eligible;
-    return pressed;
-}
+// Read the original bounded metadata bytes so duplicate keys cannot change the balance.
+// An absent block keeps the caller's default. Failure leaves the count untouched.
+[[nodiscard]] bool ParseFarmingInventory(std::string_view metadata, int& seeds, std::string& error);
 
 } // namespace luminumbra::game

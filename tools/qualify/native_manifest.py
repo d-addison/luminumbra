@@ -746,3 +746,84 @@ def sign_bundle(root: Path | str, approval: Any, out: Path | str) -> tuple[dict,
     atomic_write_bytes(work / "signoff.json", canonical_bytes(signoff), exclusive=True)
     os.rename(work, out)
     return signoff, code
+
+
+# Single-host measurements use the same strict files, canonical digest and
+# detached owner approval as batch jobs. The observer replays domain checks
+# on the raw artifacts both at collection and on every subsequent review.
+MEASUREMENT_SCHEMA = "luminumbra.native_measurement.v1"
+
+
+def measurement_files(root: Path) -> dict:
+    if root.is_symlink() or not root.is_dir():
+        raise BundleError("invalid-measurement-directory")
+    result = {}
+    for name in scan_tree(root):
+        if name in ("measurement.json", "approval.json"):
+            continue
+        path = root / logical_path(name)
+        if path.stat().st_nlink != 1:
+            raise BundleError("linked-artifact", name)
+        result[name] = {"bytes": path.stat().st_size, "sha256": file_sha256(path)}
+    if not result or len({name.casefold() for name in result}) != len(result):
+        raise BundleError("missing-or-ambiguous-artifacts")
+    return result
+
+
+def measurement_record(root, kind, candidate, machine, binaries, observe):
+    import re
+    if (not isinstance(candidate, str) or not re.fullmatch("[a-f0-9]{40}", candidate)
+            or candidate == plan_module.ZERO_SHA):
+        raise BundleError("invalid-candidate")
+    fields = ("host", "system", "release", "architecture")
+    expect_mapping(machine, "machine", fields, fields)
+    if any(not isinstance(s, str) or not s.strip() for s in machine.values()):
+        raise BundleError("missing-machine")
+    if not isinstance(binaries, dict) or not binaries or not all(
+            is_sha256(v) and v != "0" * 64 for v in binaries.values()):
+        raise BundleError("invalid-executable-hash")
+    files = measurement_files(root)
+    result, checklist = observe(root, candidate, machine, binaries, files)
+    return {"schema": MEASUREMENT_SCHEMA, "kind": kind, "candidate": candidate,
+            "machine": machine, "binaries": binaries, "files": files, "result": result,
+            "checklist": checklist}
+
+
+def publish_measurement(root, kind, candidate, machine, binaries, observe):
+    record = measurement_record(root, kind, candidate, machine, binaries, observe)
+    atomic_write_bytes(root / "measurement.json", canonical_bytes(record), exclusive=True)
+    if record["checklist"]:
+        form = {"schema": APPROVAL_SCHEMA, "bundle_sha256": canonical_digest(record),
+                "candidate": candidate, "reviewer": {"id": "", "role": "owner"},
+                "issues": [], "review_sha256": canonical_digest(record["checklist"]),
+                "decision": "", "reason": "", "checked": []}
+        atomic_write_bytes(root / "approval.json", canonical_bytes(form), exclusive=True)
+    return record
+
+
+def verify_measurement(root, kind, candidate, observe):
+    record, _ = read_json_file(root / "measurement.json")
+    if not isinstance(record, dict):
+        raise BundleError("invalid-measurement")
+    expected = measurement_record(root, kind, candidate, record.get("machine"),
+                                  record.get("binaries"), observe)
+    if canonical_bytes(record) != canonical_bytes(expected):
+        raise BundleError("measurement-mismatch")
+    if not record["checklist"]:
+        if (root / "approval.json").exists():
+            raise BundleError("unexpected-approval")
+        return record
+    form, _ = read_json_file(root / "approval.json")
+    if not isinstance(form, dict) or form.pop("checked", None) != record["checklist"]:
+        raise BundleError("incomplete-checklist")
+    check_approval(form)
+    reviewer = form["reviewer"]
+    if (reviewer["role"] != "owner" or not isinstance(reviewer["id"], str)
+            or not reviewer["id"].strip() or form["candidate"] != candidate or form["issues"]
+            or form["bundle_sha256"] != canonical_digest(record)
+            or form["review_sha256"] != canonical_digest(record["checklist"])
+            or not isinstance(form.get("reason", ""), str)):
+        raise BundleError("unbound-owner-decision")
+    if form["decision"] == "reject":
+        raise BundleError("owner-veto", form.get("reason", ""))
+    return record

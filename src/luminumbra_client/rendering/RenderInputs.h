@@ -216,8 +216,10 @@ struct ShadowPassInput {
     std::optional<std::uint64_t> terrain_revision;
     // Prepared for this camera, shared with the following G-buffer submission.
     GBufferPass* held_items = nullptr;
-    // Selected skinned animals for this camera. Null leaves every layer to terrain and trees.
+    // Selected players and animals for this camera, shared with the campfire.
     GBufferPass* creature_casters = nullptr;
+    // Shares the prepared static cache, but selects independently in each sun view.
+    GBufferPass* bush_casters = nullptr;
     std::span<ModelDetailStats> cascade_detail{};
     Rhi::TextureHandle static_model_texture_array{};
     decltype(GBufferPassInput::static_model_tex) static_model_tex;

@@ -191,6 +191,9 @@ public:
     // re-applying an unchanged state is a no-op (does not churn per Update tick).
     // Render/client-only: writes nothing to the sim. Null-audio safe (the manager
     // suppresses the backend calls centrally).
+    // The sound engine plays wind or rain itself, so their loops here stay silent.
+    void SetEngineWeather(bool wind, bool rain);
+
     void UpdateAtmosphere(const glm::vec3& wind, float precipIntensity, float stormIntensity);
 
     // Forget the previous listener and release both beds, including a queued restart.
@@ -230,6 +233,8 @@ private:
 
     void UpdateAmbientZones(const glm::vec3& listenerPosition);
     void ApplyAtmosphere();
+    bool m_engineWind = false;
+    bool m_engineRain = false;
     // drive the sun-gated day/night ambient-bed crossfade (replaces
     // the old no-op UpdateTimeBasedEffects path). dt is the real elapsed
     // seconds since the last throttled tick, so the crossfade speed is

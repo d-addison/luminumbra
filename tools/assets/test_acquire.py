@@ -31,9 +31,14 @@ class AssetAcquisition(unittest.TestCase):
         self.files = {"data/tree.lmesh": b"verified mesh", "data/leaf.ltex": b"verified texture"}
         self.pack, self.archive = self.make_archive(self.files)
 
-    def make_archive(self, members, *, link=None):
+    def make_archive(self, members, *, link=None, directories=()):
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            for name in directories:
+                info = tarfile.TarInfo(name)
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                archive.addfile(info)
             for name, data in members.items():
                 info = tarfile.TarInfo(name)
                 info.size = len(data)
@@ -87,6 +92,16 @@ class AssetAcquisition(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.install(local=self.archive)
                 self.assertFalse((self.root / self.pack["install_dir"]).exists())
+
+    def test_directory_entries_for_pinned_parents_are_accepted_and_others_refused(self):
+        self.pack, self.archive = self.make_archive(self.files, directories=("data",))
+        target = self.install(local=self.archive)
+        self.assertEqual((target / "data/tree.lmesh").read_bytes(), self.files["data/tree.lmesh"])
+        self.pack, self.archive = self.make_archive(self.files, directories=("data", "elsewhere"))
+        self.pack["install_dir"] = "game-assets/tree/2.0.0"
+        with self.assertRaisesRegex(ValueError, "Unexpected archive member: elsewhere"):
+            self.install(local=self.archive)
+        self.assertFalse((self.root / self.pack["install_dir"]).exists())
 
     def test_file_hash_mismatch_refused_even_when_archive_hash_matches(self):
         self.pack, self.archive = self.make_archive(dict(self.files, **{"data/tree.lmesh": b"tampered mesh"}))
@@ -215,6 +230,26 @@ class AssetAcquisition(unittest.TestCase):
         code, output = self.run_main(self.cached_packs(), "--offline", "--pack", "sources")
         self.assertEqual(code, 0, output)
         self.assertTrue((self.root / "game-assets/sources/1.0.0/data/tree.lmesh").is_file())
+
+    def test_release_adds_the_packs_a_release_package_must_carry(self):
+        packs = self.cached_packs()
+        packs["sources"]["release"] = True
+        code, output = self.run_main(packs, "--offline")
+        self.assertEqual(code, 0, output)
+        self.assertEqual([line.split()[1] for line in output.splitlines()], ["trees", "profiles"])
+        self.assertFalse((self.root / "game-assets/sources").exists())
+        code, output = self.run_main(packs, "--offline", "--release")
+        self.assertEqual(code, 0, output)
+        self.assertEqual([line.split()[1] for line in output.splitlines()],
+                         ["trees", "profiles", "sources"])
+        self.assertTrue((self.root / "game-assets/sources/1.0.0/data/tree.lmesh").is_file())
+
+    def test_release_marker_must_be_a_boolean(self):
+        packs = self.cached_packs()
+        packs["sources"]["release"] = "yes"
+        code, output = self.run_main(packs, "--offline", "--release")
+        self.assertEqual(code, 1, output)
+        self.assertIn("sources must set release", output)
 
     def test_default_fails_when_one_required_pack_cannot_be_installed(self):
         packs = self.cached_packs()

@@ -47,7 +47,7 @@ bool Founded(const GameSession& game) {
 
 Json Capture(GameSession& game) {
     const auto& registry = game.GetRegistry();
-    const auto snapshot = ai::BuildCreatureSnapshot(registry);
+    const auto snapshot = ai::BuildCreatureSnapshot(registry, {.bodies = true});
     Json state{{"tick", game.GetWorldClock().tick()},
                {"next_id", game.GetActiveRegionLedger().next_persistent_id()},
                {"ecology", ai::ComputeEcologySubHash(registry)},
@@ -144,6 +144,8 @@ Json RunBranch(const ServerCliOptions& options, JobSystem& jobs, bool reload) {
         game.SetSaveRootPath(std::filesystem::absolute(options.artifact_path).parent_path());
         game.SetJobSystem(&jobs);
         game.SetRockFieldSource(World::WorldRockFields(World::InstalledRockShapes(options.root)));
+        game.SetSceneSolidSource(
+            World::WorldSceneSolids(World::InstalledSolidShapes(options.root)));
         game.SetRockKitRequired(true);
         std::string error;
         if (!game.RegisterComposedGame(

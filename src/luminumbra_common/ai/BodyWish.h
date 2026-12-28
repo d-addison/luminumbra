@@ -54,6 +54,17 @@ struct BodyWishSource {
     std::uint64_t mirrors = 0;
 };
 
+// The axes and pace that walk with this world velocity (m/s). False when it is not finite or
+// far too large; `poll` is then unchanged.
+[[nodiscard]] bool
+WalkInput(const body::BodyState& state, float wish_x, float wish_z, body::PollInput& poll);
+// Seals `poll` for the tick after `state`, for a producer that lives next to the ledger and
+// has no commands in flight.
+[[nodiscard]] WishStatus SealLocalInput(const body::BodyProfile& profile,
+                                        const body::BodyState& state,
+                                        const body::PollInput& poll,
+                                        body::BodyIntentV1& out);
+
 // Use the typed body key, then the simulation identity for ordinary neighbours.
 // Unstamped scenery ties are broken by the sampled values at the call site.
 [[nodiscard]] body::BodyKey BodyDecisionKey(const entt::registry& registry, entt::entity e);

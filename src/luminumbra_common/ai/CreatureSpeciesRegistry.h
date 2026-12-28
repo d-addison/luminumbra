@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -32,12 +33,19 @@
 
 #include "nlohmann/json.hpp"
 
+#include <entt/entity/registry.hpp>
+
 #include "../components/CreatureComponents.h"
+#include "../components/MortalComponents.h"
 #include "../core/FilesystemPath.h"
 #include "../world/WorldgenDependencySnapshot.h"
 #include "../world/WorldgenFileReader.h"
-#include "CreatureBrain.h"  // CreatureBrainParams (per-species IAUS overrides)
+#include "CreatureAttackParams.h"
+#include "CreatureBrain.h" // CreatureBrainParams (per-species IAUS overrides)
+#include "CreatureFlightParams.h"
 #include "CreatureGenome.h" // SpeciesGenomeRanges (per-species gene bounds)
+#include "CreatureWounds.h"
+#include "LifeStage.h"
 
 namespace luminumbra::ai {
 
@@ -64,6 +72,13 @@ struct CreatureSpecies {
     // byte-identical to the compiled-in behaviour. ---
     CreatureBrainParams brain;         // IAUS action weights + flee curve shape
     SpeciesGenomeRanges genome_ranges; // mutation/crossover clamp bands per gene
+    // Flight data. Empty = the species never leaves the ground (and gets no flight state).
+    std::optional<CreatureFlightParams> flight;
+    // How it attacks players. Empty = it never does.
+    std::optional<CreatureAttackParams> attack;
+    // Damage points an animal of ordinary size takes before it dies (ai/CreatureWounds.h).
+    std::uint32_t health_points = kDefaultCreatureHealthPoints;
+    std::optional<GrowthProfile> growth;
 
     // The spawn key — FNV-1a of `id`, identical to the value spawn sites stamp
     // onto CreatureComponent::species_id.
@@ -80,6 +95,38 @@ struct CreatureSpecies {
         return false;
     }
 };
+
+[[nodiscard]] inline GrowthPose GrowthOf(const CreatureSpecies* species,
+                                         const Comp::MortalComponent* life) {
+    if (!species || !species->growth || !life || life->lifespan_ticks == kEndlessLifespan)
+        return {};
+    return species->growth->At(life->age_ticks, life->lifespan_ticks);
+}
+
+// The body an animal has inside the simulation. Growth is simulated only in worlds whose
+// animals live natural lifetimes (`ReproductionTuning::NaturalLifetimes`); every other world
+// keeps its fixed adults, so recorded worlds replay as they were.
+[[nodiscard]] inline GrowthPose
+SimGrowthOf(bool natural_lives, const CreatureSpecies* species, const Comp::MortalComponent* life) {
+    return natural_lives ? GrowthOf(species, life) : GrowthPose{};
+}
+
+// The strike capsule of an animal with a growth body: the dimensions its physics avatar has, and a
+// mass that grows with its volume. `scale` is the animal's own size gene, `adult_mass_g` the mass
+// of an average adult.
+struct GrowthCapsule {
+    std::int32_t height_mm = 0;
+    std::int32_t radius_mm = 0;
+    std::uint32_t mass_g = 0;
+};
+
+[[nodiscard]] inline GrowthCapsule
+GrowthCapsuleOf(const GrowthPose& pose, double scale, double adult_mass_g) {
+    const double size = pose.size / 1000.0;
+    return {pose.height_mm,
+            pose.radius_mm,
+            static_cast<std::uint32_t>(std::lround(adult_mass_g * scale * size * size * size))};
+}
 
 // Parse ONE species from JSON. Only a non-empty string `id` is required; everything else
 // defaults. `display_name` falls back to the id when absent.
@@ -156,16 +203,64 @@ ParseCreatureSpecies(const nlohmann::json& j, CreatureSpecies& out, std::string&
         out.genome_ranges.sensory[1] = bound("vision_range", out.genome_ranges.sensory[1]);
         out.genome_ranges.sensory[2] = bound("hearing_range", out.genome_ranges.sensory[2]);
     }
+    if (j.contains("growth")) {
+        GrowthProfile profile;
+        if (!ParseGrowth(j.at("growth"), profile)) {
+            err = "invalid growth profile for " + out.id;
+            return false;
+        }
+        out.growth = profile;
+    }
+    // The `flight` block is strict, unlike the lenient blocks above: a malformed block would
+    // otherwise silently ground the species, so the species is refused with the reason.
+    if (j.contains("flight")) {
+        CreatureFlightParams params;
+        std::string reason;
+        if (!ParseCreatureFlight(j.at("flight"), params, reason)) {
+            err = "creature species '" + out.id + "': " + reason;
+            return false;
+        }
+        out.flight = params;
+    }
+    if (j.contains("attack")) {
+        CreatureAttackParams params;
+        std::string reason;
+        if (!ParseCreatureAttack(j.at("attack"), params, reason)) {
+            err = "creature species '" + out.id + "': " + reason;
+            return false;
+        }
+        if (!out.predator || out.flight) {
+            err = "creature species '" + out.id + "': attack requires a predator without flight";
+            return false;
+        }
+        out.attack = params;
+    }
+    // Strict as well: a wrong number would silently change how hard the animal is to kill.
+    if (j.contains("health")) {
+        const auto& health = j.at("health");
+        if (!health.is_number_unsigned() || health.get<std::uint64_t>() == 0 ||
+            health.get<std::uint64_t>() > kMaxCreatureHealthPoints) {
+            err = "creature species '" + out.id + "': 'health' must be a whole number from 1 to " +
+                  std::to_string(kMaxCreatureHealthPoints);
+            return false;
+        }
+        out.health_points = health.get<std::uint32_t>();
+    }
     return true;
 }
 
 class CreatureSpeciesRegistry {
 public:
     // Add a species from raw JSON text (the unit-testable path; no filesystem).
-    bool AddFromJsonText(const std::string& text, std::string& err) {
+    bool AddFromJsonText(const std::string& text, std::string& err, bool* has_attack = nullptr) {
+        if (has_attack)
+            *has_attack = false;
         try {
             CreatureSpecies s;
-            if (!ParseCreatureSpecies(nlohmann::json::parse(text), s, err))
+            const auto document = nlohmann::json::parse(text);
+            if (has_attack)
+                *has_attack = document.contains("attack");
+            if (!ParseCreatureSpecies(document, s, err))
                 return false;
             m_species.push_back(std::move(s));
             return true;
@@ -176,7 +271,8 @@ public:
     }
 
     // Load every immediate regular *.json under `dir` in UTF-8 filename order.
-    // Parse failures warn and skip. I/O failures append diagnostics and set io_failed;
+    // Parse failures warn and skip. A session can also ask whether it lost a hunter.
+    // I/O failures append diagnostics and set io_failed;
     // invalid UTF-8 filenames also fail the scan before any reads or registry changes.
     // A failed scan reads no files and leaves the registry unchanged. Reader/iterator
     // exceptions are contained here, including for callers that omit io_failed.
@@ -189,9 +285,12 @@ public:
                                       ::Luminumbra::World::ReadWorldgenFile,
                                   bool* io_failed = nullptr,
                                   const ::Luminumbra::World::WorldgenFileStatusReader& read_status =
-                                      ::Luminumbra::World::ReadWorldgenSymlinkStatus) {
+                                      ::Luminumbra::World::ReadWorldgenSymlinkStatus,
+                                  bool* rejected_attack = nullptr) {
         if (io_failed != nullptr)
             *io_failed = false;
+        if (rejected_attack)
+            *rejected_attack = false;
         const std::size_t original_size = m_species.size();
         const auto report_io_failure = [&](const std::string& message) {
             if (io_failed != nullptr)
@@ -275,11 +374,15 @@ public:
                     continue;
                 }
                 std::string err;
-                if (AddFromJsonText(bytes, err))
+                bool has_attack = false;
+                if (AddFromJsonText(bytes, err, &has_attack)) {
                     ++loaded;
-                else
+                } else {
+                    if (rejected_attack && has_attack)
+                        *rejected_attack = true;
                     errors.push_back(::Luminumbra::Filesystem::GenericUtf8PathString(f.filename()) +
                                      ": " + err);
+                }
             }
             return loaded;
         } catch (const std::exception& error) {
@@ -345,5 +448,21 @@ public:
 private:
     std::vector<CreatureSpecies> m_species;
 };
+
+// How fast an animal moves compared with its adult self, as a multiplier. Motion hosts apply it
+// once, to the final wish velocity, after every steering source has contributed.
+[[nodiscard]] inline float GrowthSpeedOf(const entt::registry& registry,
+                                         entt::entity entity,
+                                         const CreatureSpeciesRegistry* species,
+                                         bool natural_lives) {
+    if (!natural_lives || !species)
+        return 1.0f;
+    const auto* creature = registry.try_get<Comp::CreatureComponent>(entity);
+    if (!creature)
+        return 1.0f;
+    const auto pose = GrowthOf(species->Find(creature->species_id),
+                               registry.try_get<Comp::MortalComponent>(entity));
+    return static_cast<float>(pose.speed) / 1000.0f;
+}
 
 } // namespace luminumbra::ai

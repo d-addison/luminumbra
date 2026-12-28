@@ -10,6 +10,9 @@ layout (binding = 4) uniform sampler2D u_cutout;
 uniform mat3 u_cutoutUv;
 uniform float u_cutoutAlpha;
 uniform float u_cutoutCutoff;
+// Only bushes changing places at the instance limit use this mask. All cards
+// on a single light ray keep or lose coverage together, including the core.
+uniform int u_bushFade = 0;
 
 void main()
 {
@@ -23,6 +26,12 @@ void main()
     if (u_alphaTest == 4 &&
         texture(u_cutout, (u_cutoutUv * vec3(casterUV, 1.0)).xy).a * u_cutoutAlpha <
             u_cutoutCutoff) discard;
+    if (u_bushFade > 0) {
+        ivec2 p = ivec2(gl_FragCoord.xy);
+        int rank = ((p.x ^ p.y) & 1) * 8 + (p.y & 1) * 4
+                 + ((p.x ^ p.y) & 2) + ((p.y >> 1) & 1);
+        if (rank < u_bushFade) discard;
+    }
 }
 #else
 // This shader is intentionally left blank.

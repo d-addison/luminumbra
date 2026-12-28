@@ -3,16 +3,20 @@
 #include "FarEditedBake.h"
 #include "FarVolume.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <utility>
 
 namespace Luminumbra::Systems {
+class FarDensityBlock;
+class FarDensityJobs;
 class FarDensityRow;
-}
+} // namespace Luminumbra::Systems
 
 namespace Luminumbra::World {
 
@@ -101,6 +105,8 @@ struct FarFrozenCaptureSource {
     FarFrozenWaterOverride parked_water, live_water;
     // Codec-validated tiles pinned to the same snapshot as committed.
     std::shared_ptr<const std::vector<FarOverlayTile>> overlays;
+    // Test-only override for verifying collision guards; production leaves unset.
+    std::optional<std::uint64_t> force_content_identity_for_testing;
 };
 
 // Closed, spacing-aligned finite support. Capture adds one sample on every axis
@@ -113,11 +119,29 @@ struct FarFrozenRegion {
 // clock/context must outlive synchronous capture and any retained source or cursor.
 // A null clock leaves the existing frame and operation allowances in force.
 struct FarFrozenCaptureDeadline {
+    // One look at a clock, for deadlines checked together with no work between.
+    // Keep it local to such a check: a reading kept across work would be stale.
+    class Reading {
+        friend struct FarFrozenCaptureDeadline;
+        std::uint64_t (*now_)(const void*) noexcept = nullptr;
+        const void* context_ = nullptr;
+        std::uint64_t value_ = 0;
+    };
     std::uint64_t (*now)(const void*) noexcept = nullptr;
     const void* context = nullptr;
     std::uint64_t expires_at = 0;
     bool expired() const {
         return now && now(context) >= expires_at;
+    }
+    bool expired(Reading& reading) const {
+        if (!now)
+            return false;
+        if (reading.now_ != now || reading.context_ != context) {
+            reading.now_ = now;
+            reading.context_ = context;
+            reading.value_ = now(context);
+        }
+        return reading.value_ >= expires_at;
     }
 };
 // Transaction accounting. Charge immediately before each callback,
@@ -147,6 +171,7 @@ public:
     std::uint64_t RemainingDensity() const;
     bool ChargeWater();
     bool CheckDeadline();
+    bool CheckDeadline(FarFrozenCaptureDeadline::Reading& reading);
     bool deadline_exceeded() const {
         return deadline_exceeded_ || (transaction_ && transaction_->deadline_exceeded());
     }
@@ -158,6 +183,7 @@ public:
     }
 
 private:
+    bool Charge(std::uint64_t Counts::*kind, std::uint64_t count);
     Counts limits_;
     Counts counts_;
     FarFrozenCaptureWork* transaction_;
@@ -165,6 +191,24 @@ private:
     bool (*current_)(const void*) noexcept = nullptr;
     const void* source_context_ = nullptr;
     bool deadline_exceeded_ = false, source_changed_ = false;
+};
+// What one frame may still do, counted in operations so that it does not depend
+// on any clock. Records are samples copied from a worker and scalars folded into
+// a fingerprint. Everything else, such as a density sample taken here, is full.
+struct FarFrozenFrameWork {
+    static constexpr auto kUnlimited = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t full = kUnlimited, records = kUnlimited;
+    bool Spent() const {
+        return full == 0 || records == 0;
+    }
+    void Spend(std::uint64_t work, std::uint64_t cheap) {
+        const auto take = [](std::uint64_t& left, std::uint64_t count) {
+            if (left != kUnlimited)
+                left -= std::min(left, count);
+        };
+        take(full, work - cheap);
+        take(records, cheap);
+    }
 };
 struct FarFrozenCaptureLimits {
     // Required finite caps; zero admits no work. Counts include rectangular halos
@@ -180,8 +224,15 @@ struct FarFrozenCaptureLimits {
     // Optional owner-held slice for resumable pumps. The controller rearms
     // this between frames. Yielding preserves the cursor and both hard clocks.
     const FarFrozenCaptureDeadline* frame_slice = nullptr;
+    // Optional owner-held allowance, rearmed like the slice. A pump yields once
+    // either count is spent, and no batch is larger than what is left.
+    FarFrozenFrameWork* frame_work = nullptr;
     bool ShouldYield() const {
-        return frame_slice && frame_slice->expired();
+        return (frame_work && frame_work->Spent()) || (frame_slice && frame_slice->expired());
+    }
+    bool ShouldYield(FarFrozenCaptureDeadline::Reading& reading) const {
+        return (frame_work && frame_work->Spent()) ||
+               (frame_slice && frame_slice->expired(reading));
     }
 };
 enum class FarFrozenCaptureError : std::uint8_t {
@@ -272,11 +323,13 @@ private:
         std::array<std::size_t, 3> side{};
         std::size_t column_offset = 0, sample_offset = 0;
         FarFrozenWaterBound water_bound;
+        bool operator==(const Grid& other) const noexcept;
     };
+    bool SameReuseHeader(const FarFrozenObservation& other) const noexcept;
     // Pool ownership outlives both the payload and its lease, including workers.
     std::shared_ptr<FarVolumeMemoryPool> pool_;
     FarVolumeMemoryLease lease_;
-    std::uint64_t identity_, pristine_identity_;
+    std::uint64_t identity_, base_identity_, pristine_identity_;
     FarEditedImageIdentity durable_;
     FarFrozenUse use_;
     FarCaveMode caves_;
@@ -296,6 +349,7 @@ struct FarFrozenCapturePump {
     FarFrozenCaptureError error = FarFrozenCaptureError::None;
     std::uint64_t work = 0;
     bool complete = false;
+    std::uint64_t records = 0; // the part of `work` that only copied or hashed
 };
 struct FarFrozenCaptureInput {
     FarFrozenCaptureSource source;
@@ -314,10 +368,13 @@ public:
     Capture& operator=(const Capture&) = delete;
     // Start retains input without traversing it. limits.work and deadline clock
     // contexts, if supplied, must also be owned by input or outlive this cursor.
+    // Each fingerprint step also compares the corresponding held record. Only
+    // an exact match across the entire image can publish the held pointer.
     // Callbacks must not reenter Start, Pump or Cancel on this cursor.
     void Start(const std::shared_ptr<const FarFrozenCaptureInput>& input,
                const FarFrozenCaptureLimits& limits,
-               const std::shared_ptr<FarVolumeMemoryPool>& pool);
+               const std::shared_ptr<FarVolumeMemoryPool>& pool,
+               std::shared_ptr<const FarFrozenObservation> held = {});
     FarFrozenCapturePump Pump(std::uint64_t budget,
                               std::shared_ptr<const FarFrozenObservation>& output);
     void Cancel();
@@ -340,9 +397,18 @@ private:
     // validating the complete halo. The input owner retains this scratch.
     friend class FarWorldAuthorityProducer;
     Systems::FarDensityRow* pristine_row_ = nullptr;
-    FarFrozenCaptureError Step(std::uint64_t remaining, std::uint64_t& units);
+    // The same tile sampled ahead by workers, if it was. Owned like the row.
+    Systems::FarDensityBlock* ahead_ = nullptr;
+    const Systems::FarDensityJobs* ahead_jobs_ = nullptr;
+    FarFrozenCaptureError Step(std::uint64_t full_limit,
+                               std::uint64_t record_limit,
+                               std::uint64_t& units,
+                               std::uint64_t& records);
     FarFrozenCaptureError Column();
-    FarFrozenCaptureError Density(std::uint64_t remaining, std::uint64_t& units);
+    FarFrozenCaptureError Density(std::uint64_t full_limit,
+                                  std::uint64_t record_limit,
+                                  std::uint64_t& units,
+                                  std::uint64_t& records);
     void HashStep();
     enum class Phase {
         Source,
@@ -360,6 +426,7 @@ private:
     FarFrozenCaptureLimits limits_{};
     std::shared_ptr<FarVolumeMemoryPool> pool_;
     std::shared_ptr<FarFrozenObservation> image_;
+    std::shared_ptr<const FarFrozenObservation> held_;
     std::optional<FarFrozenCaptureWork> work_;
     Phase phase_ = Phase::Source;
     bool session_edits_ = false, density_phase_ = false;

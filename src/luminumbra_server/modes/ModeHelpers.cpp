@@ -3,6 +3,7 @@
 #include "luminumbra_common/ai/DistantPolicy.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/world/RockSites.h"
+#include "luminumbra_common/world/SceneSolids.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -82,7 +83,17 @@ bool ConfigureRuntimeSession(const ServerCliOptions& options,
 } // namespace
 
 std::optional<Luminumbra::Net::BodyWireIdentity>
-RuntimeBodyIdentityFrom(const ServerCliOptions& options) {
+RuntimeBodyIdentityFrom(const ServerCliOptions& options,
+                        std::optional<Luminumbra::Containers::ItemTraitsTable>& traits) {
+    traits.reset();
+    std::string error;
+    const auto root =
+        options.root.empty() ? std::filesystem::path(".") : std::filesystem::path(options.root);
+    traits = Luminumbra::world::GameSession::InstalledItemContainerTraits(root, error);
+    if (!traits && !error.empty()) {
+        LUMINUMBRA_CORE_ERROR("Item catalogue refused: {}", error);
+        return std::nullopt;
+    }
     Luminumbra::world::GameSession session;
     if (!ConfigureRuntimeSession(options, session))
         return std::nullopt;
@@ -100,8 +111,10 @@ Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options) {
     if (options.session)
         hello.protocol_version = Luminumbra::Net::kSessionDiscoveryProtocol;
     try {
+        const auto solids = Luminumbra::World::InstalledSolidShapes(root);
         hello.protocol.rock_kit =
-            Luminumbra::World::RockShapesDigest(Luminumbra::World::InstalledRockShapes(root));
+            Luminumbra::World::SolidKitDigest(Luminumbra::World::RockShapesDigest(solids.rocks),
+                                              Luminumbra::World::RockShapesDigest(solids.trunks));
     } catch (const std::exception& e) {
         // Shared admission refuses the empty preset identity.
         LUMINUMBRA_CORE_ERROR("Content pack refused: {}", e.what());
@@ -201,9 +214,21 @@ std::string ReplayPackageRefusal(const ServerCliOptions& options,
                                  const Luminumbra::Replay::ReplayHeader& header) {
     std::string error;
     const auto packages = Luminumbra::world::ScriptPackages::Load(options.packages_path, error);
-    return packages ? luminumbra::mods::DescribeRecordedPackageMismatch(packages->identities(),
-                                                                        header.packages)
-                    : "Script packages refused: " + error;
+    if (!packages)
+        return "Script packages refused: " + error;
+    // The game's own modules are recorded too, with the content that they loaded. They exist
+    // only after the boot, which RecordedContentRefusal checks.
+    auto scripts = header.packages;
+    std::erase_if(scripts, [](const luminumbra::mods::PackageIdentity& package) {
+        return Luminumbra::world::GameSession::IsPlayContent(package.id);
+    });
+    return luminumbra::mods::DescribeRecordedPackageMismatch(packages->identities(), scripts);
+}
+
+std::string RecordedContentRefusal(const Luminumbra::world::GameSession& session,
+                                   const Luminumbra::Replay::ReplayHeader& header) {
+    return luminumbra::mods::DescribeRecordedPackageMismatch(session.PackageIdentities(),
+                                                             header.packages);
 }
 
 std::optional<Luminumbra::Server::ServerWorldRunnerConfig>

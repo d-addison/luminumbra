@@ -305,6 +305,11 @@ def execute(steps, out, receipt, cwd):
 
 
 def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    if args and args[0] in ("plan", "capture", "check"):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import native_measurements
+        return native_measurements.main(args)
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("issue", choices=sorted({issue for issue, _ in PLANS}))

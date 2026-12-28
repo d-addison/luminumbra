@@ -1,14 +1,22 @@
 #include "../support/UniqueTempPath.h"
+#include "app/PlayerStandIns.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "pass_resource_probe.h"
+#include "player/BodyView.h"
 #include "rendering/Mesh.h"
+#include "rendering/passes/LocalShadowPass.h"
 #include "rendering/passes/ShadowPass.h"
 #include "rendering/rhi/DebugGroups.h"
 #include "rhi_7g_fixture.h"
 #include "synthetic_mesh_fixture.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -65,10 +73,12 @@ struct SkinScene : DeferredScene {
     GLuint skin = 0;
     entt::entity visible{};
     unsigned draws = 0;
-    explicit SkinScene(TestSupport::MigrationCapture& output, bool withLods = false)
+    explicit SkinScene(TestSupport::MigrationCapture& output,
+                       bool withLods = false,
+                       bool withMorph = false)
         : DeferredScene(output) {
         pass.init_skinned_mesh(input.root_path);
-        luminumbra::test::WriteTwoBoneMesh(asset.Path(), withLods);
+        luminumbra::test::WriteTwoBoneMesh(asset.Path(), withLods, withMorph);
         // Rotate the off-centre sphere onto the camera axis. The second
         // actor's origin passes this plane, but its rotated sphere does not.
         planes[0] = {0, 1, 0, 1.25f};
@@ -98,6 +108,16 @@ struct SkinScene : DeferredScene {
     }
     ~SkinScene() {
         glDeleteTextures(1, &skin);
+    }
+    void prepare_shadow_actor() {
+        pass.init_skinned_mesh(input.root_path, true);
+        const auto skinned = entities.view<Components::SkinnedMeshComponent>();
+        for (const auto actor : std::vector<entt::entity>(skinned.begin(), skinned.end())) {
+            if (actor != visible) {
+                entities.destroy(actor);
+            }
+        }
+        camera.Position = glm::vec3(0.0f);
     }
     static std::vector<float> pose(bool animated) {
         std::vector<float> bones(32);
@@ -197,6 +217,77 @@ struct SkinScene : DeferredScene {
     }
 };
 
+TEST(GBufferDraw, StandInRendersAfterModelDestructionBeforeTheNextUpdate) {
+    namespace anim = luminumbra::animation;
+    namespace body = luminumbra::body;
+    namespace app = Client::App;
+    struct Model final : app::PlayerFigure {
+        Model(std::string path, const anim::SkinnedMeshAsset& asset)
+            : PlayerFigure(anim::BuildSkeleton(asset))
+            , file(std::move(path)) {}
+        const std::string& mesh() const override {
+            return file;
+        }
+        std::int32_t textureSet() const override {
+            return 0;
+        }
+        float scale() const override {
+            return 1.0f;
+        }
+        void
+        Pose(const app::FigureMotion&, float, app::FigurePlay&, anim::Pose& out) const override {
+            out = anim::MakeBindPose(skeleton());
+        }
+        std::string file;
+    };
+    struct Source final : app::PlayerFigureSource {
+        std::unique_ptr<Model> model;
+        const app::PlayerFigure* FigureFor(const body::BodyKey&) const override {
+            return model.get();
+        }
+    };
+
+    luminumbra_shieldrt::HiddenGlContext context("reload-skin");
+    ASSERT_TRUE(context.ready()) << context.error();
+    TestSupport::MigrationCapture capture(luminumbra_shieldrt::GlString(GL_RENDERER),
+                                          luminumbra_shieldrt::GlString(GL_VERSION));
+    SkinScene scene(capture, false, true);
+    scene.resize(1);
+    scene.select(FarWorldMode::Legacy);
+    scene.entities.clear();
+    anim::SkinnedMeshAsset asset;
+    ASSERT_TRUE(anim::LoadSkinnedMeshAsset(scene.asset.Path().string(), asset));
+    Source source;
+    source.model = std::make_unique<Model>(scene.key, asset);
+    app::PlayerStandIns players;
+    players.UseFigures(&source);
+    body::BodyRegistry roster;
+    body::BodyState state;
+    state.key = {body::BodyKind::Avatar, 2, 1};
+    state.position_mm = {0, -4000, -3000};
+    ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    constexpr float step = 1.0f / 30.0f;
+    players.Update(scene.entities, roster, {}, 0.0f, step);
+    ASSERT_EQ(players.size(), 1u);
+    const auto actor = *scene.entities.view<Player>().begin();
+    // As in SkinScene, rotate the off-centre mesh onto the camera axis.
+    scene.entities.get<Components::TransformComponent>(actor).rotation =
+        glm::angleAxis(glm::radians(90.f), glm::vec3(0, 0, 1));
+    std::weak_ptr<const anim::Skeleton> old = source.model->SkeletonOwner();
+    source.model = std::make_unique<Model>(scene.key, asset);
+    ASSERT_FALSE(old.expired());
+    ASSERT_EQ(scene.entities.get<Player>(actor).skeleton, old.lock().get());
+    scene.ctx.skinned_textures =
+        RenderProbe::Array(*scene.ctx.registry, "skinned_textures", scene.skin);
+    const auto drawn = scene.pass.execute_external(scene.ctx, scene.entities, scene.input);
+    EXPECT_EQ(drawn.skinned_draws, 1u);
+    EXPECT_EQ(drawn.skinned_indices, 6u);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    players.Update(scene.entities, roster, {}, 0.0f, step);
+    EXPECT_TRUE(old.expired());
+    EXPECT_EQ(scene.entities.get<Player>(actor).skeleton, &source.model->skeleton());
+}
+
 TEST(RhiMigration, SkinPaletteAndBounds) {
     luminumbra_shieldrt::HiddenGlContext context("gbuffer-skinned");
     ASSERT_TRUE(context.ready()) << context.error();
@@ -291,19 +382,25 @@ TEST(CreatureTextures, EachModelSamplesItsOwnPair) {
     scene.frame("second_pair", false, false, false, -1);
 }
 
+std::vector<float> ReadSunDepth(const ShadowMap& map) {
+    const std::size_t side = map.resolution;
+    std::vector<float> depth(side * side * ShadowMap::CASCADE_COUNT);
+    glGetTextureImage(RenderProbe::Name(map, map.targets.depth),
+                      0,
+                      GL_DEPTH_COMPONENT,
+                      GL_FLOAT,
+                      static_cast<GLsizei>(depth.size() * sizeof(float)),
+                      depth.data());
+    return depth;
+}
+
 TEST(CreatureShadow, NearAnimalsCastMoveLeaveAndKeepTheBudget) {
     luminumbra_shieldrt::HiddenGlContext context("creature-shadow");
     ASSERT_TRUE(context.ready()) << context.error();
     TestSupport::MigrationCapture output(luminumbra_shieldrt::GlString(GL_RENDERER),
                                          luminumbra_shieldrt::GlString(GL_VERSION));
     SkinScene scene(output);
-    scene.pass.init_skinned_mesh(scene.input.root_path, true);
-    const auto skinned = scene.entities.view<Components::SkinnedMeshComponent>();
-    for (const auto actor : std::vector<entt::entity>(skinned.begin(), skinned.end())) {
-        if (actor != scene.visible)
-            scene.entities.destroy(actor);
-    }
-    scene.camera.Position = glm::vec3(0.0f);
+    scene.prepare_shadow_actor();
     auto& place = scene.entities.get<Components::TransformComponent>(scene.visible).position;
     place = {0, -4, -6}; // the mesh sits four units along its local x: world (0, 0, -6)
 
@@ -324,7 +421,7 @@ TEST(CreatureShadow, NearAnimalsCastMoveLeaveAndKeepTheBudget) {
         return TerrainSubmitStats{};
     };
     glDisable(GL_CULL_FACE); // the fixture's quad faces the light
-    std::vector<float> depth(size * size * ShadowMap::CASCADE_COUNT);
+    std::vector<float> depth;
     const auto at = [&](std::size_t cascade, std::size_t x) {
         return depth[(cascade * size + size / 2) * size + x];
     };
@@ -335,12 +432,7 @@ TEST(CreatureShadow, NearAnimalsCastMoveLeaveAndKeepTheBudget) {
         EXPECT_EQ(scene.pass.creature_caster_count(), casters);
         shadow.execute_external({}, input);
         EXPECT_EQ(layers, rendered);
-        glGetTextureImage(RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.depth),
-                          0,
-                          GL_DEPTH_COMPONENT,
-                          GL_FLOAT,
-                          static_cast<GLsizei>(depth.size() * sizeof(float)),
-                          depth.data());
+        depth = ReadSunDepth(shadow.shadow_map());
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
         for (std::size_t cascade = kTreeCasterCascades; cascade < ShadowMap::CASCADE_COUNT;
              ++cascade) {
@@ -386,7 +478,248 @@ TEST(CreatureShadow, NearAnimalsCastMoveLeaveAndKeepTheBudget) {
     scene.entities.destroy(nearer.back());
     run(GBufferPass::kCreatureCasterBudget, 2);
     expect_shadow(8, true);
+
+    // The player's own body stands where its frame says, keeps its place among the nearest
+    // animals, and casts the part that the first person view hides.
+    const auto whole = depth;
+    const auto& actor = scene.entities.get<Components::SkinnedMeshComponent>(scene.visible);
+    auto body = std::make_shared<BodyViewFrame>();
+    body->palette = scene.entities.get<Player>(scene.visible).palette;
+    const auto& stand = scene.entities.get<Components::TransformComponent>(scene.visible);
+    body->model =
+        glm::translate(glm::mat4(1.0f), place) * glm::mat4_cast(stand.rotation) * actor.drawOffset;
+    body->model = glm::scale(body->model, stand.scale);
+    body->interior = {0, 3};
+    const auto joints = static_cast<std::uint32_t>(body->palette.size() / 16);
+    ASSERT_EQ(PlanBodyDraw(*body, BodyPass::Local, joints, 6).ranges[0].count, 0u);
+    place.z = -100;
+    const auto extra = scene.entities.create();
+    scene.entities.emplace<Components::TransformComponent>(extra).position = {0, 0, 3};
+    scene.entities.emplace<Components::SkinnedMeshComponent>(extra).meshPath = scene.key;
+    scene.entities.emplace<Player>(extra).palette = SkinScene::pose(false);
+    run(GBufferPass::kCreatureCasterBudget, 2);
+    expect_shadow(8, false);
+    scene.pass.select_body_view(scene.visible, body, BodyPass::Local);
+    EXPECT_EQ(scene.pass.creature_caster_count(), 0u) << "the new frame still needs selection";
+    run(GBufferPass::kCreatureCasterBudget, 2);
+    expect_shadow(8, true);
+    EXPECT_EQ(depth, whole);
+    scene.pass.select_body_view(entt::null, nullptr, BodyPass::Local);
     shadow.destroy_shadow_map(resources);
+}
+
+TEST(CreatureShadow, SunMatchesCameraPoseMorphAndLod) {
+    luminumbra_shieldrt::HiddenGlContext context("skin-shadow-pose");
+    ASSERT_TRUE(context.ready()) << context.error();
+    TestSupport::MigrationCapture output(luminumbra_shieldrt::GlString(GL_RENDERER),
+                                         luminumbra_shieldrt::GlString(GL_VERSION));
+    SkinScene scene(output, true, true);
+    scene.prepare_shadow_actor();
+    constexpr unsigned side = 128;
+    scene.ctx.screen_width = scene.ctx.screen_height = side;
+    scene.ctx.taau_jitter_ndc = {0, 0};
+    scene.resize(1);
+    scene.select(FarWorldMode::Legacy);
+    scene.ctx.skinned_textures =
+        RenderProbe::Array(*scene.ctx.registry, "skinned_textures", scene.skin);
+    auto& player = scene.entities.get<Player>(scene.visible);
+    luminumbra::animation::SkinnedMeshAsset asset;
+    ASSERT_TRUE(luminumbra::animation::LoadSkinnedMeshAsset(scene.asset.Path().string(), asset));
+    const auto skeleton = luminumbra::animation::BuildSkeleton(asset);
+    player.skeleton = &skeleton;
+    auto& mesh = scene.entities.get<Components::SkinnedMeshComponent>(scene.visible);
+    auto& transform = scene.entities.get<Components::TransformComponent>(scene.visible);
+    // Outside the range in simulation, close enough to see after presentation smoothing.
+    transform.position = {.17f, -4.f, -50.f};
+    mesh.drawOffset = glm::translate(glm::mat4(1), glm::vec3(0, 0, 45));
+
+    ShadowPass sun;
+    sun.shadow_map().resolution = side;
+    sun.init_shader(scene.input.root_path);
+    ASSERT_TRUE(sun.init_shadow_map(scene.resources));
+    ShadowPassInput input;
+    input.creature_casters = &scene.pass;
+    input.submit_terrain = scene.input.submit_terrain_chunks;
+    // Make both cameras look along the same ray. Depth is reversed in the G-buffer.
+    const auto& camera = scene.camera;
+    const auto lens = glm::perspectiveRH_NO(
+        glm::radians(camera.Zoom), 1.f, camera.GetNearPlane(), camera.GetFarPlane());
+    input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, lens * camera.GetViewMatrix());
+    sun.set_cascade_update_intervals(std::to_array<int>({4, 4, 4, 4}));
+    const auto compare = [&](unsigned indices, bool rebuilt, bool redraw = true) {
+        glDisable(GL_CULL_FACE);
+        EXPECT_EQ(scene.pass.prepare_creature_casters(scene.ctx, scene.entities, true), rebuilt);
+        ++input.frame_index;
+        const auto submitted = sun.execute_external(scene.ctx, input);
+        const auto depth = ReadSunDepth(sun.shadow_map());
+        const auto visible = scene.pass.execute_external(scene.ctx, scene.entities, scene.input);
+        EXPECT_EQ(visible.refusal, FarWorldRefusal::None);
+        EXPECT_EQ(visible.skinned_indices, indices);
+        std::vector<float> eye(side * side);
+        glGetTextureImage(RenderProbe::DepthImage(scene.pass.gbuffer()),
+                          0,
+                          GL_DEPTH_COMPONENT,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(eye.size() * sizeof(float)),
+                          eye.data());
+        EXPECT_TRUE(std::ranges::any_of(eye, [](float value) { return value > 0; }));
+        for (std::size_t layer = 0; layer < kTreeCasterCascades; ++layer) {
+            EXPECT_EQ(submitted[layer].draws, redraw ? 1u : 0u);
+            EXPECT_EQ(submitted[layer].indices, redraw ? indices : 0u);
+            std::size_t different = 0;
+            for (std::size_t i = 0; i < eye.size(); ++i) {
+                const float shadow = depth[layer * eye.size() + i];
+                if ((shadow < 1.f) != (eye[i] > 0.f) || std::abs(shadow + eye[i] - 1.f) > 2e-6f) {
+                    ++different;
+                }
+            }
+            EXPECT_EQ(different, 0u) << "camera and cascade " << layer << " disagree";
+        }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return depth;
+    };
+    const auto rest = compare(6, true);
+    EXPECT_EQ(compare(6, false, false), rest); // Neither near cascade is due.
+    player.palette = SkinScene::pose(true);
+    const auto posed = compare(6, false);
+    EXPECT_NE(posed, rest);
+    player.pose.morphWeights.front() = 255;
+    EXPECT_NE(compare(6, false), posed);
+
+    // Cross the first detail threshold using only the visual offset. The coarser
+    // triangle has one joint and its morph moves in the opposite direction.
+    transform.position.z = -5.f;
+    mesh.drawOffset = glm::translate(glm::mat4(1), glm::vec3(0, 0, -9));
+    const auto coarse = compare(3, true);
+    player.pose.morphWeights.front() = 0;
+    const auto relaxed = compare(3, false);
+    EXPECT_NE(relaxed, coarse);
+    transform.position.x = -transform.position.x;
+    EXPECT_NE(compare(3, false), relaxed) << "same distance, different model matrix";
+
+    transform.position = {0, 0, -40};
+    mesh.drawOffset = glm::mat4(1);
+    EXPECT_TRUE(scene.pass.prepare_creature_casters(scene.ctx, scene.entities, true));
+    EXPECT_EQ(scene.pass.creature_caster_count(), 1u);
+    transform.position.z = -40.01f;
+    EXPECT_TRUE(scene.pass.prepare_creature_casters(scene.ctx, scene.entities, true));
+    EXPECT_EQ(scene.pass.creature_caster_count(), 0u);
+    ++input.frame_index;
+    sun.execute_external(scene.ctx, input);
+    EXPECT_TRUE(std::ranges::all_of(ReadSunDepth(sun.shadow_map()), [](float value) {
+        return value == 1.f;
+    })) << "clear the vacated layers even between scheduled refreshes";
+    sun.destroy_shadow_map(scene.resources);
+}
+
+TEST(CreatureShadow, TiedCutoffIsStableAndLimitsActualSubmissions) {
+    luminumbra_shieldrt::HiddenGlContext context("skin-shadow-budget");
+    ASSERT_TRUE(context.ready()) << context.error();
+    TestSupport::MigrationCapture output(luminumbra_shieldrt::GlString(GL_RENDERER),
+                                         luminumbra_shieldrt::GlString(GL_VERSION));
+    SkinScene scene(output);
+    scene.prepare_shadow_actor();
+    constexpr auto limit = GBufferPass::kCreatureCasterBudget;
+    ASSERT_EQ(limit, 32u);
+    ASSERT_EQ(kTreeCasterCascades, 2);
+    const auto spawn = [&](float x, float z) {
+        const auto actor = scene.entities.create();
+        auto transform = scene.entities.get<Components::TransformComponent>(scene.visible);
+        transform.position = {x, -4, z};
+        scene.entities.emplace<Components::TransformComponent>(actor, transform);
+        scene.entities.emplace<Components::SkinnedMeshComponent>(actor).meshPath = scene.key;
+        scene.entities.emplace<Player>(actor).palette = SkinScene::pose(false);
+        return actor;
+    };
+    // The two ends tie for the final slot. All nearer actors overlap at the centre.
+    scene.entities.get<Components::TransformComponent>(scene.visible).position = {-3, -4, -6};
+    for (std::size_t i = 1; i < limit; ++i) {
+        spawn(0, -4);
+    }
+    const auto right = spawn(3, -6);
+    ASSERT_LT(scene.visible, right);
+    constexpr unsigned side = 32;
+    ShadowPass sun;
+    sun.shadow_map().resolution = side;
+    sun.init_shader(scene.input.root_path);
+    ASSERT_TRUE(sun.init_shadow_map(scene.resources));
+    ShadowPassInput input;
+    input.creature_casters = &scene.pass;
+    input.submit_terrain = scene.input.submit_terrain_chunks;
+    input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT,
+                                      glm::orthoRH_NO(-8.f, 8.f, -8.f, 8.f, 0.f, 10.f));
+    glDisable(GL_CULL_FACE);
+    GLuint query = 0;
+    glGenQueries(1, &query);
+    const auto check = [&](bool rebuilt, bool left, GBufferPass* owner = nullptr) {
+        EXPECT_EQ(scene.pass.prepare_creature_casters(scene.ctx, scene.entities, true), rebuilt);
+        EXPECT_EQ(scene.pass.creature_caster_count(), limit);
+        ++input.frame_index;
+        glBeginQuery(GL_PRIMITIVES_GENERATED, query);
+        sun.execute(scene.ctx, input, ShadowPass::CallerState::QueryExternal(), owner);
+        glEndQuery(GL_PRIMITIVES_GENERATED);
+        GLuint triangles = 0;
+        glGetQueryObjectuiv(query, GL_QUERY_RESULT, &triangles);
+        EXPECT_EQ(triangles, 2u * limit * kTreeCasterCascades);
+        const auto depth = ReadSunDepth(sun.shadow_map());
+        EXPECT_EQ(depth[16 * side + 10] < 1.f, left);
+        EXPECT_EQ(depth[16 * side + 22] < 1.f, !left);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+    check(true, true);
+
+    // The same prefix fits entirely in one fire face, including the padded bounds.
+    PointLight fire{{0, 0, .5f}, 7.f, glm::vec3(1), 1.f, 1, true};
+    LocalShadowPass local;
+    LocalShadowInput around;
+    around.light = &fire;
+    around.submit_terrain = input.submit_terrain;
+    around.submit_skinned = [&](const glm::mat4& view, const glm::vec4(&planes)[6]) {
+        return scene.pass.draw_creature_casters(view, planes, &fire);
+    };
+    const auto check_fire = [&](std::size_t expected) {
+        glBeginQuery(GL_PRIMITIVES_GENERATED, query);
+        const auto stats =
+            local.execute(scene.resources, sun, around, Rhi::RasterState::QueryExternal());
+        glEndQuery(GL_PRIMITIVES_GENERATED);
+        GLuint triangles = 0;
+        glGetQueryObjectuiv(query, GL_QUERY_RESULT, &triangles);
+        EXPECT_TRUE(local.ready());
+        EXPECT_EQ(stats.draws, expected);
+        EXPECT_EQ(stats.indices, 6 * expected);
+        EXPECT_EQ(triangles, 2 * expected);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+    check_fire(limit);
+    // The corner of the face frusta is outside the spherical reach of the fire.
+    fire.position = {6.5f, 6.5f, 2.5f};
+    check_fire(0);
+    local.destroy(scene.resources);
+
+    // Change storage order without changing either actor's identity.
+    scene.entities.remove<Player>(scene.visible);
+    scene.entities.emplace<Player>(scene.visible).palette = SkinScene::pose(false);
+    check(false, true);
+    scene.entities.get<Components::TransformComponent>(right).position.z = -5.f;
+    check(true, false);
+    scene.entities.get<Player>(right).palette.clear();
+    check(true, true);
+
+    // Even 32 zero-distance contenders cannot displace the owner.
+    scene.camera.Position = {0, -4, -4};
+    scene.entities.get<Components::TransformComponent>(scene.visible).position =
+        scene.camera.Position;
+    auto body = std::make_shared<BodyViewFrame>();
+    const auto& stand = scene.entities.get<Components::TransformComponent>(right);
+    body->model = glm::translate(glm::mat4(1), stand.position) * glm::mat4_cast(stand.rotation);
+    body->palette = SkinScene::pose(false);
+    scene.pass.select_body_view(right, body, BodyPass::Local);
+    // Supplying the owner's standalone draw as well must not submit it twice.
+    scene.pass.prepare_shadow_casters(scene.ctx, scene.entities, false);
+    ASSERT_TRUE(scene.pass.has_body_caster());
+    check(true, false, &scene.pass);
+    glDeleteQueries(1, &query);
+    sun.destroy_shadow_map(scene.resources);
 }
 
 TEST(LodCrossfade, SkinnedLodsCountBothLevelsUntilOptOut) {

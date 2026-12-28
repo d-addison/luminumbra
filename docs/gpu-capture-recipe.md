@@ -2,7 +2,8 @@
 
 Record the API that actually submitted the frame, the adapter and the driver.
 The shipping client runs OpenGL. The other recipes require a build that submits
-the same scene through that API. The headless Vulkan device check alone cannot produce a comparable frame. See
+the same scene through that API. A client built with `LUMINUMBRA_ENABLE_DILIGENT` runs
+Vulkan when `LUMIN_RHI=vulkan` is set. Check its log: it says so if it fell back to OpenGL. See
 the rendering backend documentation in `docs/` for backend bring-up status.
 
 Use one capture tool at a time. The ready marker
@@ -24,6 +25,17 @@ in the adapter. Launch through RenderDoc, capture a settled frame and save the
 group reference below. On NVIDIA hardware repeat in Nsight Graphics using
 Graphics Capture, then collect a separate GPU Trace for queue timing.
 Trigger Nsight from the tool. PIX GPU requests return an unsupported marker.
+
+`capture_frame` in `rhi/diligent/FrameProfiler.h` brackets one headless frame. It
+submits earlier work, starts the capture, records the frame, waits for the GPU and
+ends the capture. `FrameProfiler` turns the engine's ordinary debug groups into
+Vulkan markers and timestamps and writes the same report files as OpenGL. Diligent
+does not expose the driver version, so record it from the driver's own tool.
+
+### Recorded hardware run
+
+A vendor counts as covered only after the [hardware run](@ref vulkan-hardware-run) was made on
+one of its cards. Until then the capability report calls it `untested`.
 
 ## D3D12 with PIX or Nsight Graphics
 
@@ -96,7 +108,9 @@ timing disabled. Exit normally so the summaries are written.
   measure different work and can overlap. The `frame` column identifies the swap,
   even when query results arrive several frames later. Join `attribution_frame`
   to `frame` in `logs/frame-attribution.csv` when present. It is empty on boot
-  and nested swaps and when the frame recorder is off.
+  and nested swaps and when the frame recorder is off. The `parent` column names
+  the pass this one was opened inside (empty for a top-level pass); GPU times are
+  inclusive, so a parent's time contains its children's.
 - `logs/pass-attribution-summary.csv` gives per-pass p50 and p99 for each clock,
   with sample counts. Each distribution uses up to 65,536 samples from the
   entire process, including warmup. For steady-state results also report the

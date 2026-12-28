@@ -60,7 +60,10 @@ class FoliageMotionWiring(unittest.TestCase):
         self.assertIn("vec3 foliageSway(vec3 base, float bend, float swayScale, float t)", vert)
         self.assertIn("vec3 undisplaced = aPos + local;", vert)
         self.assertIn("foliageSway(undisplaced, bend, swayScale, u_time)", vert)
-        self.assertIn("foliageSway(undisplaced, bend, swayScale, u_prevTime)", vert)
+        self.assertIn("foliageSway(prevBase, prevBend, swayScale, u_prevTime)", vert)
+        self.assertIn("length(aPos - u_prevCameraPos)", vert)
+        self.assertIn("cornerY * aSize.y * prevTaper", vert)
+        self.assertIn("cornerY * cornerY * prevTaper", vert)
         self.assertIn("vs_out.currClip = vec4(clip.xy + u_jitter_ndc * clip.w, clip.zw);", vert)
         self.assertIn("vs_out.prevClip = u_prev_view_proj * vec4(prevWorldPos, 1.0);", vert)
 
@@ -88,6 +91,21 @@ class FoliageMotionWiring(unittest.TestCase):
         self.assertIn("GL_RG16F", impl)
         self.assertIn("foliage_pass.motion_fbo", impl)
 
+        self.assertIn(".prev_camera = ctx.prev_eye.value_or(camera.Position)", foliage_pass)
+        self.assertIn("glm::value_ptr(draw.prev_camera)", impl)
+        self.assertIn('set("u_prevCameraPos", draw.prev_camera)',
+                      read_text(RENDER / "rhi/diligent/FoliageDraw.cpp"))
+        self.assertIn('.setVec3("u_prevCameraPos", ctx.prev_eye.value_or(camera_pos))', gbuffer_pass)
+        water = read_text(RENDER / "passes/WaterPass.cpp")
+        self.assertIn(".prev_eye = ctx.prev_eye.value_or(camera.Position)", water)
+        self.assertIn('setVec3("u_prev_camera_pos", reject ? params.eye : params.prev_eye)', water)
+        self.assertIn("distance(u_prev_camera_pos.xz, base_xz)",
+                      read_text(SHADERS / "water_motion.vert"))
+        for name in ("foliage", "water", "gbuffer"):
+            make = pipeline.split(f"RenderContext RenderPipeline::make_{name}_context(", 1)[1]
+            make = make.split("return ctx;", 1)[0]
+            self.assertIn("ctx.prev_eye = m_history_camera->position;", make)
+            self.assertIn("ctx.prev_eye = m_far_world_pair_prev_eye;", make)
         self.assertIn(".prev_view_proj = ctx.prev_view_proj", foliage_pass)
         self.assertIn(".jitter_ndc = ctx.taau_jitter_ndc", foliage_pass)
         self.assertIn(".prev_time = prev_time", foliage_pass)

@@ -165,6 +165,71 @@ struct PropIsland::Impl final : JPH::ContactListener {
         bodies.push_back(std::move(body));
     }
 
+    // The floor and its obstacles as one static body. Without obstacles the recipe, and so
+    // the snapshots, stay what they always were.
+    template<class Material>
+    void add_ground(Writer& w, const Material& material) {
+        Body floor;
+        floor.rows.push_back(material(scene.floor_material_id));
+        w.real(scene.floor_y);
+        const auto normal = Vec(scene.floor_normal);
+        const bool level = scene.floor_normal == PropVector{0, 1, 0};
+        Require(normal.IsNormalized(0.00001f) && normal.GetY() >= 0.5f);
+        // A level floor keeps the recipe, and so the snapshots, it always had.
+        if (!level)
+            Write(w, scene.floor_normal);
+        const auto tilt =
+            level ? JPH::Quat::sIdentity()
+                  : JPH::Quat(normal.GetZ(), 0, -normal.GetX(), 1 + normal.GetY()).Normalized();
+        const JPH::Vec3 middle(
+            -0.05f * normal.GetX(), scene.floor_y - 0.05f * normal.GetY(), -0.05f * normal.GetZ());
+        JPH::Ref<JPH::Shape> base = new JPH::BoxShape({2048, 0.05f, 2048}, 0.0f);
+        if (scene.obstacles.empty()) {
+            register_body(std::move(floor),
+                          JPH::BodyCreationSettings(
+                              base, JPH::RVec3(middle), tilt, JPH::EMotionType::Static, 0),
+                          false);
+            return;
+        }
+        w.count(scene.obstacles.size(), kObstacles);
+        JPH::StaticCompoundShapeSettings ground;
+        ground.AddShape(middle, tilt, base.GetPtr());
+        for (const auto& obstacle : scene.obstacles) {
+            const auto& half = obstacle.half_extent;
+            Require(Bounded(obstacle.center, 1024) && Bounded(half, 256) &&
+                    std::ranges::min(half) >= 0.001f);
+            floor.rows.push_back(material(obstacle.material_id));
+            Write(w, obstacle.center);
+            Write(w, half);
+            Write(w, obstacle.rotation);
+            ground.AddShape(Vec(obstacle.center),
+                            Rotation(obstacle.rotation),
+                            new JPH::BoxShape(Vec(half), 0.0f));
+        }
+        const auto result = ground.Create();
+        Require(result.IsValid());
+        register_body(std::move(floor),
+                      JPH::BodyCreationSettings(result.Get(),
+                                                JPH::RVec3::sZero(),
+                                                JPH::Quat::sIdentity(),
+                                                JPH::EMotionType::Static,
+                                                0),
+                      false);
+    }
+
+    // The solids of the ground that a body could touch in this step.
+    std::size_t ground_near(JPH::Vec3 center, float reach) const {
+        std::size_t count = 0;
+        if ((center - JPH::Vec3(0, scene.floor_y, 0)).Dot(Vec(scene.floor_normal)) <= reach)
+            ++count;
+        for (const auto& obstacle : scene.obstacles) {
+            const float radius = reach + Vec(obstacle.half_extent).Length();
+            if ((center - Vec(obstacle.center)).LengthSq() <= radius * radius)
+                ++count;
+        }
+        return count;
+    }
+
     void init(const PropScene& input, const ResolvePropMaterial& resolve, unsigned worker_count) {
         Require(worker_count >= 1 && worker_count <= 16 && resolve &&
                 input.bodies.size() <= kBodies && input.links.size() <= kLinks &&
@@ -199,17 +264,7 @@ struct PropIsland::Impl final : JPH::ContactListener {
             w.put(row.restitution_milli);
             return row;
         };
-        Body floor;
-        floor.rows.push_back(material(scene.floor_material_id));
-        w.real(scene.floor_y);
-        JPH::Ref<JPH::Shape> base = new JPH::BoxShape({2048, 0.05f, 2048}, 0.0f);
-        register_body(std::move(floor),
-                      JPH::BodyCreationSettings(base,
-                                                JPH::RVec3(0, scene.floor_y - 0.05f, 0),
-                                                JPH::Quat::sIdentity(),
-                                                JPH::EMotionType::Static,
-                                                0),
-                      false);
+        add_ground(w, material);
         std::map<Id, Part> parts;
         std::map<Id, std::set<Id>> roots;
         std::size_t awake = 0;
@@ -547,8 +602,8 @@ struct PropIsland::Impl final : JPH::ContactListener {
             const auto i = queue[cursor];
             visited[i] = true;
             const float reach = bodies[i].radius + dt * max_speed + 0.05f;
-            if (centers[i].GetY() - reach <= scene.floor_y)
-                charge(bodies[i].rows.size());
+            if (const auto count = ground_near(centers[i], reach))
+                charge(bodies[i].rows.size() * count);
             for (std::size_t j = 1; j < bodies.size(); ++j) {
                 if (visited[j])
                     continue;
@@ -659,7 +714,13 @@ struct PropIsland::Impl final : JPH::ContactListener {
 };
 
 std::optional<PropIsland::Attachment> PropIsland::Inspect(std::string_view bytes) {
+    return Inspect(bytes, 0);
+}
+
+std::optional<PropIsland::Attachment> PropIsland::Inspect(std::string_view bytes,
+                                                          std::size_t obstacles) {
     try {
+        Require(obstacles <= kObstacles);
         Require(bytes.size() > 64 && bytes.size() <= kMaxBytes);
         Reader r{bytes.substr(0, bytes.size() - 64)};
         Require(Props::Digest(r.bytes) == bytes.substr(r.bytes.size()));
@@ -671,7 +732,7 @@ std::optional<PropIsland::Attachment> PropIsland::Inspect(std::string_view bytes
         attachment.links = r.count(kLinks);
         const auto count = r.count(kBodies);
         std::set<Id> ids;
-        std::vector<PropSolver::Owner> owners{{0, 1}};
+        std::vector<PropSolver::Owner> owners{{0, static_cast<std::uint32_t>(1 + obstacles)}};
         for (std::size_t i = 0; i < count; ++i) {
             const auto id = r.get<Id>(), group = r.get<Id>(), part = r.get<Id>();
             const auto grams = r.get<std::uint32_t>();

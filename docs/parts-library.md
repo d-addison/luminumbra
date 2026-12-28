@@ -116,6 +116,65 @@ admitted kit, then sample the shipped texture plates through the live and far
 G-buffer paths. They use the existing calibrated plates pending delivery of
 producer material samples. The fixture adds no runtime textures.
 
+## Authoring plant stages {#parts-plant-growth}
+
+Use the [plant stage manifest and budgets](@ref prop-kit-plant-growth)
+for each scatter variant that has life stages. Start with its adult model
+and leave its existing LOD rows on the part. Copy those rows to `adult`
+inside `plant_growth.stages`. Export matching levels for `sprout`, `young`,
+`old` and `dead`. Give every file its own inventory entry. Keep the root
+at (0, 0, 0), +Y up, with the same page, slot order and wind channels.
+
+For visible growth, paint `_GROWTH_ORDER` on all levels. Zero means present
+at the start. Give every existing part zero, even where it has grown thicker
+or longer. Raise the values on new growth from the root towards each tip.
+Start each leaf after the point on the stem that supports it. Vertices
+with value 1 appear last. Withering follows the same values backwards.
+For a plant that has no authored order, set `grows` to `false` and omit the
+stream. It still grows on screen, in order of height above the root.
+
+A change of stage is growth and never a dissolve. The incoming model is the
+only one drawn. Every point leaves the place its nearest point on the outgoing
+model occupied and settles into its own, in the order of its value. The
+client works out those start places, so the files carry nothing extra. There
+is no dithered overlap and no cross-fade at a stage change. Distance
+switches between detail levels keep their dither.
+
+Preview each transition by hiding vertices above zero on the incoming
+model, then compare what remains with the finished outgoing model from the
+front and side. Check branches, gaps, attachment points and silhouette at
+every LOD. A bounds warning means the part that exists at the start cannot
+match the finished outgoing model within 25% under a single scale, or the
+starting model is empty. Equal spans alone cannot establish the layout.
+Prefer a change out of view when possible. The client plays a change only
+within `plant_visual.life_stages.animate_within_m` of the camera and settles
+farther ones at once.
+
+Run `python3 tools/assets/asset_kit.py manifest.json --glb-dir KIT` with the
+directory holding the pinned GLBs. Omitting `--glb-dir` checks the manifest
+and inventory references alone. To compile one stage, give the processor
+the manifest that declares the GLB. For example, from the engine root
+with an existing output directory, run
+
+```sh
+asset_processor export/young.glb build/preview/young.lmesh --kit \
+  --plant-manifest export/manifest.json
+```
+
+The input path relative to the manifest directory must name a stage LOD
+and the input bytes must match its inventory digest. Add `--emit-lods` to
+preview generated levels from a stage's LOD0. Plain `--kit` has no growth
+declaration and refuses `_GROWTH_ORDER`. The parts library supplies the
+manifest for each stage automatically. For bundles of static props and
+staged plants, `--kit-manifest` checks the full inventory and compiles the
+part's usual LOD rows, which describe the adult for a plant. The client
+still draws the adult without a growth reveal.
+
+For library materials pass `--matlib DIR SHA256 REGISTRY` to both `fetch`
+and `admit`. For a standalone plant bundle with a pinned sound sidecar,
+give `admit` the `world_content_kit_test` executable via `--checker` to
+validate the scatter bindings against the sound bank.
+
 ## Living plant variants
 
 The pinned `atlas-fixture-v1` shares `near.glb` and `far.glb` across scatter
@@ -173,6 +232,12 @@ key without a recorded pin and a part ID that the pinned manifest lacks. It
 needs no installed bundle. Admission without a parts library refuses every
 render reference. The developer [kit browser](@ref developer-kit-browser)
 uses the same join to place a selected prop.
+
+An item can also carry optional fields. `sound` names its physical material, `fallback`
+names how it looks while no model is installed, `food_milli` (1 to 1000) is the food that
+eating it gives, in thousandths of a full stomach, and `stack` is how many of it share one
+place of a pack or a container. See [Catalogue items](@ref prop-containers-items)
+for the rules on tool wear, food storage and stacking.
 
 ## Session kit residency {#parts-kit-residency}
 
@@ -258,6 +323,8 @@ its generated plant. The cards show every species variant. Near the camera, a sh
 cards also gets the part's real mesh. That needs a last LOD of at most 800 triangles, the
 average budget of `ModelDetail.h`. A part without one stays on cards and logs a notice.
 
+Cover can bring its own textures and leaf light, see @ref parts-cover-surface.
+
 Near meshes sway in the same wind as grass and trees. A part with `_WIND` (trunk, branch,
 flutter and phase, as in a canopy) uses its own weights. Without it, the engine derives them
 from height: the root stands still and the top moves most. Give a stiff plant such as a cactus
@@ -338,6 +405,27 @@ engine uses its own stalagmites, stalactites, rubble and glowing growth.
 - Keep parts small (about 0.8 m tall, 0.5 m wide). A part that would narrow the walking
   route is left out at that mount.
 - Cave sounds are not part of this format yet.
+
+**Props.** `props` names the prop parts that lie loose in the world, at most 64 over all packs.
+Without it the engine places its own crate, barrel and pot.
+
+```json
+"props": {"bundle": "props-v1", "parts": ["crate_small", "clay_pot"]}
+```
+
+- A prop is a body of its `prop.proxies`, `mass_g` and `material_id`. Hulls become their
+  bounding boxes. All proxies of a prop have the one material.
+- Players carry up to 25 kg and drag up to 140 kg. Heavier props can only be knocked.
+- Walking into a prop of up to 90 kg pushes it. A heavier one stands in the way like a rock
+  while nobody holds it.
+- Props rest on terrain and on kit rocks. They do not touch trees or placed structures, and
+  neither does the player.
+- The `density_kg_m3` of the physical material decides whether a prop floats: below 1000 it does.
+- A prop with a `fracture` breaks into its break-stage pieces, at most 8, which share exactly
+  its mass. Without one it never breaks. `prepare_kit_browser.py` compiles a mesh per piece.
+  Pieces of a pack prepared before that are drawn as boxes until it is prepared again.
+- The world seed places props in new worlds only. Untouched ones are not saved. Moved ones
+  are, and joining players receive them. The host and every client need the same kits.
 
 **Shadows.** On presets with tree shadows, kit rocks and plants within 40 m cast sun shadows
 in the two near cascades, with the LOD the camera sees. They share the tree limit of 1,024
@@ -562,6 +650,74 @@ roughness for the leaves and one roughness for the wood. The share and tint have
 seasons still tint the leaves. Snow settles on them and stops the light that crosses. A refused
 surface keeps the engine's trees and textures.
 
+### Cover surfaces {#parts-cover-surface}
+
+Ground cover from a kit is drawn as pairs of cards. Without a surface the cards are the
+engine's drawn blades, which have no colour, normal or surface maps and let no light through.
+A kit can give each cover part a surface instead. A part without a page keeps its drawn blades,
+and a kit without a surface, such as every kit made before this field, draws as it did.
+
+Add `"surface": {"directory": "cover/surface", "sha256": "<surface.json sha256>"}` to the
+`cover` role of `kit.json`. The directory holds a `surface.json` in the same style as
+@ref parts-canopy-surface.
+
+```json
+{
+  "schema": "cover_kit_surface.v1",
+  "pages": [
+    {"part": "fern",
+     "base_color": {"path": "fern_color.ktx2", "sha256": "..."},
+     "normal": {"path": "fern_normal.ktx2", "sha256": "..."},
+     "orm": {"path": "fern_orm.ktx2", "sha256": "..."},
+     "transmitted_light": 0.5, "transmitted_tint": [0.8, 0.9, 0.3],
+     "back_tint": [0.8, 0.9, 0.8], "thickness": "orm_alpha",
+     "alpha_cutoff": 0.5, "double_sided": true}
+  ]
+}
+```
+
+- `part` is a scatter part of the same kit and appears once. The page is drawn on every card of
+  that part, whatever the shape of its leaf or frond: the maps are laid over the card, whose
+  root is the bottom edge of the image, and the cut-out alpha shapes it.
+- At most 16 pages. Every image of every page is a square KTX2 file with a full mip chain, and
+  all of them share one side, a power of two from 4 to 1024. An image is at most 8 MiB.
+- `base_color` is sRGB and its alpha is the cut-out. It multiplies the colour of each plant, so
+  the seasons and the wetness still change the plant. `normal` is a tangent-space normal in the
+  OpenGL convention, laid over the card. `orm` holds occlusion in red, and roughness and
+  metallic, which the cover shader carries but does not use. Occlusion darkens the ambient light
+  of the card.
+- Memory: one page is three images. With BC7 that is about three times side x side x 4/3 bytes,
+  4 MiB at 1024 and 1 MiB at 512; 16 pages of 1024 are 64 MiB. A GPU without BC7 needs four
+  times as much. The pack limits and the kit residency limits still apply, and the pages are
+  counted as pinned texture memory. Use 512 or less for plants that fill a patch.
+- Light through leaves follows the tree rules: `transmitted_light` (0 to 1, default 0) is the
+  share of light that crosses the leaf, `transmitted_tint` (default white, linear RGB) its colour,
+  and the share at a pixel is `transmitted_light` x thickness x cut-out alpha. With
+  `"thickness": "orm_alpha"` the thickness is the alpha of the `orm` image, which needs
+  `transmitted_light` above 0; without it the thickness is one. The light is lit from the far side
+  with the same cosine as a canopy leaf, for the sun and for the moon. Settled snow stops it.
+- The back of a card is the side that faces away from the eye. Its normal is flipped, so a
+  leaf seen from behind is lit like one seen from the front. `back_tint` (default white, linear
+  RGB) multiplies the colour there, for a paler underside. `"double_sided": false` hides the back.
+- `alpha_cutoff` (0.05 to 0.95, default 0.5) is the edge of the cut-out. The shader sharpens
+  the edge from the screen-space slope of the alpha, so a leaf does not thin out as it shrinks.
+  The checker also measures plain RGBA8 images, and refuses one whose coverage in a mip of 8
+  pixels or more differs from the full size by more than a fifth plus one percent of the image.
+  A block-compressed image cannot be measured by the checker. Build its mips so that each keeps
+  the coverage of the one above, as for tree leaves.
+- Wind: near meshes use their `_WIND` weights. Cards use the root-to-tip weights of the
+  variant, which the surface does not change.
+
+The checker reads and checks the surface with
+`asset_kit.py --cover-surface <directory> <surface.json sha256>`. A surface that fails to
+transcode or upload at startup is logged and the cover keeps its drawn blades. The pages cost
+three more samples a pixel, and a dense patch costs more than blades. Measure it on the graphics
+card with `python3 tools/perf/cover_patch_cost.py --binary <build>/shader_scene_render_test
+--output cover_patch_cost.json`. It runs the opt-in test `CoverScene.TheCostOfADensePatch` for
+each card count (stacked on one spot, the worst case for overdraw), writes the milliseconds of a
+frame of blades, of cards with a page and of the same cards lit from behind, and refuses a figure
+from software GL. The script sets no limit; the numbers are for the owner to judge.
+
 ## Meshopt release candidates {#parts-meshopt}
 
 Build `asset_processor` and use an admitted source key. The fixture is
@@ -574,8 +730,9 @@ python3 -I -B tools/assets/meshopt_bundle.py atlas-fixture-v1 build/candidate.zi
 ```
 
 The tool verifies the source ZIP, every member and the committed manifest.
-It encodes each distinct part once, updates the manifest's GLB digests,
-validates and compiles the candidate parts and checks the resulting ZIP
+It copies growing stages and fracture meshes byte for byte and encodes
+each other distinct part once. It updates the manifest's GLB digests,
+validates and compiles the encoded parts and checks the resulting ZIP
 against the reported member sizes and SHA-256 values. The JSON report also
 gives the before and after byte counts and SHA-256 of the new ZIP. Keep
 the original delivery. The tool creates a new file and never writes to the
@@ -750,7 +907,7 @@ asset_processor part.glb build/preview/part.lmesh --kit --emit-lods \
   --matlib "$lib" "$pin" "$registry"
 ```
 
-Distribute each LMSH mesh with its own `.lmesh.matlib.json` companion,
+Distribute each LMSH, LMS5 or LMS6 library mesh with its own `.lmesh.matlib.json` companion,
 including pairs such as `part.lod2.lmesh` and `part.lod2.lmesh.matlib.json`.
 All levels share the library digest and ordered material and strip references.
 Each `luminumbra.matlib.draws.v2` companion records its own mesh digest and

@@ -52,6 +52,12 @@ def readback(directory: Path, source: dict, pin: str):
         pixel_limit = 1 if strict else 2
         previous = 0
         base_format = None
+        formats = ("LMSH", "LMS4", "LMS5")
+        if "plant_growth" in part:
+            growth = part["plant_growth"]
+            formats = ("LMS6",) if growth["grows"] else ("LMS5",)
+            adult = next(stage for stage in growth["stages"] if stage["stage"] == "adult")
+            caps = (adult.get("closeup_triangles", caps[0]), *caps[1:])
         for level, row in enumerate(rows):
             generated = level >= len(authored)
             glb = authored[0 if generated else level]["glb"]
@@ -68,7 +74,7 @@ def readback(directory: Path, source: dict, pin: str):
                 base_format = info["format"]
                 # Static mesh versions store the sphere radius after the centre.
                 diameter = 2 * struct.unpack_from("<f", data, 24)[0]
-            if (info["format"] not in ("LMSH", "LMS4", "LMS5")
+            if (info["format"] not in formats
                     or (generated and info["format"] != base_format)
                     or type(row["triangles"]) is not int
                     or info["triangles"] != row["triangles"]

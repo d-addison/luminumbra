@@ -13,18 +13,22 @@ struct StaticDraw;
 struct StaticDrawSnapshot;
 struct StaticDrawStats;
 struct StaticCasterGroup;
+struct TexturePoolConfig;
 
 namespace Rhi {
 
 // Authored snapshots can contain opaque, masked and blended primitives together.
 HistoryClass history_class(const StaticDraw& draw);
 
+class StaticResources;
 struct StaticBatch;
+struct StaticPreparation;
 struct StaticCasterBatch;
 struct StaticGlass;
 
 namespace Gl {
 bool draw_static(const StaticBatch&);
+void prepare_static_casters(const StaticPreparation&);
 bool draw_static_casters(const StaticCasterBatch&);
 bool valid_static_glass(const StaticGlass&);
 void draw_static_glass(const StaticGlass&, ProgramHandle);
@@ -39,12 +43,18 @@ public:
     StaticResources(const StaticResources&) = delete;
     StaticResources& operator=(const StaticResources&) = delete;
 
+    // Another backend keeps its own objects and finds them by this.
+    auto identity() const {
+        return std::weak_ptr<const Storage>(storage_);
+    }
+
 private:
+    struct Storage;
     friend bool Gl::draw_static(const StaticBatch&);
+    friend void Gl::prepare_static_casters(const StaticPreparation&);
     friend bool Gl::draw_static_casters(const StaticCasterBatch&);
     friend bool Gl::valid_static_glass(const StaticGlass&);
     friend void Gl::draw_static_glass(const StaticGlass&, ProgramHandle);
-    struct Storage;
     friend struct StaticGlass;
     std::shared_ptr<Storage> storage_;
 };
@@ -82,6 +92,15 @@ private:
     void (*write_)(const void*, const StaticDraw&);
 };
 
+// The same immutable inputs drive first use by a shadow or the camera.
+struct StaticPreparation {
+    StaticResources& resources;
+    const RenderView& view;
+    const std::shared_ptr<const StaticDrawSnapshot>& snapshot;
+    const TexturePoolConfig& pool;
+    StaticDrawStats& stats;
+};
+
 struct StaticBatch {
     static constexpr HistoryClass history_class = HistoryClass::Rigid;
 
@@ -94,11 +113,11 @@ struct StaticBatch {
     const std::shared_ptr<const StaticDrawSnapshot>& snapshot;
     StaticIdentity write_identity;
     StaticDrawStats& stats;
+    bool prepared = false; // Shadow preparation already planned this view and pool.
 };
 
-// One instanced sun-shadow draw. It uses only what the last static batch left resident and
-// never uploads a mesh or texture, so a new part casts from the frame after it first draws.
-// The program is the active shadow-caster program.
+// One instanced sun-shadow draw. The caller prepares new equipment before the first
+// cascade. No mesh or texture uploads are allowed inside the shadow pass.
 struct StaticCasterBatch {
     HistoryClass history_class() const {
         return wind > 0.0f ? HistoryClass::Foliage : HistoryClass::Rigid;

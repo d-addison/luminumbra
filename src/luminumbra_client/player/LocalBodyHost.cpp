@@ -1,5 +1,8 @@
 #include "player/LocalBodyHost.h"
 
+#include "luminumbra_common/body/Buoyancy.h"
+#include "luminumbra_common/core/SystemConfig.h"
+#include "player/BindingRules.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
 
@@ -37,14 +40,33 @@ LocalBodyHost::LocalBodyHost(Rendering::Camera& camera,
 
 void LocalBodyHost::Observe(const body::BodyState& state) {
     m_feet = Metres(state.position_mm);
+    m_swimming = state.medium == static_cast<std::uint8_t>(body::SurfaceMode::Swim);
     m_crouching = state.posture != 0;
     m_grounded = state.support.kind != body::SupportKind::None;
 }
 
 void LocalBodyHost::ApplyKeyBindings(const luminumbra::core::SystemConfig& config) {
     m_keys = ResolvePlayerKeys(config);
+    m_mouse = ResolveMouseButtons(config);
+    m_lookYSign = config.user().invert_look ? -1.0f : 1.0f;
+    m_commands.Clear();
+    m_seedKeyArmed = false;
     m_keysDown.reset();
-    m_capture.Rebind(m_keys);
+    m_mouseDown.reset();
+    m_owners.Clear(InputDevice::Keyboard);
+    m_owners.Clear(InputDevice::Mouse);
+    UpdateHolds(InputDevice::Pad);
+    m_mouseToolPressed = false;
+    m_capture.Rebind(m_keys, m_mouse, ResolveToggles(config, m_config.toggle));
+}
+
+void LocalBodyHost::UpdateHolds(InputDevice device) {
+    m_owners.Update(device, {m_keysDown, m_mouseDown, m_pad.active});
+}
+
+bool LocalBodyHost::DeviceHeld(InputAction action) const {
+    const auto index = static_cast<std::size_t>(action);
+    return m_capture.Open() && (m_mouseDown.test(index) || m_pad.active.test(index));
 }
 
 int LocalBodyHost::key(InputAction action) const {
@@ -65,8 +87,11 @@ void LocalBodyHost::ProcessKeyInput(int code, int event) {
         if (code == GLFW_KEY_UNKNOWN || code != m_keys[i] ||
             i == static_cast<std::size_t>(InputAction::ToggleNoclip))
             continue;
+        const auto action = static_cast<InputAction>(i);
         if (event == GLFW_RELEASE) {
             m_keysDown.reset(i);
+            if (action == InputAction::FarmDropSeed)
+                SeedKeyReleased();
             continue;
         }
         // A repeat is valid only after a press in this ownership interval.
@@ -74,8 +99,16 @@ void LocalBodyHost::ProcessKeyInput(int code, int event) {
         if (!m_capture.Open() || (event == GLFW_PRESS && held) || (event == GLFW_REPEAT && !held))
             continue;
         m_keysDown.set(i);
-        ApplyInputEvent(static_cast<InputAction>(i), event);
+        if (action == InputAction::FarmDropSeed) {
+            const auto key_of = [this](const InputActionDef& def) {
+                return m_keys[static_cast<std::size_t>(def.action)];
+            };
+            if (!std::exchange(m_seedKeyArmed, false) || FindBindingConflict(action, code, key_of))
+                continue;
+        }
+        ApplyInputEvent(action, event);
     }
+    UpdateHolds(InputDevice::Keyboard);
     if (!m_detached)
         m_capture.OnKey(code, event);
 }
@@ -83,6 +116,8 @@ void LocalBodyHost::ProcessKeyInput(int code, int event) {
 void LocalBodyHost::ApplyGamepadFrame(const Input::GamepadFrame& frame, double seconds) {
     if (!frame.connected || frame.disconnected_event) {
         m_pad = {};
+        m_owners.Clear(InputDevice::Pad);
+        UpdateHolds(InputDevice::Pad);
         m_blockedPad.reset();
         m_capture.OnGamepadFrame(frame, seconds);
         return;
@@ -95,8 +130,9 @@ void LocalBodyHost::ApplyGamepadFrame(const Input::GamepadFrame& frame, double s
     allowed.held &= ~m_blockedPad;
     allowed.pressed &= ~m_blockedPad;
     m_pad = BodySampleFromGamepad(allowed);
+    UpdateHolds(InputDevice::Pad);
     allowed.look_x *= static_cast<float>(LookScale());
-    allowed.look_y *= static_cast<float>(LookScale());
+    allowed.look_y *= static_cast<float>(LookScale()) * m_lookYSign;
     for (std::size_t i = 0; i < kInputActionCount; ++i) {
         if (allowed.pressed.test(i))
             ApplyInputEvent(static_cast<InputAction>(i), GLFW_PRESS);
@@ -110,8 +146,26 @@ void LocalBodyHost::ApplyGamepadFrame(const Input::GamepadFrame& frame, double s
 }
 
 void LocalBodyHost::OnMouseButton(int button, int event) {
+    for (std::size_t i = 0; i < m_mouse.size(); ++i) {
+        if (m_mouse[i] != button || i == static_cast<std::size_t>(InputAction::ToggleNoclip))
+            continue;
+        const bool press = event == GLFW_PRESS && m_capture.Open() && !m_mouseDown.test(i);
+        if (press || event == GLFW_RELEASE)
+            m_mouseDown.set(i, press);
+        if (press) {
+            if (i == static_cast<std::size_t>(InputAction::NextTool)) {
+                m_mouseToolPressed = true;
+            }
+            ApplyInputEvent(static_cast<InputAction>(i), GLFW_PRESS);
+        }
+    }
+    UpdateHolds(InputDevice::Mouse);
     if (!m_detached)
         m_capture.OnMouseButton(button, event);
+}
+
+bool LocalBodyHost::TakeMouseToolPress() {
+    return std::exchange(m_mouseToolPressed, false);
 }
 
 double LocalBodyHost::LookScale() const {
@@ -131,7 +185,11 @@ void LocalBodyHost::OnLook(double dx, double dy) {
 
 void LocalBodyHost::ReleaseControls() {
     m_commands.Clear();
+    m_owners = {};
+    m_seedKeyArmed = false;
     m_keysDown.reset();
+    m_mouseDown.reset();
+    m_mouseToolPressed = false;
     m_blockedPad |= m_pad.active;
     m_pad = {};
     m_look.Clear();
@@ -215,8 +273,8 @@ std::shared_ptr<const Rendering::BodyViewFrame> LocalBodyHost::Present(
     if (m_prediction)
         input.root_correction = Metres(m_prediction->RenderPosition()) - m_feet;
     const auto look = PendingLook();
-    input.look_yaw = look.yaw;
-    input.look_pitch = look.pitch;
+    input.look_yaw = look.yaw + m_unappliedYaw;
+    input.look_pitch = look.pitch + m_unappliedPitch;
     auto frame = Rendering::BuildBodyView(input, cover, budget);
     if (frame && !m_detached) {
         frame->Apply(m_camera);
@@ -259,7 +317,13 @@ bool LocalBodyHost::ReturnToFeet() {
 
 bool LocalBodyHost::ToggleNoclip() {
     // The console calls this while it owns input, so the gate does not decide.
-    if (m_sealed || !m_access.permitted || !m_access.permitted())
+    if (!m_access.permitted || !m_access.permitted())
+        return false;
+    return SwitchNoclip();
+}
+
+bool LocalBodyHost::SwitchNoclip() {
+    if (m_sealed)
         return false;
     if (m_detached && !ReturnToFeet())
         return false;
@@ -294,7 +358,8 @@ void LocalBodyHost::UpdateNoclip(float seconds) {
     m_camera.SetBodyFrame(
         m_camera.Position, std::fmod(yaw, 360.0f), std::clamp(pitch, -89.0f, 89.0f), 0);
     auto controls = m_pad;
-    controls.active |= m_keysDown;
+    controls.active = m_owners.Of(InputDevice::Keyboard) | m_owners.Of(InputDevice::Mouse) |
+                      m_owners.Of(InputDevice::Pad);
     const auto motion = ComposeBodyMotion(controls);
     const auto axis = [&](body::BodyAxis a) {
         return motion.axes[static_cast<std::size_t>(a)];
@@ -319,7 +384,9 @@ void LocalBodyHost::ProfileDriveNoclip(float seconds, const glm::vec3& wish) {
 }
 
 void LocalBodyHost::ProfileFly(float seconds, const glm::vec3& wish) {
-    if (!m_access.permitted || !m_access.permitted() || (!m_detached && !ToggleNoclip()))
+    // A profiling flight has its own gate, so it works without opening the player's free flight.
+    const auto& allowed = m_access.profile_flight ? m_access.profile_flight : m_access.permitted;
+    if (!allowed || !allowed() || (!m_detached && !SwitchNoclip()))
         return;
     if (seconds > 0 && std::isfinite(seconds))
         m_camera.Position += wish * (5.0f * m_multiplier * seconds);

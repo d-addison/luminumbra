@@ -126,11 +126,11 @@ class PackagingPolicyContract(unittest.TestCase):
             ])
             if os_name == "windows":
                 self.assertIn(f"$archive = Get-ChildItem {archive} | Select-Object -First 1", lines)
-                self.assertIn("python tools/release/validate_package.py $archive.FullName", lines)
+                self.assertIn("python tools/release/validate_package.py --release $archive.FullName", lines)
                 self.assertIn("Get-FileHash -Path $archive.FullName, "
                               "build/package/luminumbra-windows.spdx.json -Algorithm SHA256", job)
             else:
-                self.assertIn("python3 tools/release/validate_package.py " + archive, lines)
+                self.assertIn("python3 tools/release/validate_package.py --release " + archive, lines)
                 self.assertIn(f"sha256sum luminumbra-*{extension} luminumbra-linux.spdx.json "
                               "> SHA256SUMS-linux", lines)
 
@@ -193,7 +193,7 @@ class PackagingPolicyContract(unittest.TestCase):
 
     def test_runtime_paths(self):
         self.check_paths(self.config, self.cache, self.session)
-        for target in ("luminumbra_client_main", "luminumbra_server_app"):
+        for target in ("luminumbra_client_main", "luminumbra_server_app", "luminumbra_session_world"):
             self.assertIn(f"target_compile_definitions({target} PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)",
                           self.cmake)
         client = read("src/luminumbra_client/main_client.cpp")

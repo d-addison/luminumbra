@@ -2,6 +2,7 @@
 
 #include "../DiagnosticCapture.h"
 #include "../DrawHistory.h"
+#include "../RenderResourceHandles.h"
 #include "../rhi/DebugView.h"
 
 #include <cmath>
@@ -210,6 +211,7 @@ public:
         Rhi::InspectorImageView image_texture;
         std::string probe_json;
         unsigned int contribution_texture = 0; // borrowed, owned by LightingPass
+        Rhi::TextureHandle contribution_image; // The same image on any device.
         DiagnosticExtent contribution_size{};
         int contribution_view = None;
         Rhi::DebugView* surface_owner = nullptr; // borrowed for this render frame only

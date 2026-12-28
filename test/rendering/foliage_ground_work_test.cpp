@@ -1,5 +1,10 @@
+#include "../fixtures/TerrainFixtureParams.h"
 #include "luminumbra_client/rendering/FoliageGroundWork.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/systems/WaterSystem.h"
+#include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/MarchingCubes.h"
 
 #include <gtest/gtest.h>
 
@@ -49,6 +54,207 @@ FoliageGroundRequest Request(std::uint64_t key = 1) {
             {11, 7},
             {{-1, 1}, {-extent, 0, extent}, extent, 2, 0.5f},
             {{1, std::move(payload), {}}}};
+}
+
+// Grass used to grow on the river bed and stand out of the middle of the water.
+TEST(FoliageGroundWork, NoGroundCoverStandsInARiver) {
+    const auto cover = std::make_unique<GroundCover>();
+    cover->cards.resize(1);
+    cover->rows[0].keys.push_back({0, 1, 1.f, 1.f});
+    cover->rows[0].total = 1;
+    FoliageScatterInput column;
+    column.extent_m = static_cast<float>(CHUNK_SIZE_X);
+    column.density = 1;
+    const auto grown = [&](float height = 20.0f) {
+        std::pair<int, int> count{};
+        const FoliagePlacement placement(column, cover.get(), 1.0f, nullptr);
+        for (std::uint32_t i = 0; i < placement.count; ++i) {
+            const auto card = placement.sample(column, i, [height](float, float) {
+                return FoliageGroundSample{height, 0, .7f, true};
+            });
+            if (card.w > 0)
+                ++(card.x < column.extent_m * .5f ? count.first : count.second);
+        }
+        return count;
+    };
+    const auto dry = grown();
+    ASSERT_GT(dry.first, 10);
+    ASSERT_GT(dry.second, 10);
+
+    Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 777);
+    Chunk source(IVec3(0));
+    source.current_water_resolution.store(16);
+    source.has_water_sim.store(true);
+    const auto set_water = [&](std::vector<float> levels) {
+        source.water_level_data.assign(levels.begin(), levels.end());
+        source.water_depth_mm.clear();
+        for (float level : levels)
+            source.water_depth_mm.push_back(level > SEA_LEVEL ? 1000 : 0);
+        column.set_water(World::MarchingCubes::CaptureWaterSurface(world, source));
+    };
+
+    // One metre of water over the left half.
+    std::vector<float> levels(256, SEA_LEVEL);
+    for (std::size_t i = 0; i < levels.size(); ++i)
+        if (i % 16 < 8)
+            levels[i] = 21;
+    set_water(std::move(levels));
+    const auto wet = grown();
+    EXPECT_EQ(wet.first, 0);
+    EXPECT_GT(wet.second, dry.second / 2);
+
+    // The same sheet at different triangle heights. A shallow film and the
+    // low lip of the bank stay bare, but the higher ledge keeps every root.
+    set_water(std::vector<float>(256, 20));
+    EXPECT_EQ(grown(19.95f), std::make_pair(0, 0));
+    EXPECT_EQ(grown(20.18f), std::make_pair(0, 0));
+    EXPECT_EQ(grown(20.19f), dry);
+
+    // A column without water keeps its old signature and every card.
+    set_water(std::vector<float>(256, SEA_LEVEL));
+    EXPECT_FALSE(column.water);
+    EXPECT_EQ(grown(), dry);
+}
+
+TEST(FoliageGroundWork, SlopingWaterAndRoundedBanksMatchEmittedTrianglesAtEveryRoot) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.rivers_enabled = true;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    Systems::WaterSystem water(nullptr, &world);
+    Chunk source(IVec3(0));
+    source.current_water_resolution.store(8);
+    source.has_water_sim.store(true);
+    source.water_level_data.assign(64, 9.f);
+    source.water_depth_mm.assign(64, 0);
+    // A welded step, a notch, and a low drop where the rounded tip has no bank.
+    for (int z = 1; z <= 4; ++z) {
+        for (int x = 2; x <= 5; ++x) {
+            if (x == 5 && z == 4)
+                continue;
+            const auto cell = static_cast<std::size_t>(z * 8 + x);
+            source.water_level_data[cell] = x < 4 ? 8.f : 9.f;
+            source.water_depth_mm[cell] = 500;
+        }
+    }
+    source.water_level_data[10] = 8.25f;
+    source.water_level_data[9] = 5;
+    source.water_level_data[2] = 5;
+    source.water_level_data[1] = 5;
+    World::MarchingCubes::GenerateWaterMesh(water, world, source);
+    ASSERT_FALSE(source.water_mesh_indices.empty());
+    // Reuse the terrain ray query as an independent oracle over the actual
+    // emitted positions and indices. Only the material gate needs adapting.
+    auto vertices = source.water_mesh_vertices;
+    for (auto& vertex : vertices)
+        vertex.material_id = 1;
+    const FoliageGroundMesh mesh(glm::vec3(0), vertices, source.water_mesh_indices);
+    FoliageScatterInput column;
+    column.extent_m = CHUNK_SIZE_X;
+    column.density = 1;
+    column.set_water(World::MarchingCubes::CaptureWaterSurface(world, source));
+    ASSERT_TRUE(column.water);
+    EXPECT_FLOAT_EQ(mesh.sample(8, 5).height, 8.5f);
+    EXPECT_TRUE(column.submerged(7.9f, 8.25f, 5));
+    EXPECT_FALSE(mesh.sample(4.1f, 2.1f).valid);
+    EXPECT_FALSE(column.submerged(4.1f, 8.25f, 2.1f));
+    EXPECT_TRUE(mesh.sample(3, 5).valid);
+
+    GroundCover cover;
+    cover.cards.resize(1);
+    cover.rows[0].keys.push_back({0, 1, 1.f, 1.f});
+    cover.rows[0].total = 1;
+    const FoliagePlacement placement(column, &cover, 1);
+    const auto ground = [](float, float) {
+        return FoliageGroundSample{8.25f, 0, 1, true};
+    };
+    int wet = 0;
+    for (std::uint32_t i = 0; i < placement.count; ++i) {
+        const auto root = placement.terrain_sample(column, i, ground, nullptr);
+        ASSERT_GT(root.w, 0);
+        const auto hit = mesh.sample(root.x, root.z);
+        const float level = hit.valid ? hit.height : SEA_LEVEL;
+        ASSERT_NEAR(column.water->at(root.x / CHUNK_SIZE_X, root.z / CHUNK_SIZE_Z), level, 1e-5f)
+            << i;
+        const bool blocked = root.y <= level + .18f;
+        ASSERT_EQ(placement.sample(column, i, ground).w == 0, blocked) << i;
+        wet += blocked;
+    }
+    EXPECT_GT(wet, 0);
+    EXPECT_LT(wet, static_cast<int>(placement.count));
+}
+
+TEST(FoliageGroundWork, WaterAcrossAColumnBoundaryReachesOnlyTheFirstBankCell) {
+    for (int side : {8, 16, 32}) {
+        SCOPED_TRACE(side);
+        auto params = Luminumbra::Test::SyntheticTerrainParams();
+        params.rivers_enabled = true;
+        Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+        const auto make = [&](int x, float level, int depth) {
+            auto chunk = std::make_shared<Chunk>(IVec3(x, 0, 0));
+            chunk->set_state(ChunkState::Ready);
+            chunk->current_water_resolution.store(side);
+            const auto count = static_cast<std::size_t>(side * side);
+            chunk->water_level_data.assign(count, level);
+            chunk->water_depth_mm.assign(count, depth);
+            chunk->has_water_sim.store(true);
+            EXPECT_TRUE(world.adopt_streamed_chunk(chunk));
+            return chunk;
+        };
+        const auto bank = make(-1, 7.75f, 0);
+        const auto river = make(0, 8.f, 500);
+        const auto last = static_cast<std::size_t>(side - 1);
+        const auto sheet = [&] {
+            return World::MarchingCubes::CaptureWaterSurface(world, *bank);
+        };
+        // The outer corner continues the chosen sheet without welding to the river.
+        const auto outer = 1.f - 1.f / static_cast<float>(side);
+        const auto levels = sheet();
+        ASSERT_EQ(levels.quads.size(), bank->water_depth_mm.size());
+        EXPECT_FLOAT_EQ(levels.at(outer, 0), 8.f);
+        EXPECT_FLOAT_EQ(levels.at(outer - .5f / static_cast<float>(side), 0), SEA_LEVEL);
+        // A drop just beyond the inclusive limit must stay open.
+        bank->water_level_data[last] = 7.749f;
+        EXPECT_FLOAT_EQ(sheet().at(outer, 0), SEA_LEVEL);
+        // The lower, nearer sheet wins over the higher one.
+        bank->water_level_data[last] = 7.8f;
+        river->water_level_data[0] = 7.75f;
+        EXPECT_FLOAT_EQ(sheet().at(outer, 0), 7.75f);
+        bank->water_depth_mm[last] = 51;
+        EXPECT_FLOAT_EQ(sheet().at(outer, 0), 7.8f);
+        bank->water_depth_mm[last] = 50;
+        EXPECT_FLOAT_EQ(sheet().at(outer, 0), 7.75f);
+    }
+}
+
+TEST(FoliageGroundWork, NarrowRiverBetweenCoarseCellCentresStillClearsTheBank) {
+    struct River {
+        void ComputeShapedHeightsAtPositions(const float*,
+                                             const float*,
+                                             std::size_t count,
+                                             float* beds) const {
+            std::fill_n(beds, count, 5.f);
+        }
+        float WaterLevelAt(float x, float) const {
+            return x > 8 && x < 9 ? 5.4f : SEA_LEVEL;
+        }
+    };
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.rivers_enabled = true;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    Chunk source(IVec3(0));
+    source.current_water_resolution.store(8);
+    source.has_water_sim.store(true);
+    source.water_depth_mm.resize(64);
+    ASSERT_TRUE(ComputeConservativeWaterSeedDepths(source.water_depth_mm, IVec3(0), 8, River{}));
+    for (int depth : source.water_depth_mm)
+        source.water_level_data.push_back(5.f + static_cast<float>(depth) / 1000.f);
+    FoliageScatterInput column;
+    column.set_water(World::MarchingCubes::CaptureWaterSurface(world, source));
+    ASSERT_TRUE(column.water);
+    EXPECT_FLOAT_EQ(column.water->at(9.f / 16, 0.5f), 5.2f);
+    EXPECT_FLOAT_EQ(column.water->at(7.f / 16, 0.5f), 5.2f);
+    EXPECT_FLOAT_EQ(column.water->at(5.f / 16, 0.5f), SEA_LEVEL);
 }
 
 std::vector<glm::vec4> Synchronous(const FoliageGroundRequest& request) {

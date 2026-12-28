@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -39,12 +40,17 @@ CoverCard Card(const Json& node, const std::string& key) {
     card.loaded = true;
     return card;
 }
-void Append(GroundCover& table, CoverCard card) {
+// A cover surface page rides in the palette index above the ramp: ramp + 1024 * page.
+// The vertex shader splits them, so the instance layout and the scatter pass stay as they are.
+constexpr float kPageStride = 1024;
+
+void Append(GroundCover& table, CoverCard card, std::uint32_t page = 0) {
     if (card.seasonRamp) {
         const auto packed = card.seasonRamp->Pack();
         table.packedRamps.insert(table.packedRamps.end(), packed.begin(), packed.end());
         card.rampIndex = static_cast<float>(table.packedRamps.size() / packed.size());
     }
+    card.rampIndex += kPageStride * static_cast<float>(page);
     table.cards.emplace_back(std::move(card));
 }
 } // namespace
@@ -198,7 +204,13 @@ GroundCover GroundCover::Compile(const Json& document,
             card.tip_weight = std::round(wind[1] * 255.0f) / 255.0f;
             card.sways = card.tip_weight > 0;
             clearance = std::max(clearance, 1.2f * (card.half_width + 0.45f * card.height));
-            Append(table, std::move(card));
+            std::uint32_t page = 0;
+            if (kit) {
+                if (const auto slot = kit->coverSlots.find(card.part);
+                    slot != kit->coverSlots.end())
+                    page = slot->second;
+            }
+            Append(table, std::move(card), page);
         }
         // Reserve room for the largest shape in the key. Reweighting the
         // variants must not add or remove anchors along the spawn route.

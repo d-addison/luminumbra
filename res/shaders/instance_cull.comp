@@ -98,8 +98,9 @@ bool hidden(sampler2D depth, mat4 vp, vec3 center, vec3 radius, bool shadow) {
         last >>= 1;
         ++mip;
     }
-    // Odd dimensions fold the extra row and column into the last texel.
-    ivec2 edge = textureSize(depth, mip) - 1;
+    // Odd dimensions fold the extra row and column into the last texel. The size comes from
+    // level zero because llvmpipe answers for one invocation's level in a whole group.
+    ivec2 edge = max(size >> mip, ivec2(1)) - 1;
     for (int y = first.y; y <= last.y; ++y)
         for (int x = first.x; x <= last.x; ++x)
             if (!(nearest + .00001 < texelFetch(depth, min(ivec2(x, y), edge), mip).r))

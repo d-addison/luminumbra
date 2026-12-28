@@ -26,7 +26,8 @@ LANE_FIELDS = {"schema", "toolchain", "commit", "binary_sha256", "hash_revision"
 DIGEST_FIELDS = ("replay_sha256", "smoke_authority_sha256")
 RESULT_FIELDS = {"authority_rules_revision", "checkpoints_verified", *DIGEST_FIELDS, *HASH_FIELDS}
 SMOKE_HASHES = {"terrain", "water", "entities", "wind", "weather", "aether", "aether_state",
-                "scents", "ecology", "plants"}
+                "scents", "ecology", "plants", "components", "containers", "destruction",
+                "trace_fields"}
 
 
 def load_contract() -> dict:
@@ -44,13 +45,13 @@ def load_contract() -> dict:
     }
     check_fields(pins, required, "contract")
     check_fields(pins.get("historical"), {
-        "authority_rules_revision": 21, "release_world_hash": "045f7c2f0645bcce",
+        "authority_rules_revision": 22, "release_world_hash": "a8b294d5135ce3f4",
         "seed": "424242", "surface_radius": 4, "collision_radius": 2,
         "systems": "test/fixtures/historical-defaults-off.json",
         "preset": "worlds/atlas/presets-rev6/default.json",
     }, "historical")
     check_fields(pins.get("shipping"), {
-        "authority_rules_revision": 26, "seed": "1337", "surface_radius": 1, "collision_radius": 1,
+        "authority_rules_revision": 27, "seed": "1337", "surface_radius": 1, "collision_radius": 1,
         "systems": "data/common/systems.json", "preset": "worlds/atlas/presets/default.json",
     }, "shipping")
     return pins

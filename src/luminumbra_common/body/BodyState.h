@@ -24,6 +24,9 @@ inline constexpr std::size_t kMaxNewEdgesPerCommand = 8;
 inline constexpr std::size_t kMaxModuleSlices = 32;
 // Edges more than this many sequence numbers beyond the receipt cursor are refused.
 inline constexpr std::size_t kEdgeSequenceWindow = 64;
+// The press that a body names to let go of something it held before it pressed anything: a gift,
+// or an item kept through a load or a reconnect.
+inline constexpr std::uint32_t kHeldBeforeFirstPress = 1;
 // Commands may be admitted at most this many ticks ahead of the next tick.
 inline constexpr std::uint64_t kMaxCommandLeadTicks = 64;
 
@@ -124,6 +127,9 @@ struct LedgerCursor {
     std::vector<std::uint32_t> terminal_ahead; // sorted terminal sequences above the cursor
     IntentCarry carry;
     std::vector<QueuedEdge> queue; // sorted by (receipt_tick, sequence)
+    // Terminal Up edges accepted between ticks. Cursor handoffs must carry
+    // these until the next committed resolution delivers them to the modules.
+    std::vector<BodyEdge> releases;
 
     friend bool operator==(const LedgerCursor&, const LedgerCursor&) = default;
 };

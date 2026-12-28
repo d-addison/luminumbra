@@ -7,12 +7,16 @@ import argparse
 import copy
 import json
 import math
+import os
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import warnings
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -21,16 +25,29 @@ sys.path.insert(0, str(ROOT / "tools" / "blender"))
 
 import asset_kit as ak  # noqa: E402
 import physical_materials as pm  # noqa: E402
-from fixtures.make_fixtures import make_document, write_glb
+from fixtures.make_fixtures import GlbBuilder, make_document, write_glb
 from test_part_admission import surface, texture
 
 CHECKER = None
+PROCESSOR = None
 
 FIXTURES = ROOT / "test" / "fixtures" / "world_content"
 PROP_KIT = FIXTURES / "prop_kit.json"
 ATLAS_KIT = FIXTURES / "atlas_kit.json"
 CPP_TEST = ROOT / "test" / "client" / "world_content_kit_test.cpp"
 REMOVE = object()
+
+
+def path_without_asset_processor():
+    """PATH minus the directories that hold asset_processor.
+
+    Other directories stay: a native program loads its runtime libraries through PATH on
+    Windows, so an empty PATH stops asset_processor even when it is named explicitly.
+    """
+    names = ("asset_processor", "asset_processor.exe")
+    kept = [entry for entry in os.environ.get("PATH", "").split(os.pathsep)
+            if entry and not any(Path(entry, name).is_file() for name in names)]
+    return os.pathsep.join(kept)
 
 
 def prop_manifest() -> dict:
@@ -42,11 +59,9 @@ def pointer_set(document, pointer: str, value):
     target = document
     for part in parts[:-1]:
         target = target[int(part)] if isinstance(target, list) else target[part]
-    leaf = parts[-1]
+    leaf = int(parts[-1]) if isinstance(target, list) else parts[-1]
     if value is REMOVE:
         del target[leaf]
-    elif isinstance(target, list):
-        target[int(leaf)] = value
     else:
         target[leaf] = value
 
@@ -429,6 +444,525 @@ class SpeciesVariantTests(unittest.TestCase):
             ak.load_manifest(kit)
 
 
+class PlantGrowthTests(unittest.TestCase):
+    """Use identical digests, bytes, policies and diagnostics in both admission paths."""
+
+    stages = ("sprout", "young", "adult", "old", "dead")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.doc = SpeciesVariantTests.kit(3)
+        self.doc["tree_species"] = ["oak"]
+        for part in self.doc["parts"]:
+            part["lods"] = [{"level": 0, "glb": "plain.glb"}]
+        write_glb(self.root / "plain.glb", *make_document(skinned=False))
+        self.part = self.doc["parts"][1]  # A tree variant needs no separate anchor.
+        self.growth = self.part["plant_growth"] = dict(
+            schema="luminumbra.plant_growth.v1", root=[0, 0, 0], up="+Y",
+            texture_page="leaves", grows=True, stages=[])
+        for label in self.stages:
+            chain = [{"level": i, "glb": f"{label}_{i}.glb"} for i in range(5)]
+            self.growth["stages"].append(dict(stage=label, lods=chain))
+        self.part["lods"] = copy.deepcopy(self.growth["stages"][2]["lods"])
+        self.write_stages()
+
+    def write_stages(self):
+        for row in self.growth["stages"]:
+            for lod in row["lods"]:
+                self.model(lod["glb"])
+
+    def model(self, name="young_1.glb", *, edit=None, triangles=2, size=None, order=None,
+              grows=None, shade=120):
+        b = GlbBuilder()
+        attrs = {}
+        positions = [0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0]
+        attrs["POSITION"] = b.accessor("f", positions, "VEC3", 5126, count=4)
+        b.accessors[0].update(min=[0, 0, 0], max=[1, 1, 0])
+        attrs["NORMAL"] = b.accessor("f", [0, 0, 1] * 4, "VEC3", 5126, count=4)
+        attrs["TEXCOORD_0"] = b.accessor("f", [0, 0, 1, 0, 0, 1, 1, 1], "VEC2", 5126, count=4)
+        attrs["_WIND"] = b.accessor("B", [0] * 8 + [255, 0, 0, 0] * 2, "VEC4", 5121,
+                                    count=4, normalized=True)
+        if grows is None:
+            grows = self.growth["grows"]
+        if grows:
+            # Poison the gaps to catch readers that ignore byteOffset or byteStride.
+            values = [x for value in (order or [0, 0, 0, 1]) for x in (-2, value)]
+            attrs["_GROWTH_ORDER"] = b.accessor("f", values, "SCALAR", 5126, count=4)
+            b.views[-1]["byteStride"] = 8
+            b.accessors[-1]["byteOffset"] = 4
+        indices = ([0, 1, 2, 2, 1, 3] * ((triangles + 1) // 2))[:3 * triangles]
+        draw = dict(attributes=attrs, material=0,
+                    indices=b.accessor("H", indices, "SCALAR", 5123, count=len(indices)))
+        scale = self.stages.index(name.split("_")[0]) + 1
+        doc = dict(asset={"version": "2.0", "extras": {"texture_page": "leaves"}},
+                   buffers=[{}], bufferViews=b.views, accessors=b.accessors,
+                   meshes=[{"primitives": [draw]}], materials=[surface()],
+                   nodes=[dict(mesh=0, scale=[scale] * 3)], scenes=[{"nodes": [0]}], scene=0)
+        doc, data = texture((doc, bytes(b.binary)), "baseColorTexture", [(shade,) * 3])
+        if edit:
+            edit(doc, draw)
+        path = self.root / name
+        write_glb(path, doc, data)
+        if size:
+            raw = path.read_bytes()
+            length = struct.unpack_from("<I", raw, 12)[0]
+            pad = size - len(raw)
+            self.assertGreaterEqual(pad, 0)
+            path.write_bytes(raw[:8] + struct.pack("<II", size, length + pad)
+                             + raw[16:20 + length] + b" " * pad + raw[20 + length:])
+
+    def compare(self, reason=None, *, warning=None, doc=None):
+        manifest = self.doc if doc is None else doc
+        files = {path.name: path.read_bytes() for path in self.root.glob("*.glb")}
+        manifest["glbs"] = {name: ak.sha256_hex(data) for name, data in files.items()}
+        raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        (self.root / "manifest.json").write_bytes(raw)
+        messages = []
+        policy = "official-server-list"
+        if CHECKER:
+            run = subprocess.run([CHECKER, "--variety", self.root, ak.sha256_hex(raw), policy],
+                                 text=True, capture_output=True)
+            self.assertEqual(run.returncode, int(reason is not None), run.stderr)
+            self.assertEqual(run.stderr.strip(), reason or warning or "")
+        try:
+            ak.load_manifest(manifest, files, admission=policy, warning_sink=messages)
+        except ak.KitError as error:
+            self.assertEqual(str(error), reason)
+        else:
+            self.assertIsNone(reason, f"accepted a broken kit: {reason}")
+            self.assertEqual(messages, [warning] if warning else [])
+
+    def test_standalone_plant_admission(self):
+        if not CHECKER:
+            self.skipTest("needs --checker")
+        (self.root / "plain.glb").unlink()
+        glbs = {p.name: ak.sha256_hex(p.read_bytes()) for p in self.root.glob("*.glb")}
+        doc = dict(schema=ak.SCHEMA_V2, kit_id="garden", material_version=1, acoustic_version=1,
+                   parts=[self.part], glbs=glbs, species_variants={"oak_1": ["oak_1"]})
+        raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+        (self.root / "manifest.json").write_bytes(raw)
+        run = subprocess.run([CHECKER, "--admit", self.root, ak.sha256_hex(raw)],
+                             text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("Admitted garden", run.stdout)
+
+    def test_growing_and_non_growing(self):
+        self.compare()
+        self.growth["grows"] = False
+        self.write_stages()
+        self.compare()
+        self.model(grows=True)
+        self.compare("young_1.glb: plant.order_forbidden")
+
+    def test_growth_order_escapes_scoped_to_stage_members(self):
+        self.growth["grows"] = False
+        self.write_stages()
+        plain = self.root / "plain.glb"
+        doc, binary = make_document(skinned=False)
+        doc["asset"]["extras"] = {"otherauthor": "x"}
+        write_glb(plain, doc, binary)
+        plain.write_bytes(plain.read_bytes().replace(b"otherauthor", br"\u0061uthor"))
+        self.compare()
+
+        stage = self.root / "young_1.glb"
+        self.model(edit=lambda model, _: model["asset"]["extras"].update(otherauthor="x"))
+        stage.write_bytes(stage.read_bytes().replace(b"otherauthor", br"\u0061uthor"))
+        self.compare("young_1.glb: glb.escaped_key")
+        self.model(edit=lambda model, _: model["accessors"][0].update(type="otherVEC3"))
+        stage.write_bytes(stage.read_bytes().replace(b"otherVEC3", br"\u0056EC3"))
+        self.compare("young_1.glb: glb.escaped_value")
+
+    def test_growth_order_forbidden_on_plain_and_shared_members(self):
+        plain = self.root / "plain.glb"
+        original = plain.read_bytes()
+        plain.write_bytes((self.root / "sprout_0.glb").read_bytes())
+        self.compare("plain.glb: plant.order_forbidden")
+        plain.write_bytes(original)
+        self.doc["parts"][0]["lods"][0]["glb"] = "young_1.glb"
+        self.compare("young_1.glb: plant.order_forbidden")
+
+    def _build_ktx2_plant_kit(self, ktx2_bytes):
+        import meshopt_bundle as bundle
+        import parts_library as parts
+        from test_kit_textures import DIRECT, twin
+
+        source = self.root / "source"
+        source.mkdir()
+        # All variants share a single textured LOD at each of the five stages.
+        for stage in self.growth["stages"]:
+            stage["lods"] = stage["lods"][:1]
+            name = stage["lods"][0]["glb"]
+            doc, data = parts.parse_glb_bytes((self.root / name).read_bytes())
+            twin((doc, data), [ktx2_bytes], source / name, fallback=True, extension=DIRECT)
+        for part in self.doc["parts"]:
+            part.update(plant_growth=self.growth, lods=self.growth["stages"][2]["lods"])
+        self.doc["glbs"] = {p.name: parts.file_digest(p) for p in source.glob("*.glb")}
+        manifest = bundle.canonical(self.doc) + b"\n"
+        (source / parts.MANIFEST).write_bytes(manifest)
+        members = {p.name: bundle.identity(p) for p in source.iterdir()}
+        archive = self.root / "source.zip"
+        parts.pack(source, archive)
+        kit = parts.Kit("oak-v1", bundle.identity(archive), members, ak.sha256_hex(manifest))
+        return kit, source, archive, members
+
+    def _assert_plant_ktx2_uses_only_explicit_processor(self, kit, source, archive, members, processor):
+        import meshopt_bundle as bundle
+        import parts_library as parts
+
+        with mock.patch.dict(os.environ, PATH=path_without_asset_processor()):
+            os.environ.pop("LUMINUMBRA_ASSET_PROCESSOR", None)
+            # The lookup the tools use must find nothing, so only the explicit executable works.
+            self.assertIsNone(shutil.which("asset_processor"))
+            with self.assertRaisesRegex(ak.KitError, "material.texture"):
+                parts.plant_files(self.doc, source)
+            with self.assertRaisesRegex(ak.KitError, "material.texture"):
+                parts.validate_parts(kit, source, None)
+            with self.assertRaisesRegex(ak.KitError, "material.texture"):
+                bundle.encode(kit, source, self.root / "refused.zip", processor=None)
+            installed = parts.fetch(kit, self.root / "tree", self.root / "cache", offline=True,
+                                    archive=archive, processor=processor)
+            parts.validate_parts(kit, installed, processor)
+            ak.load_manifest(self.doc, ak.read_glbs(self.doc, installed), processor=processor)
+            output = self.root / "candidate.zip"
+            report = bundle.encode(kit, installed, output, processor=processor)
+            self.assertEqual(report["members"], members)
+            # Even if the environment names a broken processor, an explicit executable wins.
+            os.environ["LUMINUMBRA_ASSET_PROCESSOR"] = str(self.root / "missing_asset_processor")
+            parts.validate_parts(kit, installed, processor)
+
+    # Valid 104-byte direct BC7 KTX2 header matching the 1x1 leaf PNG fallback.
+    DIRECT_KTX2 = b"\xabKTX 20\xbb\r\n\x1a\n" + struct.pack("<IIII", 146, 1, 1, 1) + bytes(76)
+
+    def _write_decode_stub(self):
+        """A real standalone executable outside PATH and the environment, and its call log."""
+        tool_dir = self.root / "explicit_tool"
+        tool_dir.mkdir()
+        calls = tool_dir / "calls.log"
+        body = (
+            "import pathlib, struct, sys\n"
+            "assert sys.argv[1] == '--decode-ktx2' and len(sys.argv) == 5, sys.argv\n"
+            "data = pathlib.Path(sys.argv[3]).read_bytes()\n"
+            "w, h = struct.unpack_from('<II', data, 20)\n"
+            "pathlib.Path(sys.argv[4]).write_bytes(bytes((120, 120, 120, 255)) * (w * h))\n"
+            f"with open({str(calls)!r}, 'a', encoding='utf-8') as log:\n"
+            "    log.write(sys.argv[2] + '\\n')\n"
+        )
+        if os.name == "nt":
+            script = tool_dir / "decode_stub.py"
+            script.write_text(body, encoding="utf-8")
+            processor = tool_dir / "decode_stub.cmd"
+            processor.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+        else:
+            script = tool_dir / "decode_stub.py"
+            script.write_text(body, encoding="utf-8")
+            processor = tool_dir / "decode_stub"
+            processor.write_text(
+                f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n',
+                encoding="utf-8",
+            )
+            processor.chmod(0o755)
+        return processor, calls
+
+    def test_plant_ktx2_threads_explicit_processor_standalone(self):
+        # Always run without --processor.
+        processor, calls = self._write_decode_stub()
+        kit, source, archive, members = self._build_ktx2_plant_kit(self.DIRECT_KTX2)
+        self._assert_plant_ktx2_uses_only_explicit_processor(kit, source, archive, members, processor)
+        # fetch + validate_parts + load_manifest + encode + decoy-env validate_parts (5 stages each).
+        self.assertEqual(calls.read_text(encoding="utf-8").splitlines(), ["color"] * 25)
+
+    def test_command_lines_take_the_explicit_processor(self):
+        import contextlib
+        import io
+        import validate_glb
+
+        processor, calls = self._write_decode_stub()
+        _, source, _, _ = self._build_ktx2_plant_kit(self.DIRECT_KTX2)
+        manifest = [str(source / "manifest.json"), "--glb-dir", str(source)]
+        glb = str(source / self.growth["stages"][0]["lods"][0]["glb"])
+
+        def run(main, arguments):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = main(arguments)
+            return code, out.getvalue(), err.getvalue()
+
+        with mock.patch.dict(os.environ, PATH=path_without_asset_processor()):
+            os.environ.pop("LUMINUMBRA_ASSET_PROCESSOR", None)
+            self.assertIsNone(shutil.which("asset_processor"))
+            code, _, error = run(ak.main, manifest)
+            self.assertEqual(code, 1)
+            self.assertIn("material.texture", error)
+            code, output, error = run(ak.main, [*manifest, "--processor", str(processor)])
+            self.assertEqual((code, output.strip(), error), (0, "valid", ""))
+
+            def rules(arguments):
+                _, output, _ = run(validate_glb.main, ["--profile", "kit", *arguments, glb])
+                return {finding["rule_id"] for finding in json.loads(output)["findings"]}
+
+            # The growth attribute belongs to the plant profile; only the texture rule matters here.
+            self.assertIn("material.texture", rules([]))
+            self.assertNotIn("material.texture", rules(["--processor", str(processor)]))
+        self.assertTrue(calls.read_text(encoding="utf-8").splitlines())
+
+    def test_plant_ktx2_uses_only_the_explicit_processor(self):
+        if PROCESSOR is None:
+            self.skipTest("requires --processor")
+        import parts_library as parts
+
+        png = self.root / "leaf.png"
+        encoded = png.with_suffix(".ktx2")
+        first = self.growth["stages"][0]["lods"][0]["glb"]
+        doc, data = parts.parse_glb_bytes((self.root / first).read_bytes())
+        view = doc["bufferViews"][doc["images"][0]["bufferView"]]
+        start = view.get("byteOffset", 0)
+        png.write_bytes(data[start:start + view["byteLength"]])
+        subprocess.run([PROCESSOR, "--encode-ktx2", "color", png, encoded], check=True)
+        kit, source, archive, members = self._build_ktx2_plant_kit(encoded.read_bytes())
+        self._assert_plant_ktx2_uses_only_explicit_processor(kit, source, archive, members, PROCESSOR)
+
+    def test_mixed_plant_bundle_preserves_all_stages_through_admission(self):
+        import meshopt_bundle as bundle
+        import parts_library as parts
+
+        # Two variants share the swaying stages. The third uses growth order.
+        sway = copy.deepcopy(self.growth)
+        sway["grows"] = False
+        for stage in sway["stages"]:
+            for lod in stage["lods"]:
+                lod["glb"] = f"{stage['stage']}_sway_{lod['level']}.glb"
+                self.model(lod["glb"], grows=False)
+        for index in (0, 2):
+            self.doc["parts"][index].update(plant_growth=sway, lods=sway["stages"][2]["lods"])
+        (self.root / "plain.glb").unlink()
+        self.doc["glbs"] = {p.name: parts.file_digest(p) for p in self.root.glob("*.glb")}
+        manifest = bundle.canonical(self.doc)
+        (self.root / parts.MANIFEST).write_bytes(manifest)
+        members = {p.name: bundle.identity(p) for p in self.root.iterdir()}
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            archive = work / "source.zip"
+            parts.pack(self.root, archive)
+            kit = parts.Kit("oak-v1", bundle.identity(archive), members, ak.sha256_hex(manifest))
+            source = parts.fetch(kit, work / "tree", work / "cache", offline=True, archive=archive)
+            output = work / "candidate.zip"
+            report = bundle.encode(kit, source, output, processor=None)
+            tree = work / "readback"
+            parts.extract(output, tree, report["members"])
+            encoded = ak.read_manifest(tree / parts.MANIFEST)
+            self.assertEqual(encoded, self.doc)
+            ak.load_manifest(encoded, ak.read_glbs(encoded, tree), admission="official-server-list")
+            check = subprocess.run([sys.executable, "-I", "-B", ROOT / "tools/blender/kit_check.py",
+                                    "--input", tree, "--offline", "--admission",
+                                    "official-server-list"], text=True, capture_output=True)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            if CHECKER:
+                subprocess.run([CHECKER, "--variety", tree, kit.world_content_sha256,
+                                "official-server-list"], check=True)
+            self.model("young_sway_1.glb", grows=True)
+            with self.assertRaisesRegex(ak.KitError, "plant.order_forbidden"):
+                parts.validate_parts(kit, self.root, None)
+
+    def test_manifest(self):
+        path = "/parts/1/plant_growth"
+        for field, value, reason in [
+            ("/schema", "other", "invalid plant_growth schema"),
+            ("/root", [0, 1, 0], "plant root out of range"),
+            ("/root", [0, False, 0], "plant root must be a number"),
+            ("/up", "+Z", "invalid plant up"),
+            ("/texture_page", "bad page", "invalid texture_page"),
+            ("/grows", 1, "grows must be a boolean"),
+            ("/grows", REMOVE, "unexpected kit fields"),
+            ("/extra", 0, "unexpected kit fields"),
+            ("/stages", self.growth["stages"][:-1], "expected five plant stages"),
+            ("/stages/1/stage", "old", "expected plant stage young"),
+            ("/stages/1/other", 0, "unexpected kit fields"),
+            ("/stages/1/lods/4", REMOVE, "plant LOD count mismatch young"),
+            ("/stages/1/lods", [], "invalid LOD count oak_1 young"),
+            ("/stages/1/lods/1/level", 2, "non-contiguous LOD oak_1 young"),
+            ("/stages/1/lods/1/glb", "missing.glb", "unresolved GLB missing.glb"),
+            ("/stages/1/lods/1/glb", "young_0.glb", "repeated LOD file oak_1 young"),
+            ("/stages/1/lods/1/glb", "sprout_0.glb", "repeated plant GLB young"),
+            ("/stages/1/lods/1/max_deviation_m", -1, "invalid max_deviation_m oak_1 young LOD1"),
+            ("/stages/1/lods/1/sound_id", "x", "per-LOD sound change oak_1 young"),
+            ("/stages/2/lods/0/glb", "plain.glb", "adult LOD mismatch"),
+            ("/stages/2/lods/1/max_deviation_m", 2, "adult LOD mismatch"),
+        ]:
+            with self.subTest(field=field, reason=reason):
+                doc = copy.deepcopy(self.doc)
+                pointer_set(doc, path + field, value)
+                self.compare(reason, doc=doc)
+        self.part["kind"] = "surface"
+        self.compare("plant_growth requires scatter")
+
+    def test_static_geometry_and_page(self):
+        for edit, reason in [
+            (lambda d, p: d.update(skins=[{"joints": [0]}]), "plant.skin"),
+            (lambda d, p: d["nodes"][0].update(skin=0), "plant.skin"),
+            (lambda d, p: p["attributes"].update(JOINTS_0=3), "plant.skin"),
+            (lambda d, p: p["attributes"].update(WEIGHTS_0=3), "plant.skin"),
+            (lambda d, p: p.update(targets=[{"POSITION": 0}]), "primitive.morph_targets"),
+            (lambda d, p: d["meshes"][0].update(weights=[0]), "plant.morph"),
+            (lambda d, p: d.update(animations=[{}]), "animation.static"),
+            (lambda d, p: d["nodes"][0].update(translation=[1, 0, 0]), "plant.root"),
+            (lambda d, p: d["nodes"][0].update(rotation=[1, 0, 0, 0]), "plant.up"),
+            (lambda d, p: d["asset"]["extras"].update(texture_page="other"),
+             "plant.texture_page"),
+            (lambda d, p: p["attributes"].update(_EXTRA=3), "attribute.custom"),
+            (lambda d, p: p["attributes"].pop("_WIND"), "attribute.wind_missing"),
+            (lambda d, p: d["accessors"][3].update(type="VEC3"), "accessor.format"),
+            (lambda d, p: d["accessors"][3].update(componentType=5120), "accessor.format"),
+            (lambda d, p: d["accessors"][3].update(normalized=False), "attribute.wind_normalized"),
+            (lambda d, p: d["accessors"][3].update(count=3), "attribute.count"),
+        ]:
+            with self.subTest(reason=reason):
+                self.model(edit=edit)
+                self.compare("young_1.glb: " + reason)
+        self.model(edit=lambda d, p: d["materials"][0].update(name="other"))
+        self.compare("plant material slots mismatch oak_1 young LOD1")
+        self.model(shade=125)
+        self.compare("plant texture page mismatch oak_1 young LOD1")
+
+    def test_growth_accessors(self):
+        for change, reason in [
+            ({"type": "VEC2"}, "plant.order_format"),
+            ({"type": 1}, "plant.order_format"),
+            ({"componentType": 5125}, "plant.order_format"),
+            ({"componentType": 5126.0}, "plant.order_format"),
+            ({"normalized": True}, "plant.order_normalized"),
+            ({"normalized": 0}, "plant.order_normalized"),
+            ({"count": 3}, "plant.order_count"),
+            ({"count": True}, "plant.order_count"),
+            ({"byteOffset": 8}, "accessor.data"),
+            ({"sparse": {}}, "accessor.sparse"),
+        ]:
+            with self.subTest(change=change):
+                self.model(edit=lambda d, p: d["accessors"][4].update(change))
+                self.compare("young_1.glb: " + reason)
+        for bad in (-0.01, 1.01, math.inf, -math.inf, math.nan):
+            with self.subTest(value=bad):
+                self.model(order=[0, 0, 0, bad])
+                self.compare("young_1.glb: plant.order_range")
+        self.model(grows=False)
+        self.compare("young_1.glb: plant.order_missing")
+        for attr, reason in [("_WIND", "attribute.wind_missing"),
+                             ("_GROWTH_ORDER", "plant.order_missing")]:
+            def missing(doc, draw):
+                second = copy.deepcopy(draw)
+                second["attributes"].pop(attr)
+                doc["meshes"][0]["primitives"].append(second)
+
+            with self.subTest(attribute=attr):
+                self.model(edit=missing)
+                self.compare("young_1.glb: " + reason)
+
+    def test_scale_fit_and_empty_initial_model_are_only_advice(self):
+        warning = "plant initial bounds differ by over 25% oak_1 dead LOD3"
+        for width, expected in [(5, None), (5.01, warning)]:
+            # Against a square, 5 by 3 just fits at the two opposite 25% limits.
+            self.model("dead_3.glb", edit=lambda d, p: d["nodes"][0].update(scale=[width, 3, 1]))
+            self.compare(warning=expected)
+        self.model("dead_3.glb", order=[0.1, 0.2, 0.5, 1])
+        self.compare(warning=warning)
+
+    def test_offline_checker_distinguishes_advice_from_refusal(self):
+        command = [sys.executable, "-I", "-B", ROOT / "tools/blender/kit_check.py",
+                   "--input", self.root, "--admission", "first-party", "--strict"]
+        warning = "plant initial bounds differ by over 25% oak_1 dead LOD0"
+        self.model("dead_0.glb", order=[0, 0, 1, 1])
+        self.compare(warning=warning)
+        run = subprocess.run(command, text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(json.loads(run.stdout)["warnings"], [warning])
+        self.model("dead_0.glb", order=[0, 0, 0, 2])
+        reason = "dead_0.glb: plant.order_range"
+        self.compare(reason)
+        run = subprocess.run(command, text=True, capture_output=True)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual(json.loads(run.stdout)["findings"][0]["rule_id"], "plant.order_range")
+
+    def test_zero_subset_and_finished_predecessor(self):
+        # The finished quad spans both axes. Its two initial vertices form a flat line.
+        self.model("adult_2.glb", order=[0, 0, 0.1, 1])
+        self.compare(warning="plant initial bounds differ by over 25% oak_1 adult LOD2")
+
+    def test_selected_instances_and_child_transforms(self):
+        def instances(doc, draw):
+            doc["nodes"] = [dict(children=[1, 2]), dict(mesh=0), dict(mesh=0), dict(mesh=0)]
+            doc["scenes"].append(dict(nodes=[3]))
+
+        self.model("sprout_0.glb", triangles=600, edit=instances)
+        self.compare()
+        self.model("sprout_0.glb", triangles=601, edit=instances)
+        self.compare("triangle budget exceeded oak_1 sprout LOD0 limit 1200")
+        self.model("sprout_0.glb")
+
+        def stretch(doc, draw):
+            doc["nodes"] = [dict(children=[1]), dict(mesh=0, scale=[2, 1, 1])]
+
+        self.model("dead_0.glb", edit=stretch)
+        self.compare(warning="plant initial bounds differ by over 25% oak_1 dead LOD0")
+
+    def test_closeup_declarations(self):
+        stages = self.growth["stages"]
+        for index, updates, reason in [
+            (0, dict(closeup_triangles=20000, closeup_reason="detail"),
+             "closeup requires adult or old"),
+            (2, dict(closeup_triangles=20001, closeup_reason="detail"),
+             "invalid closeup_triangles"),
+            (2, dict(closeup_triangles=True, closeup_reason="detail"),
+             "invalid closeup_triangles"),
+            (2, dict(closeup_reason="detail"), "invalid closeup_triangles"),
+            (3, dict(closeup_triangles=20000), "invalid closeup_reason"),
+            (3, dict(closeup_triangles=20000, closeup_reason="  "), "invalid closeup_reason"),
+        ]:
+            with self.subTest(updates=updates):
+                doc = copy.deepcopy(self.doc)
+                doc["parts"][1]["plant_growth"]["stages"][index].update(updates)
+                self.compare(reason, doc=doc)
+        stages[2].update(closeup_triangles=20000, closeup_reason="Visible leaf edges")
+        self.doc["tree_species"] = []
+        self.compare("closeup requires tree_species")
+        del self.doc["tree_species"]
+        self.compare("closeup requires tree_species")
+
+    def test_budgets_and_tree_exceptions(self):
+        for index, (cap, mib) in enumerate([(1200, 1), (4000, 2), (12000, 4), (10000, 4),
+                                            (6000, 3)]):
+            label = self.stages[index]
+            name = f"{label}_0.glb"
+            with self.subTest(stage=label):
+                self.model(name, triangles=cap)
+                self.compare()
+                self.model(name, triangles=cap + 1)
+                self.compare(f"triangle budget exceeded oak_1 {label} LOD0 limit {cap}")
+                self.model(name, size=(mib << 20) + 4)
+                self.compare(f"byte budget exceeded oak_1 {label} LOD0 limit {mib << 20}")
+                self.model(name)
+        for index, cap in [(2, 20000), (3, 18000)]:
+            label = self.stages[index]
+            self.growth["stages"][index].update(
+                closeup_triangles=cap, closeup_reason="Forks visible from below")
+            name = f"{label}_0.glb"
+            self.model(name, triangles=cap, size=6 << 20)
+            self.compare()
+            self.model(name, triangles=cap + 1)
+            self.compare(f"triangle budget exceeded oak_1 {label} LOD0 limit {cap}")
+            self.model(name, size=(6 << 20) + 4)
+            self.compare(f"byte budget exceeded oak_1 {label} LOD0 limit {6 << 20}")
+            self.model(name)
+        for label, caps in [("sprout", [720, 420, 240, 600]), ("adult", [7200, 4200, 2400, 600]),
+                            ("old", [6000, 3500, 2000, 600])]:
+            for level, cap in enumerate(caps, 1):
+                with self.subTest(stage=label, level=level):
+                    name = f"{label}_{level}.glb"
+                    self.model(name, triangles=cap + 1)
+                    self.compare(f"triangle budget exceeded oak_1 {label} LOD{level} limit {cap}")
+                    self.model(name)
+
+
 class VarietyAdmissionTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -625,6 +1159,29 @@ class SchemaTests(unittest.TestCase):
         self.assertTrue(ids["uniqueItems"])
         self.assertEqual(ids["items"], {"$ref": "#/$defs/id"})
 
+    def test_plant_growth_schema(self):
+        biome = self.defs["biomePart"]
+        self.assertEqual(biome["properties"]["plant_growth"], {"$ref": "#/$defs/plantGrowth"})
+        self.assertNotIn("plant_growth", biome["required"])
+        self.assertEqual(biome["then"]["properties"]["kind"]["const"], "scatter")
+        growth = self.defs["plantGrowth"]
+        self.assertFalse(growth["additionalProperties"])
+        self.assertEqual(set(growth["required"]), set(growth["properties"]))
+        fields = growth["properties"]
+        self.assertEqual(fields["schema"]["const"], "luminumbra.plant_growth.v1")
+        self.assertEqual(fields["root"]["const"], [0, 0, 0])
+        self.assertEqual(fields["up"]["const"], "+Y")
+        self.assertEqual(fields["grows"]["type"], "boolean")
+        stages = fields["stages"]
+        self.assertEqual((stages["minItems"], stages["maxItems"]), (5, 5))
+        self.assertEqual([row["properties"]["stage"]["const"] for row in stages["prefixItems"]],
+                         list(PlantGrowthTests.stages))
+        row = self.defs["plantStage"]
+        self.assertFalse(row["additionalProperties"])
+        self.assertEqual(row["properties"]["closeup_triangles"]["maximum"], 20000)
+        self.assertEqual(row["dependentRequired"]["closeup_triangles"], ["closeup_reason"])
+        self.assertEqual(row["then"]["properties"]["stage"]["enum"], ["adult", "old"])
+
     def test_prop_fields_match_the_validator(self) -> None:
         prop = self.defs["prop"]
         self.assertEqual(set(prop["required"]), set(ak.PROP_KEYS))
@@ -800,6 +1357,8 @@ class CommandLineTests(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--checker", type=Path)
+    parser.add_argument("--processor", type=Path)
     args, rest = parser.parse_known_args()
     CHECKER = args.checker
+    PROCESSOR = args.processor.resolve() if args.processor else None
     unittest.main(argv=[sys.argv[0], *rest])

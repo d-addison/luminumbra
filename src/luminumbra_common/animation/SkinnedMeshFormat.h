@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <ios>
 #include <span>
@@ -359,7 +360,7 @@ inline bool ReadSkinMorphs(std::istream& in, SkinnedMeshAsset& mesh, std::stream
     return true;
 }
 
-inline bool LoadSkinnedMeshAsset(const std::string& path, SkinnedMeshAsset& out) {
+inline bool LoadSkinnedMeshAsset(const std::filesystem::path& path, SkinnedMeshAsset& out) {
     Luminumbra::Filesystem::ContentInput in(path, std::ios::binary | std::ios::ate);
     if (!in) {
         return false;
@@ -441,7 +442,17 @@ inline bool LoadSkinnedMeshAsset(const std::string& path, SkinnedMeshAsset& out)
     return true;
 }
 
-inline bool LoadAnimClipAsset(const std::string& path, AnimClipAsset& out) {
+inline constexpr uint64_t kMaxDecodedClipBytes = 256u << 20;
+
+struct AnimDecodeBudget {
+    uint64_t remaining = kMaxDecodedClipBytes;
+};
+
+inline bool LoadAnimClipAsset(const std::filesystem::path& path,
+                              AnimClipAsset& out,
+                              size_t jointCount = kMaxJointsPerSkeleton,
+                              AnimDecodeBudget* budget = nullptr,
+                              uint32_t copies = 1) {
     Luminumbra::Filesystem::ContentInput in(path, std::ios::binary | std::ios::ate);
     if (!in)
         return false;
@@ -462,8 +473,20 @@ inline bool LoadAnimClipAsset(const std::string& path, AnimClipAsset& out) {
     const bool current = candidate.header.version != kLanimLegacyVersion;
     bool hasWeights = false;
     const size_t headerSize = current ? sizeof(LanimTrackHeaderV2) : sizeof(LanimTrackHeader);
-    if (candidate.header.trackCount > remaining / headerSize)
+    const uint64_t count = candidate.header.trackCount;
+    const uint64_t morph = candidate.header.version == kLanimMorphVersion ? 1u : 0u;
+    if (jointCount > kMaxJointsPerSkeleton || count < morph || count > 3 * jointCount + morph ||
+        count > remaining / headerSize || remaining > kMaxDecodedClipBytes || !copies) {
         return false;
+    }
+    // Times and values occupy exactly their wire size. Charge the decoded track
+    // objects and all retained copies before either reserve or any key allocation.
+    const uint64_t decoded =
+        sizeof(AnimClipAsset) + count * sizeof(AnimTrack) + (remaining - count * headerSize);
+    const auto available = budget ? budget->remaining : kMaxDecodedClipBytes;
+    if (decoded > available / copies) {
+        return false;
+    }
     candidate.tracks.reserve(candidate.header.trackCount);
     std::unordered_set<uint64_t> targets;
     for (uint32_t t = 0; t < candidate.header.trackCount; ++t) {
@@ -507,8 +530,12 @@ inline bool LoadAnimClipAsset(const std::string& path, AnimClipAsset& out) {
             return false;
         candidate.tracks.push_back(std::move(track));
     }
-    if (remaining != 0 || (candidate.header.version == kLanimMorphVersion && !hasWeights)) {
+    if (remaining != 0 || (candidate.header.version == kLanimMorphVersion && !hasWeights) ||
+        in.peek() != std::char_traits<char>::eof() || in.bad()) {
         return false;
+    }
+    if (budget) {
+        budget->remaining -= decoded * copies;
     }
     out = std::move(candidate);
     return true;

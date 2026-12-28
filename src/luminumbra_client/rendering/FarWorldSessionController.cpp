@@ -76,10 +76,14 @@ bool FarWorldSessionQualificationLimits::Complete() const noexcept {
         !Finite(planning_operations) || !Finite(admission_operations) ||
         !Finite(operations_per_pump) ||
         (warmup_operations_per_pump && !Finite(warmup_operations_per_pump)) ||
-        (live_ticks_per_pump && !Finite(live_ticks_per_pump)) || !Finite(sampling.max_bytes) ||
-        !Finite(sampling.max_height_samples) || !Finite(sampling.max_density_samples) ||
-        !Finite(sampling.max_water_samples) || !Finite(transaction_samples.height) ||
-        !Finite(transaction_samples.density) || !Finite(transaction_samples.water))
+        (live_ticks_per_pump && !Finite(live_ticks_per_pump)) ||
+        (live_admission_work_per_pump && !Finite(live_admission_work_per_pump)) ||
+        (live_admission_records_per_pump && !Finite(live_admission_records_per_pump)) ||
+        (loading_ticks_per_pump && !Finite(loading_ticks_per_pump)) ||
+        !Finite(sampling.max_bytes) || !Finite(sampling.max_height_samples) ||
+        !Finite(sampling.max_density_samples) || !Finite(sampling.max_water_samples) ||
+        !Finite(transaction_samples.height) || !Finite(transaction_samples.density) ||
+        !Finite(transaction_samples.water) || sampling.frame_work)
         return false;
     for (const auto value : {read.members,
                              read.records,
@@ -109,6 +113,7 @@ struct FarWorldSessionController::Impl {
     std::shared_ptr<Producer::CoverageColumns> columns;
     std::optional<FarFrozenCaptureWork> sampling;
     FarFrozenCaptureDeadline deadline, frame_slice;
+    World::FarFrozenFrameWork frame_work;
     IoExecutor* io = nullptr;
     // Fixed 512-slot controls and transaction scratch, admitted with Impl before
     // allocation. No container grows with world size or publication count.
@@ -133,6 +138,8 @@ struct FarWorldSessionController::Impl {
     FarFrozenCaptureWork::Counts measured_samples;
     std::uint64_t start_ticks = 0, elapsed_ticks = 0;
     std::uint64_t source_frames = 0, preparation_frames = 0;
+    // Frames that only waited for workers do not count against refresh_frames.
+    std::uint64_t baking_frames = 0;
     bool receipt_pending = false;
     bool SameWanted() const {
         if (successor_count != tile_count)
@@ -163,8 +170,8 @@ struct FarWorldSessionController::Impl {
         LUMINUMBRA_CORE_INFO(
             "Far ladder diagnostics refresh: reads={} columns={} members={} "
             "compressed_bytes={} decoded_bytes={} source_ops={} planning_ops={} "
-            "admission_ops={} height_samples={} density_samples={} water_samples={} "
-            "source_frames={} preparation_frames={} elapsed_ticks={} refusal={} "
+            "admission_ops={} admission_records={} height_samples={} density_samples={} "
+            "water_samples={} source_frames={} preparation_frames={} elapsed_ticks={} refusal={} "
             "source_error={} capture_error={} outcome={} reason={} start_frame={}",
             measured_source.reads,
             measured_source.columns,
@@ -174,6 +181,7 @@ struct FarWorldSessionController::Impl {
             source_operations,
             work.capture_work,
             work.admission_work,
+            work.admission_records,
             measured_samples.height,
             measured_samples.density,
             measured_samples.water,
@@ -306,7 +314,7 @@ void FarWorldSessionController::Begin() {
     state.source_operations = 0;
     state.measured_source = {};
     state.measured_samples = {};
-    state.source_frames = state.preparation_frames = 0;
+    state.source_frames = state.preparation_frames = state.baking_frames = 0;
     state.receipt_pending = true;
     state.start_frame = state.frame.value_or(0);
     const auto& clock = state.limits.capture.clock;
@@ -413,6 +421,7 @@ void FarWorldSessionController::PlanAdmission() {
     sampling.work = &transaction;
     sampling.deadline = state.deadline;
     sampling.frame_slice = &state.frame_slice;
+    sampling.frame_work = &state.frame_work;
     const auto result = renderer_.StartSessionTarget(state.producer,
                                                      state.world,
                                                      {state.tiles.data(), state.tile_count},
@@ -425,8 +434,11 @@ void FarWorldSessionController::PlanAdmission() {
     }
     phase_ = Phase::Admission;
 }
-FarWorldSessionController::Phase FarWorldSessionController::Pump(
-    std::uint64_t frame, bool benchmark_warmup, const Producer::BeforeCopy& before_copy) {
+FarWorldSessionController::Phase
+FarWorldSessionController::Pump(std::uint64_t frame,
+                                bool benchmark_warmup,
+                                const Producer::BeforeCopy& before_copy,
+                                bool loading) {
     CheckOwner();
     if (!impl_ || !impl_->producer)
         return phase_;
@@ -443,8 +455,18 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(
     // Keep the hard transaction and source deadlines independent of this
     // frame's yield point. All nested cursors share one rearmed slice.
     state.frame_slice = {};
-    const auto duration = state.limits.live_ticks_per_pump;
-    if (!benchmark_warmup && duration) {
+    const auto duration = loading            ? state.limits.loading_ticks_per_pump
+                          : benchmark_warmup ? 0
+                                             : state.limits.live_ticks_per_pump;
+    state.frame_work = {};
+    if (!loading && !benchmark_warmup) {
+        const auto limit = [](std::uint64_t count) {
+            return count ? count : World::FarFrozenFrameWork::kUnlimited;
+        };
+        state.frame_work = {limit(state.limits.live_admission_work_per_pump),
+                            limit(state.limits.live_admission_records_per_pump)};
+    }
+    if (duration) {
         const auto& clock = state.limits.capture.clock;
         const auto now = clock.now(clock.context);
         const auto room = std::numeric_limits<std::uint64_t>::max() - now;
@@ -483,7 +505,8 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(
     }
     if (phase_ == Phase::Refused)
         return phase_;
-    if (frame - state.start_frame >= state.limits.refresh_frames || state.deadline.expired()) {
+    if (frame - state.start_frame - state.baking_frames >= state.limits.refresh_frames ||
+        state.deadline.expired()) {
         Refuse(FarWorldRefusal::AdmissionFailed, {Producer::Error::DeadlineExceeded});
         return phase_;
     }
@@ -563,8 +586,7 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(
         sampling.work = &*state.sampling;
         sampling.deadline = state.deadline;
         sampling.frame_slice = &state.frame_slice;
-        if (!state.history_count)
-            state.columns = state.producer->retain_coverage_columns(state.world);
+        state.columns = state.producer->retain_coverage_columns(state.world);
         const auto started = state.plan.Start(
             state.producer,
             state.world,
@@ -580,6 +602,7 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(
     } else if (phase_ == Phase::Planning) {
         const auto result = state.plan.Pump(slice);
         work_.capture_work += result.work;
+        state.baking_frames += result.baking && result.work == 0;
         if (!result.ok()) {
             const auto failure = PlanFailure(result);
             Refuse(FarWorldProducerRefusal(failure), failure);
@@ -588,15 +611,16 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(
         if (result.complete)
             PlanAdmission();
     } else if (phase_ == Phase::Admission) {
-        const auto remaining =
-            state.limits.admission_operations - state.source_operations - work_.admission_work;
+        const auto remaining = state.limits.admission_operations - state.source_operations -
+                               work_.admission_work - work_.admission_records;
         if (!remaining) {
             Refuse(FarWorldRefusal::AdmissionFailed,
                    {Producer::Error::None, FarFrozenCaptureError::WorkLimit});
             return phase_;
         }
         const auto result = renderer_.PumpAdmission(std::min(remaining, slice));
-        work_.admission_work += result.work;
+        work_.admission_work += result.work - result.records;
+        work_.admission_records += result.records;
         work_.admission_height_observations += result.height_observations;
         if (result.status == FarHandoffAdmissionStatus::Refused) {
             Refuse(renderer_.SessionAdmissionRefusal(), renderer_.SessionCaptureFailure());
@@ -697,6 +721,12 @@ void FarWorldSessionController::Cancel() {
     refusal_ = FarWorldRefusal::None;
     failure_ = {};
     work_ = {};
+}
+FarWorldSessionController::Progress FarWorldSessionController::planning() const {
+    CheckOwner();
+    if (!impl_ || phase_ != Phase::Planning)
+        return {};
+    return {impl_->plan.planned(), impl_->plan.wanted()};
 }
 FarWorldSessionController::Phase FarWorldSessionController::phase() const {
     CheckOwner();

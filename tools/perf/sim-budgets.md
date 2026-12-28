@@ -76,9 +76,9 @@ Capture recomputes both common-data and preset hashes after all three runs and
 refuses to publish `capture.json` if either changed during capture.
 
 Positive stage maxima and the maximum of the summed per-tick traces receive
-integer ceiling headroom of 3/2. The measured total maxima are 144264 for
-default, 144243 for mountains and 143788 for archipelago, which pin total
-limits of 216396, 216365 and 215682. Stage maxima are not summed to derive
+integer ceiling headroom of 3/2. The measured total maxima are 143922 for
+default, 144277 for mountains and 143817 for archipelago, which pin total
+limits of 215883, 216416 and 215726. Stage maxima are not summed to derive
 those total limits.
 
 The proposal emitter deliberately leaves `idle` (samples > 0, maximum work 0)
@@ -86,8 +86,9 @@ limits null for calibration. The schema permits zero, and the checker treats
 zero as pinned: any positive work exceeds it. The committed baseline pins
 every zero-work stage to zero. In all three presets this includes animation,
 instinct, perception, locomotion, energy, irrigation, disease and fire, each
-of which has 600 samples; archipelago also does no packs or server_streaming
-work. They remain expected-active; their zero counts describe this fixed
+of which has 600 samples; default also does no packs or server_streaming
+work, and archipelago also does no alarm, circadian, lifespan, migration,
+packs, server_streaming or territory work. They remain expected-active; their zero counts describe this fixed
 workload's participants or submissions, not an absence of execution. New work
 requires measurement and an explicit budget update, rather than an arbitrary
 minimum allowance. Durations still do not gate.

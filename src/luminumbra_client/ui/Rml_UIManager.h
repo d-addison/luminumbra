@@ -2,7 +2,9 @@
 
 #include "BackdropBlurQuality.h"
 #include "GraphicsSettingsState.h"
+#include "ui/AccessibilityModel.h"
 #include "ui/GameUiActions.h"
+#include "ui/ScreenText.h"
 #include "ui/core/ScreenRegistry.h"
 #include "ui/core/ScreenStack.h"
 
@@ -34,6 +36,8 @@ struct AudioControlState;
 struct SettingsBridge {
     // Optional game settings indexed by the registered field id.
     std::map<std::string, UI::ParameterAccess> fields;
+    // Saved in-game display layout, owned by the host. Null keeps changes for this run only.
+    luminumbra::core::HudSettings* hud = nullptr;
     std::function<void()> ResetControls;
     // Graphics requests are queued by the host and applied together on the render thread.
     std::function<GraphicsSettingsDisplay()> GetGraphics;
@@ -74,12 +78,18 @@ struct SettingsBridge {
     std::function<void(float)> SetAudioSfx;
     std::function<float()> GetAudioMusic;
     std::function<void(float)> SetAudioMusic;
+    std::function<float()> GetAudioAmbient;
+    std::function<void(float)> SetAudioAmbient;
     // Controls: current binding label for a logical action (e.g. "MoveForward" -> "W"), and a
     // request to capture the next key press as that action's new binding. Optional/skippable.
     std::function<std::string(const std::string&)> GetKeybind;
     // Refused rebind or duplicate saved bindings; empty when there is nothing to report.
     std::function<std::string()> GetKeybindStatus;
     std::function<void(const std::string&)> BeginRebind;
+    // The same for controller buttons.
+    std::function<std::string(const std::string&)> GetPadBinding;
+    std::function<void(const std::string&)> BeginPadRebind;
+    std::function<void()> CancelRebind;
     // Developer preferences share the console registry authority.
     std::function<bool()> GetPerfHud;
     std::function<void(bool)> SetPerfHud;
@@ -130,6 +140,10 @@ public:
     bool Back();
     void ApplyTheme();
     bool SetThemeId(const std::string& id);
+    // Colours for a colour-vision difference, on top of the chosen theme.
+    void SetColorVision(const std::string& id);
+    // Shows the screens in a catalog of data/locales, now and for every later screen.
+    void SetLanguage(const std::string& tag);
     const UI::Theme& CurrentTheme() const {
         return m_fileInterface.theme;
     }
@@ -173,6 +187,10 @@ public:
         std::string worldType = "default";
         std::string seed;
         std::vector<WorldGenParam> params;
+        bool wildfire = false;      // the rule of the new world
+        bool survival = false;      // stronger needs in the new world
+        bool players_hurt = true;   // players hurt each other in the new world
+        bool hunters_attack = true; // hunting animals attack players in it
         int pane_x = 0;
         int pane_y = 0;
         int pane_w = 0;
@@ -181,6 +199,20 @@ public:
         float tod = 0.24f;
     };
     PreviewState GetWorldCreationPreviewState() const;
+
+    // The character page's live figure. `active` while the new-world page is the visible
+    // document with a character on show; `race` is the one shown, and `drag_pixels` what the
+    // pointer dragged across the figure since the last call (right is positive).
+    struct CharacterPreviewState {
+        bool active = false;
+        std::string race;
+        float drag_pixels = 0.0f;
+    };
+    CharacterPreviewState TakeCharacterPreviewState();
+    // Shows a picture (RGBA, top row first) on the page in place of the portrait, and takes it
+    // away again. Without a renderer that can swap the pixels, nothing is shown.
+    void SetCharacterPreviewImage(std::span<const unsigned char> rgba, int width, int height);
+    void ClearCharacterPreviewImage();
     // Returns true once after the reset-view control was clicked, clearing the
     // pending marker (the host then re-centers the orbit camera).
     bool ConsumeWorldCreationResetView();
@@ -226,6 +258,14 @@ public:
         SetSavedWorldList([scan = std::move(callback)](const std::stop_token&) { return scan(); });
     }
     void ShowMessage(const std::string& message);
+    // Stays in the same notification element, also across page loads, until set to "".
+    // A ShowMessage takes its place for that message's lifetime.
+    void SetStandingMessage(const std::string& message);
+    // Place of a registered element that the host draws itself. text_px is its smallest text at
+    // 100% size. Empty when the element is not registered.
+    std::optional<UI::HudBox> HudOverlay(const std::string& id, float text_px);
+    // Reports the drawn size of that element, so that it stays on screen and draws true to size.
+    void MeasureHudOverlay(const std::string& id, const UI::HudBox& box, float width, float height);
     void SetSettingsBridge(SettingsBridge bridge) {
         m_settingsBridge = std::move(bridge);
         if (m_context && m_settingsBridge.GetThemeId)
@@ -234,6 +274,10 @@ public:
     }
     void SetPauseActionCallback(PauseActionCallback cb) {
         m_actions.Set(GameUi::kPause, std::move(cb));
+    }
+    void SetCharacterChoice(CharacterOptionsGetter options, CharacterChooser choose) {
+        m_actions.Set(GameUi::kCharacterOptions, std::move(options));
+        m_actions.Set(GameUi::kChooseCharacter, std::move(choose));
     }
 
     void SetDeveloperDebuggerVisible(bool visible);
@@ -267,6 +311,12 @@ private:
     // changed widget's value back through the bridge live.
     void PopulateSettingsForm(Rml::ElementDocument* document);
     void PopulateGraphicsForm(Rml::ElementDocument* document);
+    void PopulateSettingsField(Rml::ElementDocument* document,
+                               const UI::Parameter& field,
+                               const UI::ParameterAccess& access);
+    void PopulateAudioStatus(Rml::ElementDocument* document);
+    void RefreshAudioSettings();
+    [[nodiscard]] std::string AudioUnavailableReason() const;
     void ApplyBackdropClass(Rml::ElementDocument* document);
     void ApplySettingFromElement(Rml::Element* element);
     void BindSettingsListeners(Rml::ElementDocument* document);
@@ -300,6 +350,20 @@ private:
     public:
         Rml::TextureHandle LoadTexture(Rml::Vector2i& dimensions,
                                        const Rml::String& source) override;
+        void ReleaseTexture(Rml::TextureHandle texture_handle) override;
+        // The picture behind the name kLiveCharacterTexture: kept here, and swapped in place
+        // on the texture the page holds, so a new picture needs no new load.
+        bool SetLive(std::span<const unsigned char> rgba, int width, int height);
+        void ClearLive();
+        [[nodiscard]] bool HasLive() const {
+            return !m_live.empty();
+        }
+
+    private:
+        std::vector<unsigned char> m_live;
+        int m_liveWidth = 0;
+        int m_liveHeight = 0;
+        Rml::TextureHandle m_liveTexture = 0;
     };
     GameRenderer m_renderInterface;
     BackdropBlurQuality m_backdropBlur;
@@ -307,6 +371,7 @@ private:
     Rml::Context* m_context = nullptr;
     GLFWwindow* m_window = nullptr;
     IAudioManager* m_audioManager = nullptr;
+    std::string m_audioReason; // As the settings screen shows it.
 
     std::unique_ptr<Persistence::AsyncSavedWorldCatalog> m_savedWorldScan;
     bool m_worldScanPending = false;
@@ -314,6 +379,8 @@ private:
     SettingsBridge m_settingsBridge;
     float m_density = 0;
     double m_notificationUntil = 0;
+    std::string m_standingMessage;
+    void ApplyStandingMessage();
     bool m_populatingGraphics = false;
     bool m_settingsSaveFailed = false;
     bool m_developerDebuggerVisible = false;
@@ -323,14 +390,43 @@ private:
     std::optional<UI::ScreenStack> m_pendingStack;
     std::map<std::string, UI::Value> m_checkpoint;
     bool m_syncing = false;
+    luminumbra::core::HudSettings& HudState();
+    void UpdateDensity(int width, int height);
+    UI::HudView HudViewport(const std::string& id) const;
+    UI::HudSize HudElementSize(const UI::HudElement& element) const;
+    UI::HudBox HudBoxOf(const UI::HudElement& element);
+    // Returns true when the document needs another layout pass before it is drawn.
+    bool UpdateHudLayout();
+    bool PlaceHudElement(Rml::Element* target, const UI::HudBox& box, bool sized);
+    void BindHudEditor(Rml::ElementDocument* document);
+    void RefreshHudEditor(Rml::ElementDocument* document);
+    void MoveHudElement(const std::string& id, float x, float y);
+    bool HudEditorKey(int key, int action);
+    luminumbra::core::HudSettings m_hudDefaults;
+    std::map<std::string, UI::HudSize> m_hudSizes; // Measured, in dp at 100% size.
+    std::map<std::string, float> m_hudOverlayText;
+    std::map<std::string, std::string> m_hudStyles; // Last applied style of the open document.
+    std::string m_hudSelected;
+    std::pair<float, float> m_hudDragOffset{};
+    bool m_hudGrabbed = false;
+    bool m_hudDragging = false;
+    float m_interfaceDensity = 0.0f; // Density before the in-game display's own size.
     void QueueScreen(UI::ScreenStack next);
     void Checkpoint();
     void GenerateSettings(Rml::ElementDocument* document);
     std::span<const UI::Parameter> SettingsSchema() const;
+    void ListWorldTypes(Rml::ElementDocument* document);
+    void ShowPadBinding(Rml::ElementDocument* document, const std::string& action);
     std::string m_activeDocument;
     std::string m_activeBodyId;
     std::uint64_t m_documentGeneration = 0;
     std::string m_selectedWorldId;
+    // The character screen of the new-world page, shown while that page is.
+    std::shared_ptr<UI::CharacterPicker> m_characterPicker;
+    float m_characterDrag = 0.0f; // pixels, since the host last took it
+
+    UI::ColorVisionPalette m_colorVision = UI::ColorVisionPalette::Default;
+    UI::ScreenText m_screenText;
 
     // The asset root the file interface resolves against.
     std::string m_assetRoot;

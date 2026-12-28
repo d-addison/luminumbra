@@ -3,6 +3,7 @@
 #include "../../DiagnosticDrawTable.h"
 #include "../../GBufferTargets.h"
 #include "../../Shader.h"
+#include "../PassResources.h"
 #include "../RasterState.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
@@ -28,6 +29,7 @@ struct WaterfallStorage {
         }
     };
     std::vector<std::unique_ptr<Page>> pages;
+    std::vector<float> corners; // Of all pages so far, for a device other than OpenGL.
     std::size_t sites = 0;
 };
 
@@ -72,8 +74,11 @@ WaterfallGeometry::~WaterfallGeometry() {
 }
 void WaterfallGeometry::reset() {
     pending_.reset();
-    if (handle_)
-        waterfalls().retire(std::exchange(handle_, {}));
+    if (auto* device = PassResources::owner(handle_))
+        device->release(handle_);
+    else if (handle_)
+        waterfalls().retire(handle_);
+    handle_ = {};
 }
 
 void WaterfallGeometry::begin(std::size_t sites) {
@@ -90,9 +95,23 @@ void WaterfallGeometry::begin(std::size_t sites) {
 void WaterfallGeometry::append(std::span<const float> vertices) {
     if (!pending_)
         throw std::logic_error("No pending waterfall geometry");
-    const auto remaining = pending_->sites - pending_->pages.size() * kSitesPerPage;
+    // OpenGL keeps whole pages. Other devices gather the corners and make one mesh.
+    const auto given =
+        pending_->pages.size() * kSitesPerPage + pending_->corners.size() / kFloatsPerSite;
+    const auto remaining = pending_->sites - given;
     if (vertices.size() != std::min(remaining, kSitesPerPage) * kFloatsPerSite)
         throw std::length_error("Invalid waterfall page size");
+    if (auto* device = PassResources::current()) {
+        auto& corners = pending_->corners;
+        corners.insert(corners.end(), vertices.begin(), vertices.end());
+        if (corners.size() < pending_->sites * kFloatsPerSite)
+            return;
+        handle_ = device->create_mesh(MeshShape::LitTriangles, corners);
+        pending_.reset();
+        if (!handle_)
+            throw std::runtime_error("Could not allocate waterfall geometry");
+        return;
+    }
     constexpr int kFloatsPerVertex = 6;
     auto owner = std::make_unique<WaterfallStorage::Page>();
     auto& page = *owner;
@@ -137,6 +156,12 @@ void WaterfallGeometry::append(std::span<const float> vertices) {
 }
 
 void WaterfallGeometry::update(std::size_t site, std::span<const float, kFloatsPerSite> vertices) {
+    if (auto* device = PassResources::owner(handle_)) {
+        if (!device->write(handle_, site * kFloatsPerSite, vertices) &&
+            device == PassResources::current())
+            throw std::out_of_range("Invalid waterfall site");
+        return;
+    }
     const auto* storage = waterfalls().find(handle_);
     if (!storage || site >= storage->sites)
         throw std::out_of_range("Invalid waterfall site");

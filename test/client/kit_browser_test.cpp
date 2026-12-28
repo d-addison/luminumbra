@@ -1,14 +1,23 @@
+#include "app/HeldDraws.h"
+#include "app/JoinedDraws.h"
 #include "app/KitBrowser.h"
+#include "app/KitDraws.h"
 #include "app/KitGroundDraws.h"
+#include "app/KitPreviewPlan.h"
+#include "luminumbra_client/world/WorldEntryPreparation.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
 #include "luminumbra_common/game/KitItemPlacement.h"
+#include "luminumbra_common/game/SessionActions.h"
 #include "persistence/WorldPersistenceRoundtrip.h"
 #include "world/GroundObjectStore.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <deque>
 #include <fstream>
+#include <future>
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <gtest/gtest.h>
@@ -236,6 +245,49 @@ TEST(KitBrowser, CosmeticStorySurvivesLodChangesAndClearsWithSelection) {
     EXPECT_EQ(snapshot->draws.front().story, expected);
     browser.Select("salvage-v1", "tin_cup");
     EXPECT_EQ(story(false), Props::StoryPlacement{});
+}
+
+TEST(KitBrowser, PlacedPropLandsOnceInItsKitMaterial) {
+    Client::App::KitGroundDraws placed;
+    Client::App::KitPlacement request;
+    KitBrowser browser([&](const Client::App::KitPlacement& given) {
+        request = given;
+        placed.Track(1, given);
+        return true;
+    });
+    Load(browser);
+    const auto& prop = browser.Kits().at("salvage-v1").manifest.parts.at("tin_cup").prop;
+    if (!prop)
+        FAIL();
+    const auto material = prop->materialId;
+    ASSERT_FALSE(material.empty());
+    browser.Select("salvage-v1", "tin_cup");
+    browser.Frame(glm::dmat4(1), 0, false);
+    ASSERT_TRUE(browser.Place());
+
+    world::GroundObjectStore falling, rested;
+    ASSERT_TRUE(falling.insert({.id = 1, .type = 7, .y_mm = 1000}));
+    ASSERT_TRUE(rested.insert({.id = 1, .type = 7, .flags = world::GroundObject::kSettled}));
+    (void)placed.Snapshot(&falling);
+    EXPECT_TRUE(placed.TakeLandings().empty());
+    // The client takes a snapshot more than once in a frame.
+    (void)placed.Snapshot(&rested);
+    (void)placed.Snapshot(&rested);
+    const auto landings = placed.TakeLandings();
+    ASSERT_EQ(landings.size(), 1u);
+    EXPECT_EQ(landings[0].material, material);
+    EXPECT_EQ(landings[0].position, glm::dvec3(0));
+    (void)placed.Snapshot(&rested);
+    EXPECT_TRUE(placed.TakeLandings().empty());
+
+    // It can settle before the first snapshot. Leaving the world drops what nobody took.
+    placed.Track(1, request);
+    (void)placed.Snapshot(&rested);
+    EXPECT_EQ(placed.TakeLandings().size(), 1u);
+    placed.Track(1, request);
+    (void)placed.Snapshot(&rested);
+    (void)placed.Snapshot(nullptr);
+    EXPECT_TRUE(placed.TakeLandings().empty());
 }
 
 TEST(KitBrowser, ForcedLodChangesGeometryWithoutStaleSelection) {
@@ -675,6 +727,41 @@ TEST(KitBrowser, PlacedGroundPropsPreserveSeedVariationAcrossSettlement) {
     EXPECT_EQ(settled->draws[0].variation, ranges.Sample(3));
     EXPECT_EQ(settled->draws[1].variation, ranges.Sample(14));
 
+    // In a hand the part leaves the ground list, which a moving hand never rebuilds. The held
+    // draw keeps its look and follows the hand inside one and the same list.
+    ASSERT_TRUE(ground.erase(1));
+    Client::App::HeldDraws hands([](std::uint32_t) -> std::optional<Client::App::KitPlacement> {
+        ADD_FAILURE() << "A tracked part needs no lookup";
+        return std::nullopt;
+    });
+    hands.Update({{.id = 1, .type = 7, .position = {5.0, 1.0, 5.0}}}, placed);
+    const auto resting = placed.Snapshot(&ground);
+    ASSERT_TRUE(resting);
+    ASSERT_EQ(resting->draws.size(), 1u);
+    EXPECT_EQ(resting->draws[0].variation, ranges.Sample(14));
+    const auto carried = hands.AddTo(resting);
+    ASSERT_TRUE(carried);
+    ASSERT_EQ(carried->draws.size(), 2u);
+    EXPECT_EQ(carried->draws[1].variation, ranges.Sample(3));
+    const auto model = carried->draws[1].model;
+    const auto bounds = carried->draws[1].world_bounds;
+    const auto neighbour = carried->draws[0].model;
+
+    hands.Update({{.id = 1, .type = 7, .position = {6.0, 1.0, 5.0}}}, placed);
+    EXPECT_EQ(placed.Snapshot(&ground), resting);
+    EXPECT_EQ(hands.AddTo(resting), carried);
+    EXPECT_NEAR(carried->draws[1].model[12] - model[12], 1.0, 1e-9);
+    EXPECT_NEAR(carried->draws[1].world_bounds.minimum[0] - bounds.minimum[0], 1.0, 1e-9);
+    EXPECT_EQ(carried->draws[0].model, neighbour);
+
+    // Nobody holds it and it is not on the ground: it is gone.
+    hands.Update({}, placed);
+    const auto gone = placed.Snapshot(&ground);
+    ASSERT_TRUE(gone);
+    EXPECT_EQ(gone->draws.size(), 1u);
+    EXPECT_EQ(hands.AddTo(gone), gone);
+    EXPECT_EQ(placed.Tracked(1), nullptr);
+
     Client::App::KitGroundDraws plain_placed;
     world::GroundObjectStore plain_ground;
     place_pair(true, "trim-kit-v1", "twin", plain_placed, plain_ground);
@@ -683,6 +770,512 @@ TEST(KitBrowser, PlacedGroundPropsPreserveSeedVariationAcrossSettlement) {
     ASSERT_EQ(plain->draws.size(), 2u);
     EXPECT_EQ(plain->draws[0].variation, Rendering::PropVariation{});
     EXPECT_EQ(plain->draws[1].variation, Rendering::PropVariation{});
+}
+
+// Red: after a load nothing was placed here, so the item in the hand is not drawn. Green: its
+// saved type finds the model once, and an item without a model shows as a plain box.
+TEST(KitBrowser, HeldItemsFindTheirModelByTypeAfterALoad) {
+    KitBrowser browser;
+    Load(browser);
+    const auto pin = browser.Kits().at("salvage-v1").pin;
+    EXPECT_FALSE(browser.Part("salvage-v1", "tin_cup", pin + "0")) << "another review of the kit";
+    EXPECT_FALSE(browser.Part("salvage-v1", "no_such_part", pin));
+    EXPECT_FALSE(browser.Part("no-such-kit", "tin_cup", pin));
+
+    int lookups = 0;
+    Client::App::HeldDraws hands([&](std::uint32_t type) {
+        ++lookups;
+        if (type == 9)
+            throw std::invalid_argument("refused kit");
+        return type == 7 ? browser.Part("salvage-v1", "tin_cup", pin) : std::nullopt;
+    });
+    Client::App::KitGroundDraws placed;
+    world::GroundObjectStore ground;
+    const auto show = [&](const std::vector<Client::App::HeldPart>& held) {
+        hands.Update(held, placed);
+        return hands.AddTo(placed.Snapshot(&ground));
+    };
+    const auto cup = show({{.id = 1, .type = 7, .position = {5.0, 1.0, 5.0}}});
+    ASSERT_TRUE(cup);
+    ASSERT_FALSE(cup->draws.empty());
+    EXPECT_NE(cup->draws.front().mesh->identity, "held/standin/box");
+    EXPECT_FALSE(placed.Material(1).empty()) << "its sounds know the material again";
+    EXPECT_EQ(show({{.id = 1, .type = 7, .position = {5.0, 1.5, 5.0}}}), cup);
+    EXPECT_EQ(lookups, 1);
+
+    // One type without a model, and one whose kit is refused.
+    const auto both = show({{.id = 2, .type = 8, .position = {1.0, 2.0, 3.0}},
+                            {.id = 3, .type = 9, .position = {4.0, 2.0, 3.0}}});
+    ASSERT_TRUE(both);
+    EXPECT_NE(both, cup);
+    ASSERT_EQ(both->draws.size(), 2u);
+    for (const auto& draw : both->draws) {
+        EXPECT_EQ(draw.mesh->identity, "held/standin/box");
+        ASSERT_TRUE(draw.material);
+    }
+    EXPECT_NEAR(both->draws[0].model[12], 1.0, 1e-9);
+    EXPECT_NEAR(both->draws[0].model[13], 2.0, 1e-9);
+    EXPECT_NEAR(both->draws[0].model[14], 3.0, 1e-9);
+    EXPECT_EQ(show({{.id = 2, .type = 8, .position = {1.0, 2.0, 4.0}},
+                    {.id = 3, .type = 9, .position = {4.0, 2.0, 3.0}}}),
+              both);
+    EXPECT_EQ(lookups, 3);
+
+    EXPECT_FALSE(show({}));
+}
+
+// The box is seen from outside, whichever way the hand turns.
+TEST(KitBrowser, TheHeldStandInFacesOutwards) {
+    Client::App::HeldDraws hands(
+        [](std::uint32_t) -> std::optional<Client::App::KitPlacement> { return std::nullopt; });
+    Client::App::KitGroundDraws placed;
+    hands.Update({{.id = 1, .type = 1, .position = {}, .yaw = 0.7f}}, placed);
+    const auto list = hands.AddTo({});
+    ASSERT_TRUE(list);
+    ASSERT_EQ(list->draws.size(), 1u);
+    const auto& draw = list->draws.front();
+    EXPECT_FALSE(draw.reverse_front_face);
+    EXPECT_GT(glm::determinant(glm::dmat3(glm::make_mat4(draw.model.data()))), 0.0);
+    const auto& mesh = *draw.mesh;
+    ASSERT_EQ(mesh.indices.size(), 36u);
+    const auto at = [&](std::size_t i) {
+        return glm::make_vec3(mesh.vertices[mesh.indices[i]].position.data());
+    };
+    for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
+        const auto face = glm::cross(at(i + 1) - at(i), at(i + 2) - at(i));
+        EXPECT_GT(glm::dot(face, at(i)), 0.0f) << "triangle " << i / 3;
+    }
+}
+
+// Red: after a load, items on the ground were tracked only when placed in that run, so none were
+// drawn. Green: what lies near the viewer has the model of its type, or a plain box.
+TEST(KitBrowser, ItemsThatLieInTheWorldAreDrawnAfterALoad) {
+    KitBrowser browser;
+    Load(browser);
+    const auto pin = browser.Kits().at("salvage-v1").pin;
+    int lookups = 0;
+    Client::App::HeldDraws items([&](std::uint32_t type) {
+        ++lookups;
+        return type == 7 ? browser.Part("salvage-v1", "tin_cup", pin) : std::nullopt;
+    });
+    world::GroundObjectStore ground;
+    const auto put = [&](std::uint64_t id, std::uint32_t type, std::int64_t x) {
+        world::GroundObject object;
+        object.id = id;
+        object.type = type;
+        object.x_mm = x;
+        object.y_mm = 1000;
+        object.flags = world::GroundObject::kSettled;
+        ASSERT_TRUE(ground.insert(object));
+    };
+    put(1, 7, 2000);
+    put(2, 8, -3000); // no model, and in another region
+    put(3, 7, 90000); // far away
+
+    int listed = 0;
+    const auto types = [&] {
+        ++listed;
+        return std::vector<std::uint32_t>{7};
+    };
+    items.Preload(types);
+    items.Preload(types);
+    EXPECT_EQ(listed, 1);
+    EXPECT_EQ(lookups, 1);
+
+    Client::App::KitGroundDraws lying;
+    items.Lay(ground, glm::dvec3(0.0), lying);
+    const auto draws = lying.Snapshot(&ground);
+    ASSERT_TRUE(draws);
+    EXPECT_EQ(lying.size(), 2u);
+    EXPECT_EQ(lookups, 2) << "the model of type 7 was read ahead";
+    EXPECT_FALSE(lying.Material(1).empty());
+    const auto box = std::ranges::find_if(
+        draws->draws, [](const auto& draw) { return draw.mesh->identity == "held/standin/box"; });
+    ASSERT_NE(box, draws->draws.end());
+    EXPECT_NEAR(box->world_bounds.minimum[1], 1.0, 1e-6) << "it stands on the ground";
+    EXPECT_NEAR(box->model[12], -3.0, 1e-9);
+    EXPECT_GT(draws->draws.size(), 1u);
+    EXPECT_TRUE(lying.TakeLandings().empty()) << "it came to rest long ago";
+    items.Lay(ground, glm::dvec3(0.0), lying);
+    EXPECT_EQ(lying.Snapshot(&ground), draws);
+
+    // The viewer walks to the far one.
+    items.Lay(ground, glm::dvec3(90.0, 0.0, 0.0), lying);
+    EXPECT_EQ(lying.size(), 1u);
+    EXPECT_NE(lying.Tracked(3), nullptr);
+
+    items.Clear(); // the next world
+    items.Preload(types);
+    EXPECT_EQ(listed, 2);
+}
+
+TEST(KitBrowser, ItemPreloadSurvivesBackgroundWorldEntryPreparation) {
+    KitBrowser browser;
+    Load(browser);
+    const auto pin = browser.Kits().at("salvage-v1").pin;
+    int lookups = 0;
+    Client::App::HeldDraws items([&](std::uint32_t type) {
+        ++lookups;
+        return type == 7 ? browser.Part("salvage-v1", "tin_cup", pin) : std::nullopt;
+    });
+    int listed = 0;
+    const auto types = [&] {
+        ++listed;
+        return std::vector<std::uint32_t>{7};
+    };
+
+    Client::ActiveSession active;
+    Client::WorldEntryPreparation preparation(active);
+    EXPECT_FALSE(preparation.session_present());
+
+    active = std::make_unique<world::GameSession>();
+    EXPECT_TRUE(preparation.session_present());
+    const auto frame_step = [&] {
+        if (active)
+            items.Preload(types);
+        else if (!preparation.session_present())
+            items.Clear();
+    };
+    frame_step();
+    EXPECT_EQ(listed, 1);
+    EXPECT_EQ(lookups, 1);
+
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    ASSERT_EQ(preparation.advance([released](world::GameSession&) {
+        return released.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    }),
+              Client::WorldEntryResult::Pending);
+    EXPECT_FALSE(active);
+    EXPECT_TRUE(preparation.busy());
+    EXPECT_TRUE(preparation.session_present());
+    for (int frame = 0; frame < 3; ++frame)
+        frame_step();
+
+    release.set_value();
+    ASSERT_EQ(preparation.finish(), Client::WorldEntryResult::Complete);
+    EXPECT_TRUE(active);
+    EXPECT_FALSE(preparation.busy());
+    EXPECT_TRUE(preparation.session_present());
+    // Restoring ownership on the entry frame must not trigger another preload.
+    frame_step();
+    EXPECT_EQ(listed, 1);
+    EXPECT_EQ(lookups, 1);
+
+    // Dropping the session when idle still clears the cache for the next world.
+    active.reset();
+    EXPECT_FALSE(preparation.session_present());
+    frame_step();
+    active = std::make_unique<world::GameSession>();
+    frame_step();
+    EXPECT_EQ(listed, 2);
+    EXPECT_EQ(lookups, 2);
+}
+
+TEST(KitBrowser, WaitingDropsLeaveRoomForGroundItemsAndSettleAsFound) {
+    static_assert(Client::App::KitGroundDraws::kMaxWaiting ==
+                  world::SessionActions::kMaxOutstanding);
+    KitBrowser browser;
+    Load(browser);
+    const auto cup = browser.Part("salvage-v1", "tin_cup", browser.Kits().at("salvage-v1").pin);
+    if (!cup || !cup->draws)
+        FAIL() << "Expected tin_cup draw data";
+    ASSERT_FALSE(cup->draws->draws.empty());
+    Client::App::HeldDraws items([&](std::uint32_t) { return cup; });
+    Client::App::KitGroundDraws placed;
+    world::GroundObjectStore ground;
+    ASSERT_TRUE(ground.insert({.id = 1, .type = 7, .x_mm = -1000}));
+    ASSERT_TRUE(ground.insert({.id = 2, .type = 7, .x_mm = 100000}));
+    std::deque<world::GroundObject> waiting;
+    for (std::size_t i = 0; i < world::SessionActions::kMaxOutstanding; ++i) {
+        waiting.push_back({.id = i + 3,
+                           .type = 7,
+                           .x_mm = static_cast<std::int64_t>(i),
+                           .flags = world::GroundObject::kSettled});
+    }
+    ASSERT_GE(waiting.size(), Client::App::HeldDraws::kMaxLying);
+    const auto show = [&](double x) {
+        items.Update({}, placed);
+        items.Lay(ground, {x, 0.0, 0.0}, placed, waiting);
+        return placed.Snapshot(&ground);
+    };
+    const auto full = show(0.0);
+    ASSERT_TRUE(full);
+    EXPECT_EQ(full->draws.size(), (waiting.size() + 1) * cup->draws->draws.size());
+    EXPECT_EQ(placed.size(), 1u);
+    EXPECT_NE(placed.Tracked(1), nullptr);
+    const auto retry = waiting.front();
+    EXPECT_EQ(placed.Tracked(retry.id), nullptr);
+    EXPECT_FALSE(placed.Material(retry.id).empty());
+
+    // Waiting presentation stays bounded even if a caller supplies more entries.
+    waiting.push_back({.id = waiting.size() + 3,
+                       .type = 7,
+                       .x_mm = static_cast<std::int64_t>(waiting.size()),
+                       .flags = world::GroundObject::kSettled});
+    EXPECT_EQ(show(0.0), full);
+    waiting.pop_back();
+
+    ASSERT_TRUE(ground.insert(retry));
+    waiting.pop_front();
+    const auto settled = show(0.0);
+    ASSERT_TRUE(settled);
+    EXPECT_EQ(settled->draws.size(), full->draws.size());
+    ASSERT_NE(placed.Tracked(retry.id), nullptr);
+    EXPECT_TRUE(placed.Tracked(retry.id)->found);
+    EXPECT_TRUE(placed.TakeLandings().empty());
+
+    const auto far = show(100.0);
+    ASSERT_TRUE(far);
+    EXPECT_EQ(far->draws.size(), cup->draws->draws.size());
+    EXPECT_EQ(placed.size(), 1u);
+    EXPECT_EQ(placed.Tracked(retry.id), nullptr);
+    EXPECT_NE(placed.Tracked(2), nullptr);
+
+    // Closing the world forgets the waiting drops that are still shown, material included.
+    ASSERT_TRUE(show(0.0));
+    ASSERT_FALSE(waiting.empty());
+    const auto shown = waiting.front().id;
+    ASSERT_FALSE(placed.Material(shown).empty());
+    EXPECT_FALSE(placed.Snapshot(nullptr));
+    EXPECT_TRUE(placed.Material(shown).empty());
+    EXPECT_FALSE(placed.Snapshot(&ground));
+}
+
+TEST(KitBrowser, WaitingDrawsChangeOnlyWithTheVisibleDrops) {
+    Client::App::HeldDraws items({});
+    Client::App::KitGroundDraws placed;
+    world::GroundObjectStore ground;
+    std::deque<world::GroundObject> waiting{{.id = 4, .type = 7, .x_mm = 2000},
+                                            {.id = 2, .type = 7, .x_mm = 2000},
+                                            {.id = 3, .type = 7, .x_mm = 52000}};
+    const auto show = [&](double x) {
+        items.Lay(ground, {x, 0.0, 0.0}, placed, waiting);
+        return placed.Snapshot(&ground);
+    };
+    const auto first = show(0.0);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->draws.size(), 1u);
+    EXPECT_EQ(first->draws.front().key.instance_id, "ground_2");
+    EXPECT_NEAR(first->draws.front().world_bounds.minimum[1], 0.0, 1e-6);
+    std::ranges::rotate(waiting, waiting.begin() + 1);
+    EXPECT_EQ(show(1.0), first);
+    waiting.back().id = 5; // Still behind the lower id.
+    EXPECT_EQ(show(1.0), first);
+
+    // Changing the ordinary ground list must leave the cached waiting list intact.
+    ASSERT_TRUE(ground.insert({.id = 1, .type = 7}));
+    const auto both = show(1.0);
+    ASSERT_TRUE(both);
+    EXPECT_EQ(both->draws.size(), 2u);
+    ASSERT_TRUE(ground.erase(1));
+    EXPECT_EQ(show(1.0), first);
+    items.Update({{.id = 6, .type = 7, .position = {0.0, 1.0, 0.0}}}, placed);
+    const auto moving = items.AddTo(show(1.0));
+    ASSERT_TRUE(moving);
+    ASSERT_EQ(moving->draws.size(), 2u);
+    items.Update({{.id = 6, .type = 7, .position = {1.0, 1.0, 0.0}}}, placed);
+    EXPECT_EQ(items.AddTo(show(1.0)), moving);
+    EXPECT_EQ(moving->draws.front().model, first->draws.front().model);
+    EXPECT_DOUBLE_EQ(moving->draws.back().model[12], 1.0);
+
+    waiting.pop_front();
+    const auto next = show(1.0);
+    ASSERT_TRUE(next);
+    EXPECT_NE(next, first);
+    ASSERT_EQ(next->draws.size(), 1u);
+    EXPECT_EQ(next->draws.front().key.instance_id, "ground_5");
+    waiting.back().x_mm = 3000;
+    const auto moved = show(1.0);
+    ASSERT_TRUE(moved);
+    ASSERT_EQ(moved->draws.size(), 1u);
+    EXPECT_DOUBLE_EQ(moved->draws.front().model[12], 3.0);
+    const auto nearer = show(5.0);
+    ASSERT_TRUE(nearer);
+    EXPECT_EQ(nearer->draws.size(), 2u);
+    // Closing the world forgets the waiting draws that are still shown, not only the ones that
+    // went out of range.
+    EXPECT_FALSE(placed.Snapshot(nullptr));
+    EXPECT_FALSE(placed.Snapshot(&ground));
+    ASSERT_TRUE(show(5.0));
+    EXPECT_FALSE(show(-50.0));
+}
+
+std::shared_ptr<const Rendering::StaticDrawSnapshot> Placement(const char* id, std::size_t count) {
+    auto list = std::make_shared<Rendering::StaticDrawSnapshot>();
+    list->draws.resize(count);
+    for (std::size_t i = 0; i < count; ++i)
+        list->draws[i].key = {id, "part", static_cast<std::uint32_t>(i)};
+    return list;
+}
+
+TEST(KitBrowser, GroundOverflowKeepsCompleteGameplayPlacements) {
+    constexpr auto limit = Client::App::HeldDraws::kDrawLimit;
+    Client::App::KitDraws composition;
+    Client::App::HeldDraws held(nullptr);
+    const auto one = Placement("ground", 1);
+    {
+        const auto world = Placement("world", limit);
+        const auto capped = composition.Compose(world, one, {}, &held);
+        ASSERT_TRUE(capped);
+        ASSERT_EQ(capped->draws.size(), limit);
+        EXPECT_EQ(capped->draws.back().key, world->draws.back().key);
+        EXPECT_EQ(composition.Compose(world, one, {}, &held), capped);
+    }
+
+    const auto space = Placement("current", limit - 1);
+    const auto pair = Placement("ground", 2);
+    const auto empty = std::make_shared<Rendering::StaticDrawSnapshot>();
+    const auto whole = composition.Compose(space, pair, empty, nullptr);
+    ASSERT_TRUE(whole);
+    ASSERT_EQ(whole->draws.size(), limit - 1);
+    EXPECT_EQ(whole->draws.back().key, space->draws.back().key);
+    const auto exact = composition.Compose(space, one, {}, &held);
+    ASSERT_TRUE(exact);
+    ASSERT_EQ(exact->draws.size(), limit);
+    EXPECT_EQ(exact->draws.back().key, one->draws.front().key);
+}
+
+TEST(KitBrowser, OnlyARealPreviewRefusesDrawOverflow) {
+    KitBrowser browser;
+    Load(browser);
+    browser.Select("salvage-v1", "tin_cup");
+    const auto preview = browser.Frame(glm::dmat4(1), 0, false).draws;
+    ASSERT_TRUE(preview);
+    constexpr auto limit = Client::App::HeldDraws::kDrawLimit;
+    ASSERT_GT(preview->draws.size(), 0u);
+    ASSERT_LT(preview->draws.size(), limit);
+    const auto world = Placement("world", limit - preview->draws.size());
+    const auto ground = Placement("ground", 1);
+    Client::App::KitDraws composition;
+    Client::App::HeldDraws held(nullptr);
+    const auto exact = composition.Compose(world, {}, preview, &held);
+    ASSERT_TRUE(exact);
+    ASSERT_EQ(exact->draws.size(), limit);
+    EXPECT_EQ(exact->draws.back().key, preview->draws.back().key);
+    EXPECT_THROW(composition.Compose(world, ground, preview, &held), std::invalid_argument);
+    const auto gameplay = composition.Compose(world, ground, {}, &held);
+    ASSERT_TRUE(gameplay);
+    ASSERT_EQ(gameplay->draws.size(), world->draws.size() + 1);
+    EXPECT_EQ(gameplay->draws.back().key, ground->draws.front().key);
+}
+
+TEST(KitBrowser, RendererIsRestoredWheneverNoBrowserIsActive) {
+    namespace Plan = Client::App::KitPreviewPlan;
+    for (int bits = 0; bits < 32; ++bits) {
+        const Plan::BeginState state{
+            (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0};
+        auto other = state;
+        other.groundItems = !state.groundItems;
+        const auto steps = Plan::Begin(state);
+        const auto flipped = Plan::Begin(other);
+        // Resting ground items may only decide whether their own list is cleared.
+        EXPECT_EQ(steps.clearGround, !state.groundItems) << bits;
+        EXPECT_EQ(steps.endCapture, flipped.endCapture) << bits;
+        EXPECT_EQ(steps.stopHidden, flipped.stopHidden) << bits;
+        EXPECT_EQ(steps.restoreRenderer, flipped.restoreRenderer) << bits;
+        EXPECT_EQ(steps.beginCapture, flipped.beginCapture) << bits;
+        // The browser is still active afterwards only if nothing stopped it.
+        const bool active = state.browserActive && !steps.endCapture && !steps.stopHidden;
+        EXPECT_EQ(steps.restoreRenderer, !active) << bits;
+        EXPECT_EQ(steps.endCapture, state.capture && !state.sceneCapture) << bits;
+        if (!state.browserActive) {
+            EXPECT_TRUE(steps.restoreRenderer) << bits;
+        }
+    }
+    // Ordinary play with a ground item and no browser takes TAAU and render scale back.
+    EXPECT_TRUE(Plan::Begin({false, false, false, true, true}).restoreRenderer);
+    // A visible panel keeps its preview. A hidden one stops outside a capture only.
+    EXPECT_FALSE(Plan::Begin({true, false, false, true, true}).restoreRenderer);
+    const auto hidden = Plan::Begin({true, false, false, false, true});
+    EXPECT_TRUE(hidden.stopHidden);
+    EXPECT_TRUE(hidden.restoreRenderer);
+    const auto capturing = Plan::Begin({true, true, true, false, true});
+    EXPECT_FALSE(capturing.stopHidden);
+    EXPECT_FALSE(capturing.restoreRenderer);
+    EXPECT_FALSE(capturing.beginCapture);
+    const auto ended = Plan::Begin({true, true, false, true, false});
+    EXPECT_TRUE(ended.endCapture);
+    EXPECT_TRUE(ended.restoreRenderer);
+    EXPECT_TRUE(Plan::Begin({false, false, true, true, false}).beginCapture);
+}
+
+TEST(KitBrowser, OnlyAnActiveBrowserWithDrawsEntersThePreviewBranch) {
+    namespace Plan = Client::App::KitPreviewPlan;
+    EXPECT_FALSE(Plan::EntersPreview(false, 0));
+    EXPECT_FALSE(Plan::EntersPreview(false, 12)); // ordinary play, however many parts rest
+    EXPECT_FALSE(Plan::EntersPreview(true, 0));
+    EXPECT_TRUE(Plan::EntersPreview(true, 1));
+    const auto interactive = Plan::OnPreviewFailure(false);
+    EXPECT_TRUE(interactive.stopBrowser);
+    EXPECT_TRUE(interactive.restoreRenderer);
+    EXPECT_FALSE(interactive.rethrow);
+    EXPECT_TRUE(interactive.showMessage);
+    const auto capture = Plan::OnPreviewFailure(true);
+    EXPECT_TRUE(capture.stopBrowser);
+    EXPECT_TRUE(capture.restoreRenderer);
+    EXPECT_TRUE(capture.rethrow);
+    EXPECT_FALSE(capture.showMessage);
+}
+
+TEST(KitBrowser, OverflowFallsBackToCompleteGameplayPlacementsAndRecovers) {
+    namespace Plan = Client::App::KitPreviewPlan;
+    KitBrowser browser;
+    Load(browser);
+    constexpr auto limit = Client::App::HeldDraws::kDrawLimit;
+    const auto world = Placement("world", limit);
+    const auto ground = Placement("ground", 3);
+    Client::App::KitDraws composition;
+    Client::App::HeldDraws held(nullptr);
+
+    // Ground items and a full world with no browser: no preview, complete composition.
+    ASSERT_FALSE(Plan::EntersPreview(browser.Active(), 0));
+    const auto idle = composition.Compose(world, ground, {}, &held);
+    ASSERT_TRUE(idle);
+    EXPECT_EQ(idle->draws.size(), limit);
+    EXPECT_TRUE(Plan::Begin({browser.Active(), false, false, true, true}).restoreRenderer);
+
+    // A preview that no longer fits refuses. Interactive play then recovers in the same frame.
+    browser.Select("salvage-v1", "tin_cup");
+    ASSERT_TRUE(browser.Active());
+    const auto preview = browser.Frame(glm::dmat4(1), 0, false).draws;
+    ASSERT_TRUE(preview);
+    ASSERT_TRUE(Plan::EntersPreview(browser.Active(), preview->draws.size()));
+    EXPECT_THROW(composition.Compose(world, ground, preview, &held), std::invalid_argument);
+    const auto failure = Plan::OnPreviewFailure(false);
+    ASSERT_FALSE(failure.rethrow);
+    if (failure.stopBrowser)
+        browser.Clear();
+    EXPECT_FALSE(browser.Active());
+    EXPECT_TRUE(failure.restoreRenderer);
+    const auto recovered = composition.Compose(world, ground, {}, &held);
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(recovered->draws.size(), limit);
+    // The next frame starts without a browser and keeps the renderer restored.
+    EXPECT_TRUE(Plan::Begin({browser.Active(), false, false, true, true}).restoreRenderer);
+    EXPECT_FALSE(Plan::EntersPreview(browser.Active(), 0));
+}
+
+TEST(KitBrowser, JoinedListsAreCopiedOnlyWhenOneChanges) {
+    const auto list = [](const char* node) {
+        auto made = std::make_shared<Rendering::StaticDrawSnapshot>();
+        made->draws.emplace_back().key.node_id = node;
+        return std::shared_ptr<const Rendering::StaticDrawSnapshot>(made);
+    };
+    const auto first = list("a"), second = list("b"), other = list("c");
+    Client::App::JoinedDraws join;
+    EXPECT_FALSE(join.Join({}, {}));
+    EXPECT_EQ(join.Join(first, {}), first);
+    EXPECT_EQ(join.Join({}, second), second);
+    const auto joined = join.Join(first, second);
+    ASSERT_TRUE(joined);
+    ASSERT_EQ(joined->draws.size(), 2u);
+    EXPECT_EQ(joined->draws[0].key.node_id, "a");
+    EXPECT_EQ(joined->draws[1].key.node_id, "b");
+    EXPECT_EQ(join.Join(first, second), joined);
+    const auto changed = join.Join(first, other);
+    EXPECT_NE(changed, joined);
+    EXPECT_EQ(changed->draws[1].key.node_id, "c");
 }
 
 TEST(KitBrowser, PlacementRetainsAdmittedMeshesAndSharedArrayLayers) {

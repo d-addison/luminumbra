@@ -2129,6 +2129,38 @@ TEST(StreamingHardening, WaterOnlyPublicationUsesWaterFreshnessWhileTerrainNeeds
     }
 }
 
+// Coarse chunks whose mesh misses a face close it from the density alone. Whole lattice
+// cells there stood above the ground as upright rectangular slabs.
+TEST(MeshingHardening, FallbackTransitionPatchesNeverStandAboveTheGround) {
+    constexpr int kSize = CHUNK_SIZE_X + 1;
+    for (const int step : {2, 4}) {
+        for (const float level : {13.3f, 15.2f, 16.0f}) {
+            SCOPED_TRACE(::testing::Message() << step << ':' << level);
+            Chunk chunk(IVec3(0));
+            const auto ground = [level](float z) {
+                return level + 0.08f * z;
+            };
+            for (int z = 0; z < kSize; ++z)
+                for (int x = 0; x < kSize; ++x)
+                    chunk.heightmap_data.push_back(ground(static_cast<float>(z)));
+            chunk.mesh_vertices = {{Vec3(4, 8, 4), Vec3(0, 1, 0), 1u},
+                                   {Vec3(4, 8, 8), Vec3(0, 1, 0), 1u},
+                                   {Vec3(8, 8, 4), Vec3(0, 1, 0), 1u}};
+            chunk.mesh_indices = {0u, 1u, 2u};
+            const auto stats = World::MarchingCubes::AddBoundaryTransitionSkirts(
+                chunk, step, World::MarchingCubes::TransitionFaceMaxX);
+            EXPECT_GT(stats.vertices_added, 0u);
+            EXPECT_EQ(stats.vertices_added, chunk.mesh_vertices.size() - 3u);
+            for (std::size_t i = 3; i < chunk.mesh_vertices.size(); ++i) {
+                const Vec3 at = chunk.mesh_vertices[i].position;
+                EXPECT_FLOAT_EQ(at.x, static_cast<float>(CHUNK_SIZE_X));
+                EXPECT_LE(at.y, ground(at.z) + 0.01f) << "a slab stands over the ground";
+                EXPECT_GE(at.y, ground(at.z) - 0.75f * static_cast<float>(step) - 0.01f);
+            }
+        }
+    }
+}
+
 TEST(StreamingHardening, HeightmapTransitionRemeshPrecedesDirtyWaterAndSurvivesPendingPublication) {
     for (const bool workers : {false, true}) {
         for (const bool pending_water : {false, true}) {

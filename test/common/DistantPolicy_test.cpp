@@ -2,15 +2,25 @@
 #include "ai/CreatureSpeciesRegistry.h"
 #include "ai/DistantPolicy.h"
 #include "components/CreatureComponents.h"
+#include "systems/SHIELD_WorldSystem.h"
+#include "world/RegionPopulator.h"
 #include "world/TerrainPresetLoader.h"
+#include "world/WildlifeGround.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
+#include <set>
+#include <string>
+#include <tuple>
+#include <vector>
 
 namespace {
 using luminumbra::ai::DistantPolicy;
@@ -25,6 +35,60 @@ constexpr auto document = R"({
     "creature_species":{"deer":{"promote_distance_m":65535,"coarse_need_rate_ppm":1000000,
         "coarse_travel_m_per_cadence":512,"reproduce_cadences":0,"lifespan_cadences":4294967295}}
 })";
+
+TEST(DistantPolicyTest, GrowthIsContinuousAndRejectsUnknownOrUnsafeValues) {
+    namespace A = luminumbra::ai;
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    std::size_t checked = 0;
+    for (const auto& path :
+         std::filesystem::directory_iterator(root / "data/common/creatures/species")) {
+        if (path.path().extension() != ".json")
+            continue;
+        SCOPED_TRACE(path.path().string());
+        std::ifstream file(path.path());
+        const auto row = Json::parse(file);
+        A::CreatureSpecies species;
+        std::string error;
+        ASSERT_TRUE(A::ParseCreatureSpecies(row, species, error)) << error;
+        if (!species.growth)
+            FAIL() << "Expected a growth profile";
+        const auto& g = *species.growth;
+        const auto life = g.Lifetime(360000);
+        const auto adult = g.Maturity(life);
+        const auto old = life * g.old_percent / 100;
+        ASSERT_GT(adult, 0u);
+        ASSERT_LT(adult, old);
+        EXPECT_EQ(g.Stage(adult - 1, life), A::LifeStage::Young);
+        EXPECT_EQ(g.Stage(adult, life), A::LifeStage::Adult);
+        EXPECT_EQ(g.Stage(old, life), A::LifeStage::Old);
+        EXPECT_EQ(g.At(0, life), g.young);
+        EXPECT_EQ(g.At(adult - 1, life), g.adult);
+        EXPECT_EQ(g.At(adult, life), g.adult);
+        EXPECT_EQ(g.At(old - 1, life), g.At(old, life));
+        EXPECT_EQ(g.At(life, life), g.old);
+        EXPECT_NE(g.young.head, g.adult.head);
+        EXPECT_NE(g.young.gait, g.adult.gait);
+        EXPECT_NE(g.old.gait, g.adult.gait);
+        const auto refuse = [&](auto mutate) {
+            auto bad = row;
+            mutate(bad["growth"]);
+            EXPECT_FALSE(A::ParseCreatureSpecies(bad, species, error));
+        };
+        refuse([](auto& g) { g["unknown"] = 1u; });
+        refuse([](auto& g) { g["young"]["legs"] = 1.0; });
+        refuse([](auto& g) { g["old"]["speed"] = 1001u; });
+        refuse([](auto& g) { g["old"]["voice"] = -1; });
+        refuse([](auto& g) { g["adult"]["eye_mm"] = 4000u; });
+        refuse([](auto& g) {
+            g["adult"]["height_mm"] = 250u;
+            g["adult"]["radius_mm"] = 200u;
+        });
+        refuse([](auto& g) { g["young"].erase("head"); });
+        refuse([](auto& g) { g["maturity_percent"] = 0u; });
+        ++checked;
+    }
+    EXPECT_GE(checked, 10u);
+}
 
 TEST(DistantPolicyTest, CanonicalRoundTripAndAtomicRosterLimits) {
     SpeciesIdentityFixture fixture;
@@ -112,6 +176,73 @@ TEST(DistantPolicyTest, FoundersAreOptionalBoundedAndPartOfPopulationIdentity) {
         founders.push_back("deer");
     EXPECT_FALSE(DistantPolicy::Parse(input.dump(), inventory, policy, error));
     EXPECT_EQ(policy.Identity(), identity);
+}
+
+TEST(DistantPolicyTest, WildlifeBoundsAreOptionalCheckedAndPartOfPopulationIdentity) {
+    SpeciesIdentityFixture fixture;
+    const auto preset = fixture.Resolve();
+    ASSERT_TRUE(preset.ok);
+    const auto& inventory = *preset.params.worldgen_dependencies;
+    DistantPolicy policy;
+    std::string error;
+    ASSERT_TRUE(DistantPolicy::Parse(document, inventory, policy, error)) << error;
+    EXPECT_FALSE(policy.Bounds());
+    // A policy from before the bounds keeps its bytes, so its worlds keep their identity.
+    EXPECT_EQ(policy.CanonicalBytes().find("bounds"), std::string::npos);
+    DistantPopulation open;
+    policy.Arrive(open, {0, 0}, true);
+    EXPECT_TRUE(open.squares.empty());
+    EXPECT_TRUE(policy.SquareOpen(open, {0, 0}, true));
+    const auto legacy = policy.Identity();
+
+    auto input = Json::parse(document);
+    auto& bounds = input["population"]["bounds"];
+    const Json valid{{"player_distance_m", 12},
+                     {"predator_distance_m", 64},
+                     {"animals_per_square", 2},
+                     {"predators_per_square", 1},
+                     {"active_near_player", 2},
+                     {"generalists", Json::array({"deer"})}};
+    bounds = valid;
+    ASSERT_TRUE(DistantPolicy::Parse(input.dump(), inventory, policy, error)) << error;
+    ASSERT_TRUE(policy.Bounds());
+    const auto parsed = policy.Bounds().value_or(luminumbra::ai::WildlifeBounds{});
+    EXPECT_TRUE(parsed.generalists.contains(CreatureSpeciesId16("deer")));
+    EXPECT_NE(policy.Identity(), legacy);
+    const auto identity = policy.Identity();
+    ASSERT_TRUE(DistantPolicy::Parse(policy.CanonicalBytes(), inventory, policy, error)) << error;
+    EXPECT_EQ(policy.Identity(), identity);
+
+    DistantPopulation counts;
+    policy.Arrive(counts, {0, 0}, true);
+    EXPECT_FALSE(policy.SquareOpen(counts, {0, 0}, true));
+    EXPECT_TRUE(policy.SquareOpen(counts, {0, 0}, false));
+    policy.Arrive(counts, {0, 0}, false);
+    EXPECT_FALSE(policy.SquareOpen(counts, {0, 0}, false));
+    EXPECT_TRUE(policy.SquareOpen(counts, {-1, 0}, true));
+    policy.Leave(counts, {0, 0}, true);
+    EXPECT_TRUE(policy.SquareOpen(counts, {0, 0}, true));
+    EXPECT_EQ(DistantPolicy::SquareAt(-1, 63999), (luminumbra::ai::SquareKey{-1, 0}));
+    EXPECT_EQ(DistantPolicy::SquareAt(-64000, 64000), (luminumbra::ai::SquareKey{-1, 1}));
+
+    const auto refuse = [&](const char* key, const Json& value) {
+        SCOPED_TRACE(key + value.dump());
+        bounds = valid;
+        bounds[key] = value;
+        EXPECT_FALSE(DistantPolicy::Parse(input.dump(), inventory, policy, error));
+        EXPECT_EQ(policy.Identity(), identity);
+    };
+    refuse("extra", 1);
+    refuse("animals_per_square", 0);
+    refuse("animals_per_square", 4); // more than the whole world may hold
+    refuse("predators_per_square", 3);
+    refuse("player_distance_m", -1);
+    refuse("active_near_player", "2");
+    refuse("generalists", Json::array({"missing"}));
+    refuse("generalists", Json::array({"deer", "deer"}));
+    bounds = valid;
+    bounds.erase("generalists");
+    EXPECT_FALSE(DistantPolicy::Parse(input.dump(), inventory, policy, error));
 }
 
 TEST(DistantPolicyTest, PlantOverridesAreBoundedAndPartOfPolicyIdentity) {
@@ -216,6 +347,59 @@ TEST(DistantPolicyTest, RegisteredSpeciesFolderIsCheckedAndBoundLikeTheDefaultOn
     EXPECT_FALSE(resolve("mygame/animals", second).ok);
 }
 
+TEST(DistantPolicyTest, AnInvalidAttackRefusesTheSessionEvenWithoutAnAuthoredPolicy) {
+    SpeciesIdentityFixture fixture;
+    std::shared_ptr<const DistantPolicy> policy;
+    const auto resolve = [&](const std::string& attack) {
+        fixture.Write("wolf.json", R"({"id":"wolf","predator":true,"attack":)" + attack + "}");
+        return DistantPolicy::LoadSessionPreset(
+            fixture.Preset(), fixture.Root() / "data", true, policy);
+    };
+    ASSERT_TRUE(resolve(R"({"warn_ticks":60})").ok);
+    const auto original = policy;
+    for (const auto* invalid : {R"({"warn_tick":60})",
+                                R"({"warn_ticks":"fast"})",
+                                R"({"warn_ticks":60.5})",
+                                R"({"warn_ticks":0})",
+                                R"({"strike_region":"claw"})",
+                                R"({"chase_mm":1000})",
+                                R"({"chase_mm":13999})"}) {
+        SCOPED_TRACE(invalid);
+        const auto rejected = resolve(invalid);
+        EXPECT_FALSE(rejected.ok);
+        EXPECT_TRUE(rejected.preset_content_hash.empty());
+        EXPECT_EQ(policy, original);
+        std::shared_ptr<const DistantPolicy> legacy;
+        EXPECT_FALSE(DistantPolicy::LoadSessionPreset(
+                         fixture.Preset(), fixture.Root() / "data", false, legacy)
+                         .ok);
+    }
+}
+
+TEST(DistantPolicyTest, BothSessionModesRefuseInvalidHunterDefinitions) {
+    SpeciesIdentityFixture fixture;
+    for (const bool regional : {false, true}) {
+        SCOPED_TRACE(regional);
+        std::shared_ptr<const DistantPolicy> policy;
+        const auto resolve = [&](const char* document) {
+            fixture.Write("wolf.json", document);
+            return DistantPolicy::LoadSessionPreset(
+                fixture.Preset(), fixture.Root() / "data", regional, policy);
+        };
+        ASSERT_TRUE(resolve(R"({"id":"wolf","predator":true,"attack":{}})").ok);
+        for (const auto* invalid : {R"({"id":"wolf","predator":false,"attack":{}})",
+                                    R"({"id":"wolf","predator":true,"flight":{},"attack":{}})",
+                                    R"({"id":"wolf","predator":true,"attack":{"warn_ticks":})",
+                                    R"({"id":"wolf",,"predator":true,"attack":{}})"}) {
+            SCOPED_TRACE(invalid);
+            const auto refused = resolve(invalid);
+            EXPECT_FALSE(refused.ok);
+            EXPECT_TRUE(refused.preset_content_hash.empty());
+            EXPECT_FALSE(refused.errors.empty());
+        }
+    }
+}
+
 TEST(DistantPolicyTest, RegionalResolutionRejectsLenientSpeciesFallbackAndBadOptionalFile) {
     SpeciesIdentityFixture fixture;
     std::shared_ptr<const DistantPolicy> policy;
@@ -294,5 +478,146 @@ TEST(DistantPolicyTest, ShippedPopulationCoversEverySpeciesAndBiome) {
         EXPECT_GE(animals, 3) << biome;
         EXPECT_LE(animals, 16) << biome;
     }
+}
+
+// Plans the founders of real generated regions, so a species whose biomes a world never makes,
+// or makes only under water, is caught here.
+TEST(DistantPolicyTest, EverySpeciesReallyAppearsInEveryWorldPreset) {
+    namespace fs = std::filesystem;
+    namespace W = Luminumbra::world;
+    constexpr int kReach = 12; // regions each way: about 6 km from the start
+    constexpr std::uint64_t kSeed = 1337;
+    const auto root = fs::path(LUMINUMBRA_SOURCE_ROOT);
+    std::vector<fs::path> presets;
+    for (const auto& entry : fs::directory_iterator(root / "worlds/atlas/presets"))
+        presets.push_back(entry.path());
+    std::ranges::sort(presets);
+    ASSERT_FALSE(presets.empty());
+
+    std::set<std::string> settled, known;
+    for (const auto& path : presets) {
+        SCOPED_TRACE(path.stem().string());
+        std::ifstream file(path);
+        std::shared_ptr<const DistantPolicy> policy;
+        const auto preset =
+            DistantPolicy::LoadSessionPreset(Json::parse(file), root / "data", true, policy);
+        ASSERT_TRUE(preset.ok) << (preset.errors.empty() ? "" : preset.errors.front());
+        const auto& bounds = policy->Bounds();
+        ASSERT_TRUE(bounds);
+        const auto& world = *preset.params.worldgen_dependencies;
+        const Luminumbra::Systems::SHIELD_WorldSystem terrain(
+            nullptr, nullptr, preset.params, static_cast<int>(kSeed));
+        const W::WildlifeGround ground(terrain, *world.species_table, *policy);
+        const W::RegionPopulator::Surroundings around{
+            .players = {}, .hunts = [&](std::uint16_t id) {
+                return world.species_table->Find(id)->predator;
+            }};
+        for (std::size_t i = 0; i < world.biome_table.size(); ++i)
+            known.insert(world.biome_table.name_for(static_cast<std::uint8_t>(i)));
+
+        const std::set<std::uint16_t> listed(policy->Founders()->begin(),
+                                             policy->Founders()->end());
+        std::set<std::uint16_t> seen;
+        for (int x = -kReach; x < kReach && seen != listed; ++x)
+            for (int z = -kReach; z < kReach; ++z) {
+                DistantPopulation counts;
+                const auto plan = W::RegionPopulator::Plan(
+                    kSeed, {x, z}, *policy, ground, around, terrain, counts);
+                for (const auto& founder : plan) {
+                    const auto& at = founder.position;
+                    const auto biome =
+                        world.biome_table.name_for(terrain.SurfaceBiomeIdAt(at.x, at.z));
+                    SCOPED_TRACE(biome);
+                    EXPECT_TRUE(world.species_table->Find(founder.species)->lives_in(biome));
+                    EXPECT_TRUE(ground.LivesAt(founder.species, at.x, at.z));
+                    EXPECT_TRUE(ground.Dry(at.x, at.z));
+                    EXPECT_TRUE(ground.HasPassingLane(at.x, at.z));
+                    seen.insert(founder.species);
+                    settled.insert(
+                        world.biome_table.name_for(terrain.SurfaceBiomeIdAt(at.x, at.z)));
+                }
+                for (const auto& [square, load] : counts.squares) {
+                    EXPECT_LE(load.animals, bounds->animals_per_square);
+                    EXPECT_LE(load.predators, bounds->predators_per_square);
+                }
+            }
+        // Along one long line there are borders of every range. An animal does not wander out,
+        // and one that is outside may always come back.
+        unsigned borders = 0;
+        for (const auto id : listed)
+            for (float at = -4096; at < 4096; at += 8) {
+                if (!ground.LivesAt(id, at, 100) || ground.LivesAt(id, at + 8, 100))
+                    continue;
+                ++borders;
+                EXPECT_FALSE(ground.MayWander(id, at, 100, at + 8, 100));
+                EXPECT_TRUE(ground.MayWander(id, at + 8, 100, at, 100));
+            }
+        EXPECT_GT(borders, 0u);
+        for (const auto id : listed)
+            EXPECT_TRUE(seen.contains(id)) << world.species_table->Find(id)->id;
+    }
+    for (const auto& biome : known) {
+        SCOPED_TRACE(biome);
+        EXPECT_TRUE(settled.contains(biome));
+    }
+    EXPECT_EQ(settled, known) << "a biome without any animals";
+}
+
+TEST(DistantPolicyTest, ReversingAdjacentActivationsPreservesFoundersAndDryPassingLanes) {
+    namespace W = Luminumbra::world;
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    std::ifstream file(root / "worlds/atlas/presets/default.json");
+    std::shared_ptr<const DistantPolicy> policy;
+    const auto preset =
+        DistantPolicy::LoadSessionPreset(Json::parse(file), root / "data", true, policy);
+    ASSERT_TRUE(preset.ok && policy);
+    const auto& bounds = policy->Bounds();
+    if (!bounds)
+        FAIL() << "Expected the session preset to define bounds";
+    const auto& table = *preset.params.worldgen_dependencies->species_table;
+    const Luminumbra::Systems::SHIELD_WorldSystem terrain(nullptr, nullptr, preset.params, 1337);
+    const W::WildlifeGround ground(terrain, table, *policy);
+    const std::array players{Luminumbra::Vec3(0, 0, 256)};
+    const W::RegionPopulator::Surroundings around{players, [&](std::uint16_t id) {
+                                                      return table.Find(id)->predator;
+                                                  }};
+    for (const bool hunts : {false, true}) {
+        const float limit = hunts ? 64.f : 12.f;
+        EXPECT_FALSE(
+            W::WildlifeGround::ClearOfPlayers(*bounds, players, limit - 0.01f, 256.f, hunts));
+        EXPECT_TRUE(W::WildlifeGround::ClearOfPlayers(*bounds, players, limit, 256.f, hunts));
+    }
+    std::array<W::RegionKey, 4> order{{{-1, 0}, {0, 0}, {-1, -1}, {0, -1}}};
+    const auto settle = [&] {
+        DistantPopulation counts;
+        std::map<W::RegionKey, std::vector<std::tuple<float, float, std::uint16_t, bool>>> places;
+        for (const auto key : order) {
+            for (const auto& animal :
+                 W::RegionPopulator::Plan(1337, key, *policy, ground, around, terrain, counts)) {
+                const auto at = animal.position;
+                float y = 0;
+                EXPECT_TRUE(ground.SettleBirth(animal.species, at.x, at.z, y, players, true));
+                EXPECT_FLOAT_EQ(y, at.y);
+                const std::array blocked{at};
+                EXPECT_FALSE(ground.SettleBirth(animal.species, at.x, at.z, y, blocked, true));
+                const auto arm = [&](float x, float z) {
+                    const float h = terrain.GetTerrainHeightAt(x, z);
+                    return h > terrain.WaterLevelAt(x, z) &&
+                           std::abs(h - terrain.GetTerrainHeightAt(at.x, at.z)) <= 4;
+                };
+                EXPECT_TRUE((arm(at.x - 4, at.z) && arm(at.x + 4, at.z)) ||
+                            (arm(at.x, at.z - 4) && arm(at.x, at.z + 4)));
+                EXPECT_GE(std::hypot(at.x, at.z - 256), animal.predator ? 64 : 12);
+                EXPECT_LE(std::abs(at.x - (key.x * 512 + 256)), 223);
+                EXPECT_LE(std::abs(at.z - (key.z * 512 + 256)), 223);
+                places[key].emplace_back(at.x, at.z, animal.species, animal.female);
+            }
+        }
+        return places;
+    };
+    const auto first = settle();
+    ASSERT_GE(first.size(), 2u);
+    std::ranges::reverse(order);
+    EXPECT_EQ(first, settle());
 }
 } // namespace

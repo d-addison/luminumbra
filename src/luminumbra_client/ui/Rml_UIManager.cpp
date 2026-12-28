@@ -10,6 +10,9 @@
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/FramePacing.h"
 #include "rendering/passes/PassGlHelpers.h"
+#include "ui/CharacterPickerPage.h"
+#include "ui/ControlRows.h"
+#include "ui/WorldTypes.h"
 #include <GLFW/glfw3.h>
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Elements/ElementFormControl.h>
@@ -258,6 +261,12 @@ RmlUiManager::PreviewState RmlUiManager::GetWorldCreationPreviewState() const {
     st.params = CollectWorldGenParams(doc);
     st.seed = ReadFormControlValue(doc->GetElementById("world_seed"), "");
     st.worldType = ReadFormControlValue(doc->GetElementById("world_type"), "default");
+    st.wildfire = ReadFormControlValue(doc->GetElementById("world_wildfire"), "off") == "on";
+    st.survival = ReadFormControlValue(doc->GetElementById("world_needs"), "gentle") == "survival";
+    st.players_hurt =
+        ReadFormControlValue(doc->GetElementById("world_players_hurt"), "on") != "off";
+    st.hunters_attack =
+        ReadFormControlValue(doc->GetElementById("world_hunters_attack"), "on") != "off";
 
     // Selected weather pill (defaults to clear).
     Rml::ElementList pills;
@@ -302,11 +311,87 @@ bool RmlUiManager::ConsumeWorldCreationResetView() {
 Rml::TextureHandle RmlUiManager::GameRenderer::LoadTexture(Rml::Vector2i& dimensions,
                                                            const Rml::String& source) {
     const auto name = std::string_view(source).substr(source.find_last_of('/') + 1);
+    if (name == UI::kLiveCharacterTexture) {
+        // Made once at the size of the first picture (or blank), then swapped in place.
+        const int width = m_liveWidth > 0 ? m_liveWidth : 1;
+        const int height = m_liveHeight > 0 ? m_liveHeight : 1;
+        const std::vector<unsigned char> blank(static_cast<std::size_t>(width * height) * 4, 0);
+        const auto& pixels = m_live.empty() ? blank : m_live;
+        dimensions = {width, height};
+        m_liveTexture = GenerateTexture({pixels.data(), pixels.size()}, dimensions);
+        return m_liveTexture;
+    }
     auto mask = UiTexture::Mask(name);
     if (mask.pixels.empty())
         return RenderInterface_GL3::LoadTexture(dimensions, source);
     dimensions = {mask.width, mask.height};
     return GenerateTexture({mask.pixels.data(), mask.pixels.size()}, dimensions);
+}
+
+void RmlUiManager::GameRenderer::ReleaseTexture(Rml::TextureHandle texture_handle) {
+    if (texture_handle == m_liveTexture)
+        m_liveTexture = 0;
+    RenderInterface_GL3::ReleaseTexture(texture_handle);
+}
+
+bool RmlUiManager::GameRenderer::SetLive(std::span<const unsigned char> rgba,
+                                         int width,
+                                         int height) {
+    if (width < 1 || height < 1 ||
+        rgba.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4)
+        return false;
+    // The texture the page holds can only be swapped at its own size.
+    if (m_liveTexture != 0 &&
+        !UpdateTexture(m_liveTexture, {rgba.data(), rgba.size()}, {width, height}))
+        return false;
+    m_live.assign(rgba.begin(), rgba.end());
+    m_liveWidth = width;
+    m_liveHeight = height;
+    return true;
+}
+
+void RmlUiManager::GameRenderer::ClearLive() {
+    m_live.clear();
+}
+
+RmlUiManager::CharacterPreviewState RmlUiManager::TakeCharacterPreviewState() {
+    CharacterPreviewState state;
+    if (!m_context || !m_characterPicker || !m_characterPicker->Shown())
+        return state;
+    for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
+        Rml::ElementDocument* document = m_context->GetDocument(i);
+        if (!document || !document->IsVisible() || document->GetId() != "world_creation")
+            continue;
+        const Rml::Element* group = document->GetElementById("character_group");
+        if (!group || group->IsClassSet("hidden"))
+            break;
+        state.active = true;
+        state.race = m_characterPicker->Shown()->id;
+        state.drag_pixels = m_characterDrag;
+        m_characterDrag = 0.0f;
+        break;
+    }
+    return state;
+}
+
+void RmlUiManager::SetCharacterPreviewImage(std::span<const unsigned char> rgba,
+                                            int width,
+                                            int height) {
+    if (!m_context)
+        return;
+    const bool kept = m_renderInterface.SetLive(rgba, width, height);
+    for (int i = 0; i < m_context->GetNumDocuments(); ++i)
+        if (auto* figure = m_context->GetDocument(i)->GetElementById("character_figure"))
+            figure->SetClass("live", kept);
+}
+
+void RmlUiManager::ClearCharacterPreviewImage() {
+    m_renderInterface.ClearLive();
+    if (!m_context)
+        return;
+    for (int i = 0; i < m_context->GetNumDocuments(); ++i)
+        if (auto* figure = m_context->GetDocument(i)->GetElementById("character_figure"))
+            figure->SetClass("live", false);
 }
 
 RmlUiManager::RmlUiManager(const std::string& asset_root_path)
@@ -391,6 +476,7 @@ void RmlUiManager::Shutdown() {
     m_selectedWorldId.clear();
     m_settingsSaveFailed = false;
     m_notificationUntil = 0;
+    m_standingMessage.clear();
     m_density = 0;
     m_lastWidth = m_lastHeight = -1;
     m_audioManager = nullptr;
@@ -411,15 +497,11 @@ void RmlUiManager::Update() {
             m_lastWidth = width;
             m_lastHeight = height;
         }
-        const Input::UiInputSettings settings{
-            .ui_scale = m_settingsBridge.GetUiScale ? m_settingsBridge.GetUiScale() : 1.0f};
-        const float density = settings.Density(width, height);
-        if (m_density != density) {
-            m_density = density;
-            m_context->SetDensityIndependentPixelRatio(m_density);
-        }
+        UpdateDensity(width, height);
         ProcessDocumentLoadRequest();
+        UpdateDensity(width, height); // The in-game display has its own size.
         PollWorldScan();
+        RefreshAudioSettings();
         if (m_settingsBridge.TexturePoolText) {
             for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
                 auto* document = m_context->GetDocument(i);
@@ -438,7 +520,10 @@ void RmlUiManager::Update() {
                     note->SetClass("hidden", true);
             m_notificationUntil = 0;
         }
+        ApplyStandingMessage();
         m_context->Update();
+        if (UpdateHudLayout())
+            m_context->Update();
     }
 }
 
@@ -485,6 +570,9 @@ void RmlUiManager::QueueScreen(UI::ScreenStack next) {
             return;
         }
     }
+    if (m_activeDocument == "settings.rml" && path != m_activeDocument &&
+        m_settingsBridge.CancelRebind)
+        m_settingsBridge.CancelRebind();
     if (path != m_activeDocument && m_navigationAwayCallback)
         m_navigationAwayCallback();
     m_pendingStack = std::move(next);
@@ -510,6 +598,8 @@ void RmlUiManager::ReplaceScreen(const std::string& path) {
 }
 
 bool RmlUiManager::Back() {
+    if (std::exchange(m_hudGrabbed, false))
+        return true; // Put the picked-up element down first.
     auto next = m_stack;
     const auto* screen = m_documents.Widgets().Find(m_activeDocument);
     if (!next.Pop()) {
@@ -517,7 +607,8 @@ bool RmlUiManager::Back() {
             return false;
         next.Replace(screen->back);
     }
-    if (m_activeDocument == "settings.rml" && m_settingsBridge.Save)
+    if ((m_activeDocument == "settings.rml" || m_activeDocument == UI::kHudLayoutDocument) &&
+        m_settingsBridge.Save)
         m_settingsSaveFailed = !m_settingsBridge.Save();
     QueueScreen(std::move(next));
     return true;
@@ -606,6 +697,7 @@ void RmlUiManager::LoadDocument(const std::string& rml_path, bool reload) {
 
     m_activeDocument = rml_path;
     m_activeBodyId = document->GetId();
+    m_hudStyles.clear();
     m_selectedWorldId.clear();
     ApplyBackdropClass(document);
     if (auto* version = document->GetElementById("version_label"))
@@ -613,6 +705,7 @@ void RmlUiManager::LoadDocument(const std::string& rml_path, bool reload) {
     if (document->GetId() == "world_selection")
         StartWorldScan(document);
     BindEventListeners(document);
+    m_screenText.Apply(*document);
     document->Show();
     ApplyTheme();
     if (m_settingsSaveFailed) {
@@ -621,6 +714,32 @@ void RmlUiManager::LoadDocument(const std::string& rml_path, bool reload) {
     }
     if (reload)
         LUMINUMBRA_CORE_INFO("UI hot-reloaded: {}", rml_path);
+}
+
+void RmlUiManager::ApplyStandingMessage() {
+    if (m_standingMessage.empty() || m_notificationUntil > 0)
+        return;
+    const auto encoded = Rml::StringUtilities::EncodeRml(m_standingMessage);
+    for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
+        auto* document = m_context->GetDocument(i);
+        if (auto* note = document->GetElementById("notification")) {
+            note->SetClass("hidden", false);
+            auto* text = document->GetElementById("notification_text");
+            if (text && text->GetInnerRML() != encoded)
+                text->SetInnerRML(encoded);
+        }
+    }
+}
+
+void RmlUiManager::SetStandingMessage(const std::string& message) {
+    if (message == m_standingMessage)
+        return;
+    m_standingMessage = message;
+    if (m_context && message.empty() && m_notificationUntil == 0) {
+        for (int i = 0; i < m_context->GetNumDocuments(); ++i)
+            if (auto* note = m_context->GetDocument(i)->GetElementById("notification"))
+                note->SetClass("hidden", true);
+    }
 }
 
 void RmlUiManager::ShowMessage(const std::string& message) {
@@ -792,7 +911,9 @@ void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
             UI::ButtonEvent payload{m_activeDocument,
                                     element->GetId(),
                                     element->GetAttribute<Rml::String>("data-value", "")};
-            AddClickSoundListener(element, [this, action, payload](Rml::Event&) {
+            AddClickSoundListener(element, [this, action, payload](Rml::Event& event) {
+                if (event.GetCurrentElement()->HasAttribute("disabled"))
+                    return;
                 m_actions.Dispatch(UI::ActionKey<UI::ButtonCallback>{action}, payload);
             });
             continue;
@@ -815,8 +936,9 @@ void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
     // Pause menu (pause.rml): route resume / quit-to-menu back to main_client (it owns cursor +
     // state).
     if (document->GetId() == "pause") {
-        for (const auto& [id, action] :
-             {std::pair{"resume_btn", "resume"}, std::pair{"quit_menu_btn", "quit"}}) {
+        for (const auto& [id, action] : {std::pair{"resume_btn", "resume"},
+                                         std::pair{"free_camera_btn", "freecamera"},
+                                         std::pair{"quit_menu_btn", "quit"}}) {
             if (auto* button = document->GetElementById(id);
                 button && !button->HasAttribute("data-ui-action"))
                 AddClickSoundListener(button, [this, command = action](Rml::Event&) {
@@ -827,6 +949,7 @@ void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
 
     // settings.rml: populate widgets from current settings, then wire live change + Apply.
     BindSettingsListeners(document);
+    BindHudEditor(document);
 
     if (document->GetId() == "world_selection" || document->GetId() == "world_creation")
         BindWorldListeners(document);
@@ -842,6 +965,20 @@ void RmlUiManager::BindWorldListeners(Rml::ElementDocument* document) {
         });
     }
 
+    if (document->GetId() == "world_creation") {
+        m_characterPicker = std::make_shared<UI::CharacterPicker>();
+        if (const auto options = m_actions.Find(GameUi::kCharacterOptions))
+            m_characterPicker->Reset(options());
+        UI::BindCharacter(
+            *document,
+            m_characterPicker,
+            [this] {
+                if (m_audioManager)
+                    m_audioManager->PlayOneShot2D("ui_button_click", BusId::Ui);
+            },
+            [this](float pixels) { m_characterDrag += pixels; });
+    }
+
     if (auto* e = document->GetElementById("create_btn")) {
         AddClickSoundListener(e, [this](Rml::Event& event) {
             if (const auto create = m_actions.Find(GameUi::kCreateWorld)) {
@@ -852,6 +989,13 @@ void RmlUiManager::BindWorldListeners(Rml::ElementDocument* document) {
                 std::string name = ReadFormControlValue(name_input, "New World");
                 std::string seed = ReadFormControlValue(seed_input, "");
                 std::string type = ReadFormControlValue(type_select, "default");
+                // The character shown is the one the new world begins as.
+                if (m_characterPicker && m_characterPicker->Shown()) {
+                    const auto choose = m_actions.Find(GameUi::kChooseCharacter);
+                    if (choose && !choose(m_characterPicker->Shown()->id))
+                        LUMINUMBRA_CORE_WARN(
+                            "The character was not kept; the world begins as before");
+                }
                 // Gather the customize-form overrides; the host merges them onto the base preset.
                 create(name, seed, type, CollectWorldGenParams(doc));
             }
@@ -860,6 +1004,7 @@ void RmlUiManager::BindWorldListeners(Rml::ElementDocument* document) {
 
     // Landscape preset chips (world_creation): clicking a chip selects it, drives the hidden
     // #world_type select that create_btn reads, and re-seeds the customize form from that preset.
+    ListWorldTypes(document);
     {
         Rml::ElementList chips;
         document->GetElementsByClassName(chips, "preset-chip");
@@ -1176,6 +1321,42 @@ void RmlUiManager::SeedWorldGenParams(Rml::ElementDocument* document,
     }
 }
 
+void RmlUiManager::ListWorldTypes(Rml::ElementDocument* document) {
+    auto* row = document->GetElementById("world_type_chips");
+    auto* select =
+        dynamic_cast<Rml::ElementFormControlSelect*>(document->GetElementById("world_type"));
+    const auto types = UI::FindWorldTypes(m_documents.ResolveFile("worlds/atlas/presets"));
+    if (!row || types.empty())
+        return; // the authored chips stay
+    while (row->GetNumChildren() > 0)
+        row->RemoveChild(row->GetChild(0));
+    if (select)
+        select->RemoveAll();
+    for (const auto& type : types) {
+        const auto label = Rml::StringUtilities::EncodeRml(type.label);
+        auto chip = document->CreateElement("span");
+        if (!chip)
+            continue;
+        chip->SetClassNames(type.id == "default" ? "preset-chip selected" : "preset-chip");
+        chip->SetAttribute("data-preset", type.id);
+        chip->SetInnerRML(label);
+        if (type.experimental) {
+            // A small tag inside the chip, like the delete control of a player's own chip. Its
+            // English text is translated through the catalog (key world_creation.experimental).
+            if (auto tag = document->CreateElement("span")) {
+                tag->SetClassNames("preset-tag");
+                tag->SetInnerRML("Experimental");
+                chip->AppendChild(std::move(tag));
+            }
+        }
+        row->AppendChild(std::move(chip));
+        if (select)
+            select->Add(label, type.id);
+    }
+    if (select)
+        select->SetValue("default");
+}
+
 void RmlUiManager::PopulateUserPresets(Rml::ElementDocument* document) {
     const auto listPresets = m_actions.Find(GameUi::kListPresets);
     if (!document || !listPresets)
@@ -1376,7 +1557,7 @@ bool RmlUiManager::SetThemeId(const std::string& id) {
             value.find_first_not_of("0123456789abcdefABCDEF", 1) != std::string::npos)
             return false;
     }
-    m_fileInterface.theme = std::move(theme);
+    m_fileInterface.theme = UI::BuildAccessibleTheme(theme, m_colorVision, false);
     for (const std::string name : {"A", "B", "C"})
         m_context->ActivateTheme(name, name == CurrentTheme().id);
     if (ImGui::GetCurrentContext())
@@ -1388,6 +1569,22 @@ bool RmlUiManager::SetThemeId(const std::string& id) {
             doc->ReloadStyleSheet();
     }
     return true;
+}
+
+void RmlUiManager::SetColorVision(const std::string& id) {
+    if (!UI::ParseColorVisionPalette(id, m_colorVision))
+        m_colorVision = UI::ColorVisionPalette::Default;
+    // The current theme is rebuilt from its file with the new colours.
+    (void)SetThemeId(CurrentTheme().id);
+}
+
+void RmlUiManager::SetLanguage(const std::string& tag) {
+    m_screenText.SetLanguage(m_documents.ResolveFile("data/locales"), tag);
+    for (int i = 0; m_context && i < m_context->GetNumDocuments(); ++i) {
+        auto* document = m_context->GetDocument(i);
+        if (document && !document->GetId().starts_with("rmlui-debug"))
+            m_screenText.Apply(*document);
+    }
 }
 
 void RmlUiManager::ApplyTheme() {
@@ -1439,10 +1636,12 @@ void RmlUiManager::GenerateSettings(Rml::ElementDocument* document) {
             html += "<select class=\"form-control\" id=\"" + p.id + "\">";
             const auto choices =
                 p.choices.empty() ? std::vector<std::string>{"on", "off"} : p.choices;
-            for (const auto& option : choices) {
-                const auto escaped = Rml::StringUtilities::EncodeRml(option);
-                html += "<option value=\"" + escaped + "\">" +
-                        (option.empty() ? "Default" : escaped) + "</option>";
+            for (std::size_t i = 0; i < choices.size(); ++i) {
+                const auto& option = choices[i];
+                const auto& shown = i < p.choice_labels.size() ? p.choice_labels[i] : option;
+                html += "<option value=\"" + Rml::StringUtilities::EncodeRml(option) + "\">" +
+                        (shown.empty() ? "Default" : Rml::StringUtilities::EncodeRml(shown)) +
+                        "</option>";
             }
             html += "</select>";
         } else {
@@ -1465,6 +1664,8 @@ void RmlUiManager::GenerateSettings(Rml::ElementDocument* document) {
         if (auto* fields = document->GetElementById("fields_" + page))
             fields->SetInnerRML(rows[page]);
     }
+    if (auto* rows_host = document->GetElementById("keybind_rows"))
+        rows_host->SetInnerRML(UI::ControlRowsRml());
     document->GetElementById("settings_tabs")->SetInnerRML(tabs);
     const auto select = [document, pages, displayName](const std::string& selected) {
         for (const auto& page : pages) {
@@ -1502,6 +1703,8 @@ UI::ParameterAccess RmlUiManager::SettingsAccess() {
             return static_cast<double>(b.GetMouseSensitivity());
         if (id == "setting_ui_scale" && b.GetUiScale)
             return static_cast<double>(b.GetUiScale());
+        if (id == "setting_hud_scale")
+            return static_cast<double>(HudState().scale);
         if (id == "setting_theme_id")
             return CurrentTheme().id;
         if (id == "setting_reduced_motion" && b.GetReducedMotion)
@@ -1516,6 +1719,8 @@ UI::ParameterAccess RmlUiManager::SettingsAccess() {
             return static_cast<double>(b.GetAudioSfx());
         if (id == "setting_audio_music" && b.GetAudioMusic)
             return static_cast<double>(b.GetAudioMusic());
+        if (id == "setting_audio_ambient" && b.GetAudioAmbient)
+            return static_cast<double>(b.GetAudioAmbient());
         for (const auto& field : SettingsSchema())
             if (field.id == id)
                 return field.initial;
@@ -1543,6 +1748,8 @@ UI::ParameterAccess RmlUiManager::SettingsAccess() {
             b.SetMouseSensitivity(static_cast<float>(std::get<double>(next)));
         if (id == "setting_ui_scale" && b.SetUiScale)
             b.SetUiScale(static_cast<float>(std::get<double>(next)));
+        if (id == "setting_hud_scale")
+            HudState().scale = static_cast<float>(std::get<double>(next));
         if (id == "setting_theme_id") {
             const auto& theme = std::get<std::string>(next);
             if (CurrentTheme().id != theme && SetThemeId(theme) && b.SetThemeId)
@@ -1560,6 +1767,8 @@ UI::ParameterAccess RmlUiManager::SettingsAccess() {
             b.SetAudioSfx(static_cast<float>(std::get<double>(next)));
         if (id == "setting_audio_music" && b.SetAudioMusic)
             b.SetAudioMusic(static_cast<float>(std::get<double>(next)));
+        if (id == "setting_audio_ambient" && b.SetAudioAmbient)
+            b.SetAudioAmbient(static_cast<float>(std::get<double>(next)));
         if (id == "setting_text_scale" || id == "setting_high_contrast" ||
             id == "setting_reduced_motion")
             ApplyTheme();
@@ -1568,15 +1777,16 @@ UI::ParameterAccess RmlUiManager::SettingsAccess() {
         if (const auto it = m_settingsBridge.fields.find(id); it != m_settingsBridge.fields.end()) {
             if (!it->second.read || !it->second.write)
                 return "Setting service unavailable";
-            if (it->second.unavailable)
-                return it->second.unavailable(id);
+            if (it->second.unavailable) {
+                if (auto reason = it->second.unavailable(id); !reason.empty())
+                    return reason;
+            }
         }
         if ((id == "setting_vsync" || id == "setting_frame_cap") &&
             m_settingsBridge.FramePacingOverridden && m_settingsBridge.FramePacingOverridden())
             return "Off for this measurement run";
-        if (id.starts_with("setting_audio_") && m_audioManager &&
-            !m_audioManager->IsPlaybackEnabled())
-            return "Audio playback disabled or unavailable";
+        if (id.starts_with("setting_audio_"))
+            return AudioUnavailableReason();
         return {};
     };
     return access;
@@ -1612,42 +1822,9 @@ void RmlUiManager::PopulateSettingsForm(Rml::ElementDocument* document) {
     for (const auto& field : SettingsSchema()) {
         if (field.page == "graphics")
             continue;
-        const auto value = access.read(field.id);
-        auto* control = document->GetElementById(field.id);
-        SetControlValue(control, UI::Format(value));
-        const auto reason = access.unavailable(field.id);
-        if (control && !reason.empty()) {
-            control->SetAttribute("disabled", "");
-            SetValueLabel(document, field.id + "_value", Rml::StringUtilities::EncodeRml(reason));
-            continue;
-        }
-        if (control)
-            control->RemoveAttribute("disabled");
-        if (const auto* number = std::get_if<double>(&value)) {
-            const float f = static_cast<float>(*number);
-            SetValueLabel(document,
-                          field.id + "_value",
-                          field.page == "audio" || field.page == "accessibility"
-                              ? FormatPercent(f)
-                              : FormatFloat(f, field.id == "setting_fov" ? 0 : 3));
-        }
+        PopulateSettingsField(document, field, access);
     }
-    // A host without an audio manager can still edit saved levels through the bridge.
-    // A real null backend explicitly disables playback and the volume controls.
-    const bool audio_disabled = m_audioManager && !m_audioManager->IsPlaybackEnabled();
-    if (auto* status = document->GetElementById("setting_audio_status")) {
-        status->SetInnerRML(audio_disabled   ? "Audio playback disabled or unavailable."
-                            : m_audioManager ? "Audio playback enabled."
-                                             : "Saved audio levels.");
-    }
-    for (const char* id : {"setting_audio_master", "setting_audio_sfx", "setting_audio_music"}) {
-        if (auto* control = document->GetElementById(id)) {
-            if (audio_disabled)
-                control->SetAttribute("disabled", "");
-            else
-                control->RemoveAttribute("disabled");
-        }
-    }
+    PopulateAudioStatus(document);
     // Custom widgets mirror the hidden controls: vsync toggle.on state, window-mode stepper
     // label, and each keybind chip filled from the live bindings.
     if (b.GetVSync) {
@@ -1667,9 +1844,9 @@ void RmlUiManager::PopulateSettingsForm(Rml::ElementDocument* document) {
                 continue;
             if (auto* chip = document->GetElementById("kb_" + action)) {
                 const std::string label = b.GetKeybind(action);
-                if (!label.empty())
-                    chip->SetInnerRML(label);
+                chip->SetInnerRML(Rml::StringUtilities::EncodeRml(label));
             }
+            ShowPadBinding(document, action);
         }
     }
     if (b.GetKeybindStatus) {
@@ -1677,6 +1854,66 @@ void RmlUiManager::PopulateSettingsForm(Rml::ElementDocument* document) {
             status->SetInnerRML(Rml::StringUtilities::EncodeRml(b.GetKeybindStatus()));
     }
     m_syncing = false;
+}
+
+void RmlUiManager::PopulateSettingsField(Rml::ElementDocument* document,
+                                         const UI::Parameter& field,
+                                         const UI::ParameterAccess& access) {
+    const auto value = access.read(field.id);
+    auto* control = document->GetElementById(field.id);
+    SetControlValue(control, UI::Format(value));
+    const auto reason = access.unavailable(field.id);
+    if (control && !reason.empty()) {
+        control->SetAttribute("disabled", "");
+        SetValueLabel(document, field.id + "_value", Rml::StringUtilities::EncodeRml(reason));
+        return;
+    }
+    if (control)
+        control->RemoveAttribute("disabled");
+    if (const auto* number = std::get_if<double>(&value)) {
+        const float f = static_cast<float>(*number);
+        SetValueLabel(document,
+                      field.id + "_value",
+                      field.page == "audio" || field.page == "accessibility"
+                          ? FormatPercent(f)
+                          : FormatFloat(f, field.id == "setting_fov" ? 0 : 3));
+    } else if (field.page == "audio") {
+        SetValueLabel(document, field.id + "_value", ""); // Clears an old reason.
+    }
+}
+
+// A host without an audio manager can still edit saved levels through the bridge.
+std::string RmlUiManager::AudioUnavailableReason() const {
+    return m_audioManager ? m_audioManager->OutputUnavailableReason() : std::string();
+}
+
+void RmlUiManager::PopulateAudioStatus(Rml::ElementDocument* document) {
+    m_audioReason = AudioUnavailableReason();
+    if (auto* status = document->GetElementById("setting_audio_status"))
+        status->SetInnerRML(!m_audioReason.empty()
+                                ? Rml::StringUtilities::EncodeRml(m_audioReason) + "."
+                            : m_audioManager ? "Audio playback enabled."
+                                             : "Saved audio levels.");
+}
+
+// Devices come and go while the settings screen is open. Only the audio fields are
+// refilled, so nothing else the player is editing changes.
+void RmlUiManager::RefreshAudioSettings() {
+    if (m_activeDocument != "settings.rml" || !m_audioManager ||
+        AudioUnavailableReason() == m_audioReason)
+        return;
+    for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
+        auto* document = m_context->GetDocument(i);
+        if (!document->GetElementById("setting_audio_status"))
+            continue;
+        const bool syncing = std::exchange(m_syncing, true);
+        const auto access = SettingsAccess();
+        for (const auto& field : SettingsSchema())
+            if (field.page == "audio")
+                PopulateSettingsField(document, field, access);
+        PopulateAudioStatus(document);
+        m_syncing = syncing;
+    }
 }
 
 void RmlUiManager::PopulateGraphicsForm(Rml::ElementDocument* document) {
@@ -1783,11 +2020,8 @@ void RmlUiManager::ApplySettingFromElement(Rml::Element* element) {
     if (!element)
         return;
     const std::string id = element->GetId();
-    if (m_audioManager && !m_audioManager->IsPlaybackEnabled() &&
-        (id == "setting_audio_master" || id == "setting_audio_sfx" ||
-         id == "setting_audio_music")) {
+    if (id.starts_with("setting_audio_") && !AudioUnavailableReason().empty())
         return;
-    }
     const std::string value = ReadFormControlValue(element, "");
     SettingsBridge& b = m_settingsBridge;
     Rml::ElementDocument* doc = element->GetOwnerDocument();
@@ -2061,16 +2295,27 @@ void RmlUiManager::BindSettingsListeners(Rml::ElementDocument* document) {
                     r = r->GetParentNode();
                 if (!r)
                     return;
+                const bool pad = !ev.GetTargetElement()
+                                      ->GetAttribute<Rml::String>("data-pad-action", "")
+                                      .empty();
                 const std::string action = r->GetAttribute<Rml::String>("data-action", "");
                 Rml::ElementList all;
                 document->GetElementsByClassName(all, "keybind-rebind");
                 for (Rml::Element* x : all)
                     x->SetClass("selected", false);
                 r->SetClass("selected", true);
-                if (auto* chip = document->GetElementById("kb_" + action))
-                    chip->SetInnerRML("press a key");
-                if (m_settingsBridge.BeginRebind)
-                    m_settingsBridge.BeginRebind(action);
+                if (auto* chip = document->GetElementById((pad ? "pad_" : "kb_") + action))
+                    chip->SetInnerRML(pad ? "press a button" : "press a key");
+                if (auto* status = document->GetElementById("keybind_status"))
+                    status->SetInnerRML(
+                        pad ? "Press a button or hold a bumper for a chord. Hold Back and press "
+                              "B to cancel or X to clear. Escape cancels, Delete clears."
+                            : "Press a key or a mouse button. Delete removes the mouse button, "
+                              "Escape or B on the controller cancels.");
+                const auto& begin =
+                    pad ? m_settingsBridge.BeginPadRebind : m_settingsBridge.BeginRebind;
+                if (begin)
+                    begin(action);
             }));
     }
 }
@@ -2089,6 +2334,13 @@ void RmlUiManager::DrawDeveloperDebuggerContents() {
     ImGui::TextWrapped("The RmlUi inspector renders in its own context. Close the console and "
                        "other developer panels to interact with it. Escape closes this adapter.");
 }
+void RmlUiManager::ShowPadBinding(Rml::ElementDocument* document, const std::string& action) {
+    if (!m_settingsBridge.GetPadBinding)
+        return;
+    if (auto* chip = document->GetElementById("pad_" + action))
+        chip->SetInnerRML(Rml::StringUtilities::EncodeRml(m_settingsBridge.GetPadBinding(action)));
+}
+
 void RmlUiManager::RefreshDeveloperSettings() {
     if (!m_context)
         return;
@@ -2105,6 +2357,7 @@ void RmlUiManager::RefreshDeveloperSettings() {
                 if (auto* chip = document->GetElementById("kb_" + action))
                     chip->SetInnerRML(
                         Rml::StringUtilities::EncodeRml(m_settingsBridge.GetKeybind(action)));
+                ShowPadBinding(document, action);
             }
         }
         if (auto* status = document->GetElementById("keybind_status")) {
@@ -2187,6 +2440,8 @@ void RmlUiManager::KeyCallback(GLFWwindow*, int key, int, int action, int mods) 
             ui.m_actions.Dispatch(GameUi::kPause, "resume");
         return;
     }
+    if (ui.HudEditorKey(key, action))
+        return;
     if (action != GLFW_RELEASE) {
         auto* focused = ui.m_context->GetFocusElement();
         if (key == GLFW_KEY_ENTER && focused && !ui.HasTextInputFocus() &&
@@ -2195,7 +2450,9 @@ void RmlUiManager::KeyCallback(GLFWwindow*, int key, int, int action, int mods) 
                 focused->Click();
             return;
         }
-        if ((key == GLFW_KEY_DOWN || key == GLFW_KEY_UP) &&
+        // An element with `nav` in its style moves the focus by itself, in all four directions.
+        const bool own_way = focused && focused->GetLocalProperty(Rml::PropertyId::NavUp);
+        if ((key == GLFW_KEY_DOWN || key == GLFW_KEY_UP) && !own_way &&
             (!focused || focused->GetTagName() != "select")) {
             if (key == GLFW_KEY_UP)
                 mods |= GLFW_MOD_SHIFT;

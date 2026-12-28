@@ -296,8 +296,23 @@ std::optional<ScriptPackages> ScriptPackages::Admit(std::vector<ScriptPackageSou
     std::vector<mods::ModPackage> packages;
     std::vector<std::unique_ptr<ScriptModule>> modules;
     for (ScriptPackageSource& source : sources) {
-        if (source.manifest.tier != mods::ModTier::SimScript) {
-            error = "package '" + source.manifest.id + "' must have the tier sim_script";
+        // The tier says what a package may hold: code needs sim_script, and a package with
+        // only components and data is sim_data. Every other check below is the same for both.
+        const mods::ModTier tier = source.manifest.tier;
+        if (tier != mods::ModTier::SimScript && tier != mods::ModTier::SimData) {
+            error =
+                "package '" + source.manifest.id + "' must have the tier sim_script or sim_data";
+            return std::nullopt;
+        }
+        const bool has_scripts = !source.package.scripts.empty();
+        if (tier == mods::ModTier::SimData && has_scripts) {
+            error = "package '" + source.manifest.id +
+                    "' has the tier sim_data and cannot hold scripts";
+            return std::nullopt;
+        }
+        if (tier == mods::ModTier::SimScript && !has_scripts) {
+            error = "package '" + source.manifest.id +
+                    "' has the tier sim_script and must hold at least one script";
             return std::nullopt;
         }
         source.package.id = source.manifest.id;
@@ -312,6 +327,23 @@ std::optional<ScriptPackages> ScriptPackages::Admit(std::vector<ScriptPackageSou
     mods::ModSolution solution;
     if (!mods::ModDependencySolver::Solve(packages, solution, error)) {
         return std::nullopt;
+    }
+    // A data package must work without code, so it cannot need a package that runs scripts.
+    for (const mods::ModPackage& package : packages) {
+        if (package.manifest.tier != mods::ModTier::SimData) {
+            continue;
+        }
+        for (const mods::ModDependency& dependency : package.manifest.dependencies) {
+            for (const mods::ModPackage& other : packages) {
+                if (other.manifest.id == dependency.id &&
+                    other.manifest.tier == mods::ModTier::SimScript) {
+                    error = "package '" + package.manifest.id +
+                            "' has the tier sim_data and cannot depend on package '" +
+                            dependency.id + "', which holds scripts";
+                    return std::nullopt;
+                }
+            }
+        }
     }
     ScriptPackages result;
     for (const std::size_t index : solution.order) {

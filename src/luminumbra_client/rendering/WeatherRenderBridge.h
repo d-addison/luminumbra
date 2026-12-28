@@ -92,10 +92,9 @@ inline WeatherRenderState BuildWeatherRenderState(const Systems::WeatherSample& 
 // Sky-cover fraction per category — the large-scale look of each weather state.
 inline float CloudCoverageFor(Systems::WeatherCategory category, float storm_intensity) {
     using Systems::WeatherCategory;
-    float base = 0.30f; // Clear: scattered fair-weather cover
+    float base = 0.42f; // Scattered fair-weather cover
     switch (category) {
         case WeatherCategory::Clear:
-            base = 0.30f;
             break;
         case WeatherCategory::Overcast:
             base = 0.70f;
@@ -138,9 +137,10 @@ BuildCloudRenderState(const Systems::WeatherSample& s,
     const float wind01 = std::clamp(wlen / kWindFullStrength, 0.0f, 1.0f);
     const float phase = static_cast<float>(simTick % 4320000ull); // wraps ~40 h; float-safe
     c.scroll_offset = -wind_dir * (phase * kCloudScrollMetresPerTick * (0.35f + 0.65f * wind01));
-    // Denser cover casts stronger crawling shadows; clear skies barely any.
+    // Fair-weather clouds still shade the ground. Use the same biome-adjusted
+    // cover as the dome and projected field, with a ceiling for storm decks.
     const float coverage = c.coverage_amount + c.biome_variation;
-    c.shadow_strength = std::clamp((coverage - 0.30f) * 0.9f, 0.0f, 0.6f);
+    c.shadow_strength = std::clamp((coverage - 0.15f) * 0.85f, 0.18f, 0.65f);
     c.sun_travel_dir = sun_travel_dir;
     return c;
 }

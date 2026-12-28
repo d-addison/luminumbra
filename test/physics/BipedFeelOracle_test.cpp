@@ -22,7 +22,7 @@ struct Reference {
     int walk, sprint, crouch, prone, accel, brake, yaw, fast_yaw, lower, crawl;
 };
 constexpr auto kCases =
-    std::to_array<Reference>({{"balanced", 3600, 6000, 1800, 900, 8, 5, 15, 9, 5, 9},
+    std::to_array<Reference>({{"balanced", 3600, 6000, 1400, 600, 8, 5, 15, 9, 5, 9},
                               {"agile", 4200, 7200, 2100, 1200, 6, 4, 18, 12, 4, 7},
                               {"milsim", 3000, 5400, 1500, 600, 10, 7, 12, 6, 6, 12}});
 constexpr BodyKey kOwner{BodyKind::Avatar, 17, 1};
@@ -221,16 +221,21 @@ enum class Run {
 };
 
 // Full gait cycle in mm for the 1.2 m fixture rig, a third of the shipped one. At
-// full speed every preset takes 2 walking, 3 sprinting, 1.5 crouched and 0.75
-// prone steps per second on the shipped rig. The cycle falls linearly to 2/9 of
-// the rig's own as the body slows. A limp is 65% of both.
+// full speed every preset takes 2 walking and 3 sprinting steps per second on the
+// shipped rig. Agile and Milsim take 1.5 crouched and 0.75 prone ones. Balanced
+// covers 1.2 m crouched and 0.9 m prone per cycle, as its clips do. The cycle falls linearly to 2/9
+// of the rig's own as the body slows. A limp is 65% of both.
 double Stride(const Reference& ref, const BodyState& state, int speed, bool limp) {
     const bool sprint = state.gait == 2;
     const double full_speed = state.posture == 1   ? ref.crouch
                               : state.posture == 2 ? ref.prone
                               : sprint             ? ref.sprint
                                                    : ref.walk;
-    const double steps = state.posture == 1 ? 1.5 : state.posture == 2 ? 0.75 : sprint ? 3.0 : 2.0;
+    const bool balanced = ref.crouch == 1400;
+    const double steps = state.posture == 1   ? (balanced ? 7.0 / 3.0 : 1.5)
+                         : state.posture == 2 ? (balanced ? 4.0 / 3.0 : 0.75)
+                         : sprint             ? 3.0
+                                              : 2.0;
     const double part = limp ? 0.65 : 1.0;
     const double slow = 1200 * 2.0 / 9.0, full = 2 * full_speed / steps / 3;
     return part * (slow + (full - slow) * speed / (full_speed * part));

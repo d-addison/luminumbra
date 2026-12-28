@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <entt/entity/entity.hpp>
 #include <string>
 #include <vector>
 
@@ -70,6 +71,80 @@ struct CreatureLocomotionStateComponent {
     bool grounded = false;
 };
 
+enum class CreatureFlightMode : std::uint8_t {
+    Grounded = 0,
+    TakingOff = 1,
+    Flying = 2,
+    Circling = 3,
+    Landing = 4
+};
+inline constexpr std::uint8_t kCreatureFlightModeCount = 5;
+
+// Flight state of a creature whose species has flight data (ai/CreatureFlight.h adds it,
+// grounded). A creature without it never flies. Height is saved in the transform; `agl`
+// repeats it as the height above the surface (terrain or water) so a creature that was
+// carried off the map by the coarse tier is put back at the same height above the ground.
+struct CreatureFlightComponent {
+    CreatureFlightMode mode = CreatureFlightMode::Grounded;
+    float agl = 0.0f;       // m above max(terrain, water)
+    float heading_x = 1.0f; // unit horizontal heading
+    float heading_z = 0.0f;
+    float vertical_speed = 0.0f;  // m/s, up positive
+    float energy = 1.0f;          // [0,1] flight fuel: drains aloft, refills on the ground
+    std::uint32_t mode_ticks = 0; // ticks in the current mode (saturating)
+    float anchor_x = 0.0f;        // orbit centre while Circling; landing site while Landing
+    float anchor_z = 0.0f;
+    std::int8_t circle_dir = 1; // +1 or -1
+    bool site_valid = false;    // Landing: anchor is a checked site
+};
+
+// True while a flyer is off the ground; null (no flight state) means grounded.
+[[nodiscard]] inline bool CreatureIsAirborne(const CreatureFlightComponent* flight) {
+    return flight != nullptr && flight->mode != CreatureFlightMode::Grounded;
+}
+
+// Only on an animal that was hit and has not healed yet (ai/CreatureWounds.h).
+struct CreatureWoundComponent {
+    std::uint32_t health = 1'000'000; // millionths of its own full health, at hit_tick
+    float from_x = 0.0f;              // where the last hit came from, in metres
+    float from_z = 0.0f;
+    std::uint64_t hit_tick = 0;
+    bool flees = false; // follows from hit_tick; set again before each brain step
+};
+
+enum class CreatureThreatStage : std::uint8_t {
+    Warn = 0,   // stands and faces the player
+    Close = 1,  // runs at the player
+    WindUp = 2, // stands, the direction of the strike is fixed
+    Recover = 3,
+    Leave = 4, // walks off, then ignores players until `until`
+};
+inline constexpr std::uint8_t kCreatureThreatStageCount = 5;
+
+// Only on a hunting animal that deals with a player, or recently did (world/HunterAttacks.h).
+struct CreatureThreatComponent {
+    CreatureThreatStage stage = CreatureThreatStage::Warn;
+    std::uint64_t since = 0;     // tick in which the stage began
+    std::uint64_t until = 0;     // end of Recover and of Leave
+    std::uint64_t seen_tick = 0; // last tick it was simulated, so a gap ends the attack
+    std::uint64_t target = 0;
+    std::uint32_t target_generation = 0;
+    std::int32_t aim_x_mm = 0; // WindUp: towards the player. Leave: the way it walks.
+    std::int32_t aim_z_mm = 0;
+    std::uint64_t chase_tick = 0; // when it first closed in, 0 before that
+    std::int32_t start_x_mm = 0;  // where it stood then
+    std::int32_t start_z_mm = 0;
+    std::uint64_t mark_tick = 0; // when it last got nearer to the player by a real step
+    std::int32_t mark_x_mm = 0;
+    std::int32_t mark_z_mm = 0;
+    std::uint64_t strike_tick = 0; // the last strike, 0: none yet
+
+    // Not saved. World::HunterAttacks sets them again before each brain step.
+    bool steers = false;
+    float go_x = 0.0f; // unit heading, or zero to stand still
+    float go_z = 0.0f;
+};
+
 // Stable 16-bit creature SPECIES id derived from a species name string (FNV-1a folded
 // to 16 bits) — the same scheme foliage uses (foliage::SpeciesId16), kept here as a
 // dependency-light free function so the spawn sites and the species registry agree on the key.
@@ -122,6 +197,8 @@ struct CreatureComponent {
 // back into the TransformComponent. avatar_index is the slot in PhysicsSystem's avatar pool.
 struct CreaturePhysicsComponent {
     std::size_t avatar_index = 0;
+    int radius_mm = 400;
+    int height_mm = 2600;
 };
 
 // Creature evolution: CREATURE EVOLUTION: the heritable genome carried by a creature plus the
@@ -164,6 +241,8 @@ struct CreatureGenomeComponent {
     // Ticks the creature has spent adjacent to a ready opposite-sex mate. When it reaches the
     // courtship duration a single offspring is born. Resets to 0 when no mate is in reach.
     std::uint32_t courting_ticks = 0;
+    // Local handle only. The snapshot archive translates this to a persistent identity.
+    entt::entity parent = entt::null;
 };
 
 } // namespace Luminumbra::Components

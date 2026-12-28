@@ -39,7 +39,7 @@ param(
     # Pin covers the historical all-off simulation configuration and revision-6 terrain.
     [string]$BaselineHash = 'a66ab4d049ba9228',          # DEBUG canonical (the gate tree;  derived-state reclassification 2026-07-05)
     # Pin covers the historical all-off simulation configuration and revision-6 terrain.
-    [string]$ReleaseBaselineHash = '045f7c2f0645bcce',   # RELEASE canonical (distinct, also deterministic; authoritative-state change)
+    [string]$ReleaseBaselineHash = 'a8b294d5135ce3f4',   # RELEASE canonical (distinct, also deterministic; authoritative-state change)
     # Quick mode: workers {1,2}, debug only, skip the replay + moving axes (fast pre-commit check).
     [switch]$Quick,
     # The --smoke-moving streaming-arrival oracle is a DEFAULT first-class axis:

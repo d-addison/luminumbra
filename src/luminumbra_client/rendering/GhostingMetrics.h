@@ -27,4 +27,9 @@ struct GhostingMetrics {
 std::optional<GhostingMetrics> MeasureGhosting(const Reference& truth,
                                                const LumaSequence& resolved);
 
+// The same measurement for each frame alone, so a limit that allows one artifact frame after a
+// reset can be checked where the capture is taken.
+std::optional<std::array<GhostingMetrics, kFrameCount>>
+MeasureGhostingFrames(const Reference& truth, const LumaSequence& resolved);
+
 } // namespace Luminumbra::Rendering::Motion

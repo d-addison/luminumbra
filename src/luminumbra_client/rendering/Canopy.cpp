@@ -2,6 +2,7 @@
 
 #include "ImpostorCoverage.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 
 #include <nlohmann/json.hpp>
 
@@ -150,8 +151,9 @@ Canopy Canopy::Compile(std::string_view document,
                 continue;
             const auto stem = Id(stemOf.at(roles[j]));
             const auto path = directory / (stem + "_" + std::to_string(i) + ".lmesh");
-            auto payload = MeshLoader::Read(path.string());
-            Require(payload != nullptr, "missing " + path.filename().string());
+            auto payload = MeshLoader::Read(path);
+            Require(payload != nullptr,
+                    "missing " + Filesystem::GenericUtf8PathString(path.filename()));
             // Ignore mutable header bounds. The pinned sphere is checked
             // against every referenced vertex and shared by all roles.
             payload->boundingSphere = glm::vec4(tree.center, tree.radius);
@@ -170,6 +172,9 @@ Canopy Canopy::Compile(std::string_view document,
             append(mesh.indices);
             if (!mesh.wind.empty())
                 append(mesh.wind);
+            if (!mesh.growthOrder.empty()) {
+                append(mesh.growthOrder);
+            }
         }
         Require(levels.at(i).at("mesh_sha256") == Sha256(bytes),
                 "mesh digest LOD" + std::to_string(i));
@@ -258,6 +263,10 @@ void Canopy::CheckLevels() const {
             Require(mesh.wind.empty() == meshes.front()[role].wind.empty() &&
                         (mesh.wind.empty() || mesh.wind.size() == mesh.vertices.size()),
                     "inconsistent wind stream" + label);
+            const bool growth = !mesh.growthOrder.empty();
+            Require(growth == !meshes.front()[role].growthOrder.empty() &&
+                        (!growth || mesh.growthOrder.size() == mesh.wind.size()),
+                    "inconsistent growth stream" + label);
             Require(!mesh.indices.empty() && mesh.indices.size() % 3 == 0,
                     "partial triangle" + label);
             count += mesh.indices.size() / 3;

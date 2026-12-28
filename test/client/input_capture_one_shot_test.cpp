@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -229,6 +230,54 @@ TEST_F(InputCaptureOneShotTest, UncapturedActionStaysQueuedUntilTheNextUpdate) {
     }
 }
 
+TEST_F(InputCaptureOneShotTest, ReboundSeedDropNeedsANewReleaseAfterConsoleOrFocusChanges) {
+    constexpr auto drop = InputAction::FarmDropSeed;
+    ASSERT_EQ(player_->key(drop), GLFW_KEY_B);
+    EXPECT_EQ(player_->key(InputAction::Guard), GLFW_KEY_0);
+    config_.user().keybinds["FarmDropSeed"] = GLFW_KEY_9;
+    player_->ApplyKeyBindings(config_);
+    const int key = player_->key(drop);
+    ASSERT_EQ(key, GLFW_KEY_9);
+    const auto sample = [&](int action) {
+        Key(key, action);
+        EndOfBatch();
+        return player_->Commands().TakeSeedDrops() == 1;
+    };
+    for (const bool console : {true, false}) {
+        EXPECT_FALSE(sample(GLFW_RELEASE));
+        if (console) {
+            console_.SetOpen(true);
+            RefreshInputOwnership(window_);
+            ASSERT_FALSE(router_.GameplayAllowed());
+            console_.SetOpen(false);
+        } else {
+            window_focus_callback(window_, GLFW_FALSE);
+            ASSERT_FALSE(router_.GameplayAllowed());
+            window_focus_callback(window_, GLFW_TRUE);
+        }
+        EndOfBatch();
+        ASSERT_TRUE(router_.GameplayAllowed());
+        EXPECT_FALSE(sample(GLFW_PRESS));
+        EXPECT_FALSE(sample(GLFW_REPEAT));
+        EXPECT_FALSE(sample(GLFW_RELEASE));
+        EXPECT_TRUE(sample(GLFW_PRESS));
+        EXPECT_FALSE(sample(GLFW_REPEAT));
+        ExpectNeutralCommand();
+    }
+}
+
+TEST_F(InputCaptureOneShotTest, SeedDropRejectsConflictingSavedKey) {
+    config_.user().keybinds["FarmDropSeed"] = player_->key(InputAction::Jump);
+    player_->ApplyKeyBindings(config_);
+    const auto key = player_->key(InputAction::Jump);
+    Key(key, GLFW_RELEASE);
+    Key(key, GLFW_PRESS);
+    Key(key, GLFW_RELEASE);
+    EndOfBatch();
+    EXPECT_EQ(player_->Commands().TakeSeedDrops(), 0u);
+    EXPECT_FALSE(NextCommand().edges.empty());
+}
+
 TEST_F(InputCaptureOneShotTest, JumpPressedBeforeConsoleOpensInSameBatchNeverFires) {
     PressOpenReleaseClose(InputAction::Jump);
 }
@@ -293,6 +342,26 @@ TEST_F(InputCaptureOneShotTest, BackDoesNotDismissPauseUnderAnotherRegisteredMen
     EXPECT_EQ(router_.Contexts().Focused(), pause);
 }
 
+TEST(UiNavigationKeys, TheLeftBumperHoldsAnItemAndNoTwoButtonsMeanTheSame) {
+    using Luminumbra::Client::Input::GamepadButton;
+    EXPECT_EQ(UiNavigationKey(GamepadButton::LeftBumper, true), GLFW_KEY_H);
+    EXPECT_EQ(UiNavigationKey(GamepadButton::LeftBumper, false), GLFW_KEY_UNKNOWN);
+    EXPECT_EQ(UiNavigationKey(GamepadButton::RightBumper, true), GLFW_KEY_TAB);
+    EXPECT_EQ(UiNavigationKey(GamepadButton::DpadUp, true), GLFW_KEY_UP);
+    EXPECT_EQ(UiNavigationKey(GamepadButton::DpadDown, true), GLFW_KEY_DOWN);
+    EXPECT_EQ(UiNavigationKey(GamepadButton::DpadLeft, true), GLFW_KEY_LEFT);
+    EXPECT_EQ(UiNavigationKey(GamepadButton::DpadRight, true), GLFW_KEY_RIGHT);
+    std::vector<int> keys;
+    for (int button = 0; button < static_cast<int>(GamepadButton::Count); ++button) {
+        const int key = UiNavigationKey(static_cast<GamepadButton>(button), true);
+        if (key == GLFW_KEY_UNKNOWN)
+            continue;
+        EXPECT_EQ(std::count(keys.begin(), keys.end(), key), 0) << key;
+        keys.push_back(key);
+    }
+    EXPECT_EQ(keys.size(), 9u);
+}
+
 TEST_F(InputCaptureOneShotTest, FreeCameraGamepadChordAndBackNeverReachThePlayer) {
     using namespace Luminumbra::Client::Input;
     struct Pad final : IGamepadBackend {
@@ -307,7 +376,9 @@ TEST_F(InputCaptureOneShotTest, FreeCameraGamepadChordAndBackNeverReachThePlayer
     backend.state.connected = true;
     backend.state.device_id = 1;
     GamepadInput pad(backend);
-    pad.Bindings().Bind(InputAction::Screenshot, GamepadButton::A, GamepadButton::LeftBumper);
+    auto layout = pad.Bindings();
+    layout.Bind(InputAction::Screenshot, GamepadButton::A, GamepadButton::LeftBumper);
+    pad.SetBindings(layout);
     const auto poll = [&] {
         const auto frame = pad.Poll(MakeGamepadGate(router_));
         EXPECT_TRUE(frame.pressed.none());
@@ -366,9 +437,12 @@ TEST_F(InputCaptureOneShotTest, FreeCameraTakesTheViewWithoutMovingOrTurningTheP
         Key(key, GLFW_RELEASE);
     };
     config_.user().mouse_sensitivity = 0.5f;
+    config_.user().keybinds["NoclipUp"] = GLFW_KEY_F12;
     config_.user().keybinds["Screenshot"] = player_->key(InputAction::Jump);
     player_->ApplyKeyBindings(config_);
-    router_.Contexts().SetSettings({.invert_y = true});
+    ASSERT_EQ(player_->key(InputAction::Screenshot), player_->key(InputAction::Jump));
+    ASSERT_NE(player_->key(InputAction::Screenshot), player_->key(InputAction::NoclipUp));
+    config_.user().invert_look = true;
     RefreshInputSettings(window_);
     content_scale_callback(window_, 2.0f, 1.5f);
     EXPECT_FLOAT_EQ(router_.Contexts().Settings().dpi_x, 2.0f);

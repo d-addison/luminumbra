@@ -262,7 +262,7 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
         foliage->set_fade_distances(28.0f, 58.0f);
         foliage->set_wind(glm::vec2(3.0f, 1.5f));
     }
-    FoliageScatterContext foliage_ctx{world_system};
+    FoliageScatterContext foliage_ctx{world_system, true};
     std::vector<FoliagePass::ChunkScatter> chunk_scatter;
 
     // --- rain emitter -----------------------------------------------------

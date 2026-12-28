@@ -362,3 +362,149 @@ Retained evidence:
 - None qualified for this catalog row.
 
 Next action: Map window.rml to actual consumers, capture rename/delete/overwrite/cancel dialogs and focus restoration instead of inventing a standalone screen. Native acceptance not produced for v0.3.0 is deferred to v0.3.1.
+
+## U11
+
+**Edit display**
+
+Make each display element's place, size, opacity and hidden state clear while it is being arranged.
+
+Origin: added. Parents: U04. Priority: P1. Execution: **not_captured**. Approval: **pending**.
+
+Fixture: The element list and boxes with default, moved, resized, faded and hidden elements, a warning that cannot be hidden, and each reset; mouse, keyboard and controller focus at supported scale profiles.
+
+Source links:
+
+- [data/ui/hud_layout.rml](https://github.com/d-addison/luminumbra/blob/6991552fc63eead2748a97b33e1293cf1cf7f321/data/ui/hud_layout.rml)
+- [test/ui/ui_smoke_test.cpp](https://github.com/d-addison/luminumbra/blob/6991552fc63eead2748a97b33e1293cf1cf7f321/test/ui/ui_smoke_test.cpp)
+- [test/ui/ui_page_load_test.cpp](https://github.com/d-addison/luminumbra/blob/6991552fc63eead2748a97b33e1293cf1cf7f321/test/ui/ui_page_load_test.cpp)
+
+Required variants:
+
+- default-layout
+- arranged-layout
+- hidden-element
+- locked-warning
+- reset
+- focus
+- supported-scales
+
+Automated temporal evidence: **required**.
+
+Implementation dependencies:
+
+- S1: Immutable scenario packets, capture validation and explicit approval records.
+- S5: Actual UI states and disposable public save fixtures.
+
+Capture: **missing**. No reviewed command retains the required images. The page tests load the document and do not fill this gap.
+
+Acceptance checks:
+
+- Make each display element's place, size, opacity and hidden state clear while it is being arranged.
+- The element list and boxes with default, moved, resized, faded and hidden elements, a warning that cannot be hidden, and each reset; mouse, keyboard and controller focus at supported scale profiles.
+- Meet the shared packet contract for every required variant and parent mapping.
+
+Source reconciliation at `6991552fc63eead2748a97b33e1293cf1cf7f321`: The page ships and is opened from Settings. It has load and interaction tests, no retained screenshots and no acceptance.
+
+Retained evidence:
+
+- None qualified for this catalog row.
+
+Next action: Capture the listed states natively at each supported scale and submit them for review.
+
+## U12
+
+**Play together**
+
+Make the worlds that can be joined, the connection progress and every refusal clear.
+
+Origin: added. Parents: U01. Priority: P2. Execution: **not_captured**. Approval: **pending**.
+
+Fixture: Empty and filled world lists, joining progress, refusal notices and hosting choices; focus at supported scale profiles. The page is reached only with its environment switch set.
+
+Source links:
+
+- [data/ui/play_together.rml](https://github.com/d-addison/luminumbra/blob/6991552fc63eead2748a97b33e1293cf1cf7f321/data/ui/play_together.rml)
+- [test/ui/ui_smoke_test.cpp](https://github.com/d-addison/luminumbra/blob/6991552fc63eead2748a97b33e1293cf1cf7f321/test/ui/ui_smoke_test.cpp)
+- [test/ui/ui_page_load_test.cpp](https://github.com/d-addison/luminumbra/blob/6991552fc63eead2748a97b33e1293cf1cf7f321/test/ui/ui_page_load_test.cpp)
+
+Required variants:
+
+- empty-list
+- filled-list
+- joining-progress
+- refusal-notice
+- focus
+- supported-scales
+
+Automated temporal evidence: **required**.
+
+Implementation dependencies:
+
+- S1: Immutable scenario packets, capture validation and explicit approval records.
+- S5: Actual UI states and disposable public save fixtures.
+
+Capture: **missing**. No reviewed command retains the required images. The page tests load the document and do not fill this gap.
+
+Acceptance checks:
+
+- Make the worlds that can be joined, the connection progress and every refusal clear.
+- Empty and filled world lists, joining progress, refusal notices and hosting choices; focus at supported scale profiles. The page is reached only with its environment switch set.
+- Meet the shared packet contract for every required variant and parent mapping.
+
+Source reconciliation at `6991552fc63eead2748a97b33e1293cf1cf7f321`: The page ships but is off by default: its main menu button stays hidden unless the environment switch is set. It has load tests, no retained screenshots and no acceptance.
+
+Retained evidence:
+
+- None qualified for this catalog row.
+
+Next action: Keep the page off by default until it is accepted. Capture the listed states natively with the switch set and submit them for review.
+
+## U13
+
+**Container**
+
+Make what is in a chest, what the hand holds and why something cannot be taken or stored clear.
+
+Origin: added. Parents: U01. Priority: P2. Execution: **not_captured**. Approval: **pending**.
+
+Fixture: An open chest with full and empty places, an empty and a full hand, the lid still opening and a refusal; focus at supported scale profiles.
+
+Source links:
+
+- [data/ui/container.rml](https://github.com/d-addison/luminumbra/blob/7be5661e7e5e7996acb9d962037760e879e3d259/data/ui/container.rml)
+- [test/ui/ui_smoke_test.cpp](https://github.com/d-addison/luminumbra/blob/7be5661e7e5e7996acb9d962037760e879e3d259/test/ui/ui_smoke_test.cpp)
+- [test/ui/ui_page_load_test.cpp](https://github.com/d-addison/luminumbra/blob/7be5661e7e5e7996acb9d962037760e879e3d259/test/ui/ui_page_load_test.cpp)
+
+Required variants:
+
+- filled-chest
+- empty-chest
+- empty-hand
+- full-hand
+- lid-opening
+- focus
+- supported-scales
+
+Automated temporal evidence: **required**.
+
+Implementation dependencies:
+
+- S1: Immutable scenario packets, capture validation and explicit approval records.
+- S5: Actual UI states and disposable public save fixtures.
+
+Capture: **missing**. No reviewed command retains the required images. The page tests load the document and do not fill this gap.
+
+Acceptance checks:
+
+- Make what is in a chest, what the hand holds and why something cannot be taken or stored clear.
+- An open chest with full and empty places, an empty and a full hand, the lid still opening and a refusal; focus at supported scale profiles.
+- Meet the shared packet contract for every required variant and parent mapping.
+
+Source reconciliation at `7be5661e7e5e7996acb9d962037760e879e3d259`: The page shows the chest and the pack as two grids of pictures. It has load tests, no retained screenshots and no acceptance.
+
+Retained evidence:
+
+- None qualified for this catalog row.
+
+Next action: Let the owner choose a layout from the sketches. Then capture the listed states natively and submit them for review.

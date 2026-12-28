@@ -80,14 +80,15 @@ LumaSequence Resolve(const Reference& frames, bool clamp_history) {
     return resolved;
 }
 
-std::optional<GhostingMetrics> MeasureGhosting(const Reference& truth,
-                                               const LumaSequence& resolved) {
-    GhostingMetrics result;
+std::optional<std::array<GhostingMetrics, kFrameCount>>
+MeasureGhostingFrames(const Reference& truth, const LumaSequence& resolved) {
+    std::array<GhostingMetrics, kFrameCount> frames{};
     for (std::size_t i = 0; i < truth.size(); ++i) {
         const auto& frame = truth[i];
         if (!ValidExtent(truth, i) || resolved[i].size() != frame.pixels.size()) {
             return std::nullopt;
         }
+        auto& result = frames[i];
         // At a cut there is no comparable prior image. Count all error against
         // the clean start. A trail cannot span a scanline or frame boundary.
         const bool continuous = i > 0 && !frame.reset;
@@ -108,6 +109,20 @@ std::optional<GhostingMetrics> MeasureGhosting(const Reference& truth,
                 result.trail_px = std::max({result.trail_px, column, horizontal});
             }
         }
+    }
+    return frames;
+}
+
+std::optional<GhostingMetrics> MeasureGhosting(const Reference& truth,
+                                               const LumaSequence& resolved) {
+    const auto frames = MeasureGhostingFrames(truth, resolved);
+    if (!frames) {
+        return std::nullopt;
+    }
+    GhostingMetrics result;
+    for (const auto& frame : *frames) {
+        result.max_error = std::max(result.max_error, frame.max_error);
+        result.trail_px = std::max(result.trail_px, frame.trail_px);
     }
     return result;
 }

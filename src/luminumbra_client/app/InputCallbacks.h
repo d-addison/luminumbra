@@ -10,6 +10,8 @@
 #include "core/GameState.h"
 #include "debug/DeveloperConsole.h"
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 
 struct GLFWwindow;
@@ -17,7 +19,10 @@ struct GLFWwindow;
 namespace Luminumbra::Client {
 namespace Input {
 class GamepadInput;
-}
+struct GamepadFrame;
+struct GamepadGate;
+enum class GamepadButton : std::uint8_t;
+} // namespace Input
 class BodyCapture;
 class LocalBodyHost;
 class RmlUiManager;
@@ -51,12 +56,31 @@ struct InputCallbackBindings {
     // The local player's input host, null outside a world. While selected, the standalone
     // sink above does not receive a second copy of an event.
     LocalBodyHost* localBody = nullptr;
+    // Query the current world and hand before resolving a shared pack press.
+    std::function<bool()> canPutAway;
 };
 
 void InstallInputCallbacks(GLFWwindow* window);
+// Game-side hooks for a change of input owner or controller.
+enum class WorldUseScope {
+    Primary,
+    All
+};
+void CancelWorldUse(HudState& hud, WorldUseScope scope);
+void ResetPadToolDisplay(HudState& hud);
+void ResetPlayerInput(InputCallbackBindings& bindings, Input::GamepadInput& pad);
 void RefreshInputOwnership(GLFWwindow* window);
 void RefreshInputSettings(GLFWwindow* window);
-void DispatchUiNavigation(GLFWwindow* window, const Input::GamepadInput& pad);
+// Poll the controller once and dispatch the screen-owned input from that same sample.
+Input::GamepadFrame PollGamepad(GLFWwindow* window,
+                                Input::GamepadInput& pad,
+                                const Input::GamepadGate& gate,
+                                double seconds);
+void DispatchUiNavigation(GLFWwindow* window, Input::GamepadInput& pad);
+void WirePauseMenu(GLFWwindow* window, RmlUiManager& ui, std::function<void()> quit);
+// The key a controller button stands for on a screen, or GLFW_KEY_UNKNOWN.
+// `items_page` adds what only the page of a chest or the pack knows.
+int UiNavigationKey(Input::GamepadButton button, bool items_page);
 void content_scale_callback(GLFWwindow* window, float xscale, float yscale);
 void char_callback(GLFWwindow* window, unsigned int codepoint);
 void mouse_button_callback(GLFWwindow* window, int button, int action, int mods);
@@ -73,10 +97,12 @@ void menu_scroll_callback(GLFWwindow* window, double xoffset, double yoffset);
 void GLFWErrorCallback(int error, const char* description);
 void SetGameState(GLFWwindow* window, GameStateManager& gameStateManager, GameState newState);
 void SetGamePaused(GLFWwindow* window, bool paused);
+// Shows the screen of a container, or the game again for 0. The world does not stop.
+void SetContainerOpen(GLFWwindow* window, std::uint32_t container);
 // Enters the free camera from the current view, or leaves it and restores that view.
 // Entering is refused outside a world and while paused.
 void SetFreeCamera(GLFWwindow* window, bool active);
-// Flies the free camera from the held movement keys and puts its pose on the camera.
+// Flies the free camera from movement keys, sticks and the camera's controller bindings.
 // Call once per frame after the player and world updates. No effect while inactive.
 void UpdateFreeCamera(GLFWwindow* window, float seconds);
 

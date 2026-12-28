@@ -79,6 +79,9 @@ struct LightAndEffectLimits {
     std::array<bool, kKinds> disabled{};
     // Host-reserved downstream cost in addition to the queue record itself.
     std::array<std::size_t, kKinds> extra_bytes{};
+    // Shadow casters of the host itself, which submits as mod zero. They use none of the
+    // budgets above. At zero the host's casters count like those of any mod.
+    std::size_t host_shadow_casters = 0;
 };
 
 // Single producer thread. Give the script adapter only its bound callback.
@@ -111,6 +114,7 @@ public:
 
     void reset_frame() noexcept {
         m_frame = {};
+        m_host_shadow_casters = 0;
         m_rejected = 0;
         m_counts.fill(0);
     }
@@ -212,8 +216,15 @@ private:
         if (const auto reason = validate(request); reason != Reason::None) {
             return reject(reason);
         }
+        const bool host_caster =
+            mod_id == 0 && request.casts_shadow && m_limits.host_shadow_casters > 0;
+        if (host_caster && m_host_shadow_casters >= m_limits.host_shadow_casters) {
+            return reject(Reason::FrameShadows);
+        }
+        auto charged = request;
+        charged.casts_shadow = request.casts_shadow && !host_caster;
         const auto extra = m_limits.extra_bytes.at(static_cast<std::size_t>(request.kind));
-        if (const auto reason = check_budget(m_limits.frame, m_frame, request, extra, true);
+        if (const auto reason = check_budget(m_limits.frame, m_frame, charged, extra, true);
             reason != Reason::None) {
             return reject(reason);
         }
@@ -224,19 +235,24 @@ private:
                 mod.add(entry);
             }
         }
-        if (const auto reason = check_budget(m_limits.per_mod, mod, request, extra, false);
+        if (const auto reason = check_budget(m_limits.per_mod, mod, charged, extra, false);
             reason != Reason::None) {
             return reject(reason);
         }
         auto& entry = m_entries.at(m_frame.count);
-        entry = {mod_id, request, sizeof(AcceptedLightAndEffect) + extra};
+        entry = {mod_id, charged, sizeof(AcceptedLightAndEffect) + extra};
         m_frame.add(entry);
+        if (host_caster) {
+            entry.request.casts_shadow = true;
+            ++m_host_shadow_casters;
+        }
         return Reason::None;
     }
 
     LightAndEffectLimits m_limits;
     std::array<AcceptedLightAndEffect, kCapacity> m_entries{};
     Usage m_frame{};
+    std::size_t m_host_shadow_casters = 0;
     std::uint64_t m_rejected = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(Reason::Count)> m_counts{};
 };

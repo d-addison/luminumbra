@@ -1,4 +1,5 @@
 #pragma once
+#include "ThunderPropagation.h"
 #include "glm/glm.hpp"
 #include "luminumbra_common/components/audio/AudioTypes.h"
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -18,10 +20,16 @@ namespace Luminumbra::Systems {
 struct StrikeEvent;
 }
 
+namespace Luminumbra::Materials {
+class PhysicalMaterialRegistry;
+}
 namespace Luminumbra::Client {
 
 namespace App {
 struct PartSound;
+}
+namespace Audio {
+class SoundMixer;
 }
 
 // Pure presentation gain: stronger is louder; each additional 600 m attenuates
@@ -72,6 +80,36 @@ public:
     // Backend availability, independent of saved volume levels. This does not
     // assert that a particular sound is audible or that an output device works.
     virtual bool IsPlaybackEnabled() const = 0;
+    // Why nothing can be heard right now, for the settings screen. Empty while an
+    // output device is playing. Changes as devices come and go.
+    virtual std::string OutputUnavailableReason() const {
+        return IsPlaybackEnabled() ? "" : "Audio playback disabled or unavailable";
+    }
+
+    // The data-driven sound engine (docs/audio-sound-engine.md), or null when
+    // playback is off. Valid until Shutdown; control thread only.
+    virtual Audio::SoundMixer* Sounds() {
+        return nullptr;
+    }
+    // The surfaces that name footsteps, impacts and scrapes; null if unavailable.
+    virtual const Materials::PhysicalMaterialRegistry* PhysicalMaterials() const {
+        return nullptr;
+    }
+    // A name in luminumbra_common/core/MixPresets.h; false for any other name.
+    virtual bool SetSoundPreset(const std::string&) {
+        return false;
+    }
+    virtual void SetHeadphones(bool) {}
+    // Pitch change of moving sounds and a moving listener; off until asked for.
+    virtual void SetDoppler(bool) {}
+    // "automatic" follows the output device; "speakers" and "headphones" are fixed.
+    virtual bool SetListening(const std::string&) {
+        return false;
+    }
+    // False while headphone output would sound the same as loudspeakers.
+    virtual bool HasHeadphoneMode() const {
+        return false;
+    }
 
     virtual void PlayPropVoices(std::span<const PropVoice>) {}
     virtual void ClearPropVoices() {}
@@ -107,6 +145,14 @@ public:
     // Return true when the backend takes ownership of the delayed strike.
     virtual bool ScheduleThunder(const Systems::StrikeEvent&, float, const glm::vec3&, double) {
         return false;
+    }
+    // How a strike reaches the listener: delay, absorption and bounded reflections, from the
+    // acoustic world and its material table. Empty when the backend has neither; the caller then
+    // uses ComputeStrikeThunder without a world, which is distance alone. Every way of playing
+    // thunder, recorded or generated, plays the arrivals of this one cue.
+    [[nodiscard]] virtual std::optional<Audio::ThunderCue> PlanThunder(
+        const Systems::StrikeEvent&, float /*ground_y*/, const glm::vec3& /*listener*/) const {
+        return std::nullopt;
     }
 
     // NEW

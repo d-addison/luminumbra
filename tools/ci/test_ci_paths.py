@@ -71,7 +71,7 @@ class PathGateTests(unittest.TestCase):
 
     def test_native_contract_suites_scheduled_once(self):
         roster = gate.NATIVE_CONTRACT_TESTS
-        self.assertEqual(len(roster), 17)
+        self.assertEqual(len(roster), 18)
         self.assertEqual(len(set(roster)), len(roster))
         self.assertTrue(all(re.fullmatch(r"tools/qualify/test_native_[a-z_]+\.py", name) for name in roster))
         # Every present suite is its own command, exactly once, on the one shared path.
@@ -1139,8 +1139,9 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                 for cpp, python in product(("true", "false", "", "unknown"), repeat=2):
                     for image in ("", "pulled"):
                         expected = cpp == "false" or python != "false"
-                        if job == "python-contracts" and step.startswith("Install") and image:
-                            expected = False
+                        if job == "python-contracts" and step.startswith("Install"):
+                            # The golden path check runs on every change and needs the packages.
+                            expected = not image
                         actual = expression.replace("needs.changes.outputs.needs_cpp", repr(cpp)).replace(
                             "needs.changes.outputs.needs_python", repr(python)).replace(
                             "env.CI_TOOLCHAIN_IMAGE", repr(image)).replace("||", "or").replace("&&", "and")
@@ -1184,10 +1185,23 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
         self.assertEqual(re.findall(r"^      - name: (.*)$", lane, re.MULTILINE), [
             "Reject draft pull requests", "Check out repository", "Select pinned Linux toolchain",
             "Install standalone Python test dependencies",
+            "Check golden path records",
             "Run standalone Python contracts (including CTest-registered suites)",
         ])
         self.assertEqual(lane.split("    steps:\n", 1)[1].split("      - name: Select pinned", 1)[0],
-                         jobs["linux"].split("    steps:\n", 1)[1].split("      - name: Record job start", 1)[0])
+                         jobs["linux"].split("    steps:\n", 1)[1].split(
+                             "      - name: Record job start", 1)[0] +
+                         "        with:\n          fetch-depth: 0\n")
+        self.assertIn("      - name: Check golden path records\n", lane)
+        # Replaying a hand-item record imports jsonschema, and the golden path check runs
+        # whatever the change touches, so its packages must not wait for the Python lane.
+        install = lane.split("      - name: Install standalone Python test dependencies\n", 1)[1]
+        self.assertTrue(install.startswith("        if: ${{ env.CI_TOOLCHAIN_IMAGE == '' }}\n"))
+        self.assertIn("CI_BASE_SHA: ${{ github.event.merge_group.base_sha || "
+                      "github.event.pull_request.base.sha || github.event.before }}", lane)
+        self.assertIn("git merge-base \"$CI_BASE_SHA\" HEAD", lane)
+        self.assertIn("git archive --format=tar", lane)
+        self.assertIn("runpy.run_module('tools.golden_path', run_name='__main__')", lane)
         self.assertIn("uses: ./tools/ci/packages", lane)
         self.assertIn("list: apt/python.txt", lane)
         self.assertCountEqual((ROOT / "tools/ci/packages/apt/python.txt").read_text(encoding="utf-8").split(),

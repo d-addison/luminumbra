@@ -66,6 +66,11 @@ inline constexpr std::int64_t kContactGapMm = 2;
 // of closest points, square roots and the segment search, so a computed
 // separation never exceeds the true one.
 inline constexpr std::int64_t kDistanceSlackMm = 6;
+// A resting body counts as obstructed by another shape only when its computed
+// separation is below this. A cast stops one contact gap short, and the computed
+// distance is lowered by the slack, so a body that came to rest against a shape
+// is never obstructed by it.
+inline constexpr std::int64_t kObstructedGapMm = -kDistanceSlackMm - kContactGapMm;
 // Conservative advancement steps per pair before the cast stops at the last
 // certified time with a hit.
 inline constexpr int kAdvanceIterations = 24;
@@ -233,6 +238,10 @@ enum class Obstruction : std::uint8_t {
     Body = 2,
 };
 
+// A kinematic obstacle has no rig or owner to carry a supported body across ticks.
+// This role is outside the range of compiled rig frames.
+inline constexpr std::uint16_t kObstacleRole = UINT16_MAX;
+
 // What a hit names. Comparison order: kind, geometry, body, role, shape.
 struct SweepTarget {
     CandidateKind kind = CandidateKind::Triangle;
@@ -320,6 +329,13 @@ struct SweepPose {
     std::int32_t yaw = 0;
     friend constexpr bool operator==(const SweepPose&, const SweepPose&) = default;
 };
+
+// Static world-space bounds for clearance, before converting a peer to local coordinates.
+[[nodiscard]] bool BodyBoundsOverlap(const SweepShapeSet& a,
+                                     const SweepPose& at,
+                                     const SweepShapeSet& b,
+                                     const SweepPose& other,
+                                     std::int64_t margin_mm);
 
 // A body's motion across one cast: from `start` by `delta_mm` and `delta_yaw`.
 // The cast spans the tick fractions [window_begin, window_end]; candidates are
@@ -425,6 +441,11 @@ struct PairResolution {
     // bounds for integration. A material recheck lists just blocking pairs.
     std::vector<std::pair<std::size_t, std::size_t>> neighbours;
     std::vector<PairContact> contacts; // ordered by (toi, first, second, hit order)
+    // When `fault` is set: the indices (in typed-key order) of the bodies the
+    // fault belongs to. A cast or candidate fault names its pair or its body; an
+    // exhausted pair budget names every body whose swept bounds overlap another's,
+    // listed without spending any budget. Empty when no body is to blame.
+    std::vector<std::size_t> faulted;
 };
 
 // Sorts bodies by typed key, tests every overlapping swept pair once (lower
@@ -435,6 +456,15 @@ struct PairResolution {
                                           WorkBudget& budget,
                                           PairResolution& out,
                                           bool material_contact = false);
+// The same, where `frozen[i] != 0` marks a body whose path is fixed for good (an
+// isolated one). A pair of two frozen bodies cannot be changed by either, so it
+// is neither tested nor counted. `frozen` is indexed like `bodies`; an empty
+// span freezes nobody, which is the overload above.
+[[nodiscard]] SweepFault ResolveBodyPairs(std::span<const SweepBody> bodies,
+                                          WorkBudget& budget,
+                                          PairResolution& out,
+                                          bool material_contact,
+                                          std::span<const std::uint8_t> frozen);
 
 [[nodiscard]] bool PairBefore(const PairContact& a, const PairContact& b);
 

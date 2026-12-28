@@ -40,22 +40,25 @@ NON_DRAW = {"depth_blit_to_lighting", "opaque_snapshot", "god_rays_opaque_snapsh
 
 # Fixed tags live on the actual command, draw state or direct renderer.
 FIXED = {
-    "rigid": "Submission Command DiagnosticTerrainDraw StaticBatch",
+    "rigid": "Submission Command DiagnosticTerrainDraw StaticBatch TerrainDraw",
     "skinned": "SkinnedDraw SkinnedCasterDraw",
     "foliage": "ImpostorDraw FoliageDraw PlantDraw",
     "water": "WaterDraw WaterDrawItem WaterMotionDraw WaterfallDraw CausticsDraw",
     "particles": "ParticleDraw",
     "transparent": ("GlassAccum GlassResolve GlassPaneItem StaticGlass RuntimeGlassBatch "
-                    "Overlay ShadowDraw"),
+                    "Overlay ShadowDraw LocalShadowDraw"),
     "sky": "Dome Composite",
-    "other": ("AtlasBake DecalDraw DecalBoxDraw Presentation ClearColor Deferred Resolve UiDraw "
-              "DebugViewPass FogReadback WorldLoadingVisualizer LoadingDraw ImGuiBackend"),
+    "other": ("AtlasBake DecalDraw DecalBoxes Presentation ClearColor Deferred Resolve UiDraw "
+              "DebugViewPass FogReadback WorldLoadingVisualizer LoadingDraw LineDraw "
+              "ImGuiBackend"),
 }
 
 # In source order, including repeat submissions. The second column names the
 # tagged command or the DrawState alternative selected by a shared encoder.
 PRODUCERS = {
-    "RenderPipeline.cpp": [("draw_shadow_casters", "CasterDraw"), ("submit", "Submission")],
+    "RenderPipeline.cpp": [("draw_shadow_casters", "CasterDraw"), ("submit", "Submission"),
+                           ("draw_creature_casters", "SkinnedCasterDraw"),
+                           ("draw_shadow_casters", "CasterDraw"), ("draw_held_casters", "CasterDraw")],
     "FarLodSystem.cpp": [("draw", "FarRegionDraw"), ("draw", "FarRegionDraw")],
     "FarVolumeGpuBackend.cpp": [("DrawOwnedPooledTile", "FarWorldDrawCommand"),
                                 ("DrawPooledTile", "FarWorldDrawCommand"),
@@ -65,9 +68,10 @@ PRODUCERS = {
     "ImpostorBake.cpp": [("bake_atlas", "AtlasBake")],
     "WorldLoadingVisualizer.cpp": [("draw", "LoadingDraw")],
     "passes/AerialPass.cpp": [("draw_fullscreen", "Blend")],
-    "passes/DecalBoxPass.cpp": [("draw", "DecalBoxDraw")],
+    "passes/DecalBoxPass.cpp": [("draw_decal_boxes", "DecalBoxes")],
     "passes/FoliagePass.cpp": [("draw_foliage", "FoliageDraw")],
     "passes/GBufferPass.cpp": [("draw_casters", "CasterDraw"),
+                               ("draw_casters", "CasterDraw"),
                                ("DrawCasters", "StaticCasterBatch"), ("draw_gbuffer", "FarRegionDraw"),
                                ("draw_casters", "CasterDraw"),
                                ("draw_instances", "InstanceDraw"), ("draw_impostors", "ImpostorDraw"),
@@ -81,9 +85,12 @@ PRODUCERS = {
     "passes/ParticlePass.cpp": [("draw_particles", "ParticleDraw")],
     "passes/PlantProcgenPass.cpp": [("draw_scene", "PlantDraw")],
     "passes/PostPass.h": [("draw_fullscreen", "Presentation")],
+    "passes/LocalShadowPass.cpp": [("draw_local_shadow", "LocalShadowDraw")],
     "passes/ShadowPass.cpp": [("draw_shadow_casters", "SkinnedCasterDraw"),
                               ("draw_creature_casters", "SkinnedCasterDraw"),
                               ("draw_held_casters", "CasterDraw"),
+                              ("draw_shadow", "ShadowDraw"),
+                              ("draw_bush_casters", "CasterDraw"),
                               ("draw_shadow", "ShadowDraw"), ("draw_shadow", "ShadowDraw")],
     "passes/SkyboxPass.cpp": [("draw", "Dome"), ("draw_fullscreen", "Overlay"),
                               ("draw_fullscreen", "Composite")],
@@ -93,8 +100,22 @@ PRODUCERS = {
     "passes/TaauPass.cpp": [("draw_fullscreen", "Resolve")],
     "passes/WaterPass.cpp": [("draw_water", "WaterDraw")],
     "passes/WaterfallPass.cpp": [("draw_waterfalls", "WaterfallDraw")],
+    "rhi/diligent/FarDraw.cpp": [("draw_far_tiles", "FarWorldDrawCommand")],
+    "rhi/diligent/FullscreenDevice.cpp": [("DrawIndirect", "SceneDraw"),
+                                          ("DrawIndexedIndirect", "InstanceDraw SceneDraw"),
+                                          ("DrawIndexed", "WaterDraw"), ("Draw", "Draw")],
     "rhi/diligent/InstanceDraw.h": [("DrawIndexedIndirect", "InstanceDraw")],
+    "rhi/diligent/TerrainOcclusion.cpp": [("draw_culled_terrain", "TerrainDraw")] * 2,
+    # Shows the finished picture. Its history was settled by the draws before it.
+    "rhi/diligent/Window.cpp": [("Draw", "Draw")],
+    "rhi/gl/FarDraw.cpp": [("draw_region", "FarRegionDraw")],
+    # Draws the fog of a frame again for a capture. Class other, like FogReadback on OpenGL.
+    "rhi/gl/CoverageCapture.cpp": [("draw_fullscreen", "Presentation")],
+    "rhi/gl/DebugView.cpp": [("draw_fullscreen", "Presentation")],
+    "rhi/gl/TerrainPool.cpp": [("draw_terrain", "TerrainDraw")],
     "rhi/gl/Ui.cpp": [("draw_ui", "UiDraw")],
+    "rhi/gl/LoadingDraw.cpp": [("draw_lines", "LoadingDraw")],
+    "rhi/gl/ImGuiOverlay.cpp": [("draw_ui", "UiDraw")],
 }
 
 # A shared GL helper can submit several kinds of command. Keep all owners here.
@@ -102,7 +123,7 @@ SUBMISSIONS = {
     "rhi/gl/CoverageCapture.cpp": [("glDrawArrays", "FogReadback")],
     "rhi/gl/DebugView.cpp": [("glDrawArrays", "DebugViewPass")] * 2,
     "rhi/gl/AtlasBake.cpp": [("glDrawElements", "AtlasBake")],
-    "rhi/gl/DecalBoxDraw.cpp": [("glDrawArraysInstanced", "DecalBoxDraw")],
+    "rhi/gl/DecalBoxDraw.cpp": [("glDrawArraysInstanced", "DecalBoxes")],
     "rhi/gl/FarDraw.cpp": [
         ("glMultiDrawElementsIndirect", "FarWorldDrawCommand"),
         ("glDrawElementsInstancedBaseVertexBaseInstance", "FarWorldDrawCommand"),
@@ -223,8 +244,13 @@ class DrawHistoryInventory(unittest.TestCase):
                                     self.sources["FarLodSystem.cpp"]), ["Rigid", "Water"])
         self.assertIn("HistoryClass history_class(const StaticDraw& draw)",
                       self.sources["rhi/gl/StaticDraw.cpp"])
-        owners = tags.keys() | {"Draw", "InstanceDraw", "CasterDraw", "StaticCasterBatch", "FarWorldDrawCommand",
-                               "SceneDraw", "FarRegionDraw", "StaticDraw"}
+        owners = tags.keys() | {"Draw", "InstanceDraw", "CasterDraw", "StaticCasterBatch",
+                               "FarWorldDrawCommand",
+                               "SceneDraw", "FarRegionDraw", "StaticDraw",
+                               # Owns the OpenGL storage; its commands are tagged DecalBoxes.
+                               "DecalBoxDraw",
+                               # A region's buffers. FarRegionDraw tags the draw that uses them.
+                               "RegionMesh"}
         for file, code in self.sources.items():
             if file.startswith("rhi/") and file.endswith(".h"):
                 for name in re.findall(r"\b(?:class|struct)\s+(\w*Draw)\s*\{", code):
@@ -236,7 +262,8 @@ class DrawHistoryInventory(unittest.TestCase):
         # Include future encoder methods even if their names do not start with draw.
         encoder = device.split("class CommandEncoder {", 1)[1].split("};", 1)[0]
         methods = re.findall(r"\[\[nodiscard\]\]\s+(?:virtual\s+)?\w+\s+(\w+)\s*\(", encoder)
-        non_draw = {"dispatch", "present", "copy_depth", "copy_color", "begin_gbuffer", "bind_gbuffer"}
+        non_draw = {"dispatch", "present", "copy_depth", "copy_color", "begin_gbuffer",
+                    "bind_gbuffer", "clear_ui", "copy_ui"}
         commands = dict(re.findall(r"\b(\w+)\s*\(const (\w+)&", encoder))
         self.assertIn("draw", methods)
         for method in set(methods) - non_draw:

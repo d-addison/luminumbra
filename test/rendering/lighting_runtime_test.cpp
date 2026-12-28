@@ -153,6 +153,53 @@ TEST(LightingRuntime, LookIsTheBaseLayerUnderSettings) {
     EXPECT_TRUE(values.has_display_look());
 }
 
+TEST(LightingRuntime, LocalShadowsFollowTheTierPlan) {
+    auto state = kShipped;
+    state.local_shadows = true;
+    const auto high = Resolve({}, state);
+    EXPECT_TRUE(high.values.local_shadows);
+    EXPECT_TRUE(high.report.local_shadows.applied);
+    // The tier as a whole still needs reflections that this renderer does not draw.
+    EXPECT_EQ(high.report.tier.effective, Tier::Low);
+
+    const auto low = Resolve({}, state, Tier::Low);
+    EXPECT_FALSE(low.values.local_shadows);
+    EXPECT_FALSE(low.report.local_shadows.effective);
+    EXPECT_FALSE(Resolve({.local_shadows = false}, state).values.local_shadows);
+    EXPECT_FALSE(Resolve({.local_shadows = true}, state, Tier::Low).values.local_shadows);
+
+    // Too little memory for the tier: refused with the reason of the plan.
+    const auto poor = ResolveRuntimeLighting(CapabilitySets()[3], {}, {}, {}, state);
+    EXPECT_FALSE(poor.values.local_shadows);
+    EXPECT_FALSE(poor.report.local_shadows.refusal_reason.empty());
+
+    const auto missing = Resolve({});
+    EXPECT_FALSE(missing.values.local_shadows);
+    EXPECT_EQ(missing.report.local_shadows.refusal_code, Code::RendererFeatureMissing);
+}
+
+TEST(LightingRuntime, OnlyTheHostsLightsMayCastShadows) {
+    LightAndEffectSubmissionQueue queue(RendererSubmissionLimits());
+    const auto submit = queue.for_mod(0);
+    LightAndEffectRequest fire{.source_id = 1, .radius_m = 6.0f, .casts_shadow = true};
+    for (fire.source_id = 1; fire.source_id <= 8; ++fire.source_id)
+        ASSERT_EQ(submit(fire), RejectionReason::None) << fire.source_id;
+    EXPECT_EQ(submit(fire), RejectionReason::FrameShadows);
+    EXPECT_EQ(queue.for_mod(3)(fire), RejectionReason::FrameShadows);
+    fire.casts_shadow = false;
+    EXPECT_EQ(submit(fire), RejectionReason::None);
+
+    std::vector<PointLightCandidate> candidates;
+    AppendSubmittedLights(queue.accepted(), glm::vec3(0.0f), candidates);
+    ASSERT_EQ(candidates.size(), 9u);
+    EXPECT_TRUE(candidates[0].light.casts_shadow);
+    EXPECT_EQ(candidates[1].light.source_id, 2u);
+    EXPECT_FALSE(candidates[8].light.casts_shadow);
+    queue.reset_frame();
+    fire.casts_shadow = true;
+    EXPECT_EQ(submit(fire), RejectionReason::None);
+}
+
 TEST(LightingRuntime, SubmissionsAreDrawnOrRefused) {
     LightAndEffectSubmissionQueue queue(RendererSubmissionLimits());
     const auto submit = queue.for_mod(3);

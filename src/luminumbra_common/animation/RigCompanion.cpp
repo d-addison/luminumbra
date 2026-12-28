@@ -1,6 +1,8 @@
 #include "RigCompanion.h"
 
 #include "../authoring/PrefabDigest.h"
+#include "../core/BoundedFile.h"
+#include "../core/FilesystemPath.h"
 #include "RigRootPaths.h"
 
 #include <nlohmann/json.hpp>
@@ -2035,7 +2037,7 @@ RigGenerationFile DecodeFile(const Json& j, bool companion) {
 }
 
 std::string ReadFileChecked(const std::filesystem::path& dir, const RigGenerationFile& f) {
-    const auto path = dir / f.file;
+    const auto path = dir / Luminumbra::Filesystem::PathFromUtf8(f.file);
     std::error_code ec;
     const auto size = std::filesystem::file_size(path, ec);
     Require(!ec, "generation.missing", "generation file " + f.file + " is missing");
@@ -2043,9 +2045,8 @@ std::string ReadFileChecked(const std::filesystem::path& dir, const RigGeneratio
             "generation.digest",
             "generation file " + f.file + " has the wrong size");
     std::ifstream in(path, std::ios::binary);
-    std::string data(static_cast<size_t>(size), '\0');
-    in.read(data.data(), static_cast<std::streamsize>(size));
-    Require(in.good() || (size == 0 && in.eof()),
+    std::string data;
+    Require(Luminumbra::Filesystem::ReadExactImage(in, size, data),
             "generation.missing",
             "generation file " + f.file + " is unreadable");
     Require(HexSha(data) == f.sha256,
@@ -2098,7 +2099,8 @@ std::string BuildRigManifest(const RigGenerationFile& mesh,
 
 bool VerifyRigGeneration(const std::filesystem::path& manifestPath,
                          RigGeneration& out,
-                         RigError& error) {
+                         RigError& error,
+                         animation::AnimDecodeBudget clipBudget) {
     try {
         std::error_code ec;
         const auto size = std::filesystem::file_size(manifestPath, ec);
@@ -2106,8 +2108,10 @@ bool VerifyRigGeneration(const std::filesystem::path& manifestPath,
                 "manifest.missing",
                 "the generation manifest is missing or too large");
         std::ifstream in(manifestPath, std::ios::binary);
-        std::string text(static_cast<size_t>(size), '\0');
-        in.read(text.data(), static_cast<std::streamsize>(size));
+        std::string text;
+        Require(Luminumbra::Filesystem::ReadExactImage(in, size, text),
+                "manifest.missing",
+                "manifest changed during read");
         const Json doc = ParseStrict(text, "manifest.json");
         Require(Str(Get(doc, "schema"), "schema") == kRigManifestSchema &&
                     Int(Get(doc, "version"), "version", 0, 1000) == kRigManifestVersion,
@@ -2138,10 +2142,18 @@ bool VerifyRigGeneration(const std::filesystem::path& manifestPath,
         const auto dir = manifestPath.parent_path();
         const auto meshFile = DecodeFile(Get(doc, "mesh"), false);
         const auto companionFile = DecodeFile(Get(doc, "companion"), true);
+        Require(companionFile.bytes <= kMaxJsonBytes,
+                "generation.digest",
+                "the companion exceeds the document limit");
         std::vector<RigGenerationFile> clips;
         std::set<std::string> names{meshFile.file, companionFile.file};
+        uint64_t clipBytes = 0;
         for (const auto& c : Arr(Get(doc, "clips"), "clips", 256)) {
             clips.push_back(DecodeFile(c, false));
+            clipBytes += clips.back().bytes;
+            Require(clipBytes <= clipBudget.remaining,
+                    "generation.clip",
+                    "aggregate clip size exceeds budget");
             Require(names.insert(clips.back().file).second,
                     "manifest.path",
                     "a manifest file is listed twice");
@@ -2154,6 +2166,9 @@ bool VerifyRigGeneration(const std::filesystem::path& manifestPath,
             definitions.push_back(Get(entry, "definition"));
             entry.erase("definition");
             roots.push_back(DecodeFile(entry, false));
+            Require(roots.back().bytes <= kMaxJsonBytes,
+                    "generation.digest",
+                    "a root path file exceeds the document limit");
             Require(names.insert(roots.back().file).second,
                     "manifest.path",
                     "a root path file is listed twice");
@@ -2165,12 +2180,16 @@ bool VerifyRigGeneration(const std::filesystem::path& manifestPath,
         for (const auto& c : clips)
             ReadFileChecked(dir, c);
         const auto companionBytes = ReadFileChecked(dir, companionFile);
-        Require(animation::LoadSkinnedMeshAsset((dir / meshFile.file).string(), generation.mesh),
+        Require(animation::LoadSkinnedMeshAsset(
+                    dir / Luminumbra::Filesystem::PathFromUtf8(meshFile.file), generation.mesh),
                 "generation.mesh",
                 "the generation mesh does not load");
         for (const auto& c : clips) {
             animation::AnimClipAsset clip;
-            Require(animation::LoadAnimClipAsset((dir / c.file).string(), clip),
+            Require(animation::LoadAnimClipAsset(dir / Luminumbra::Filesystem::PathFromUtf8(c.file),
+                                                 clip,
+                                                 generation.mesh.joints.size(),
+                                                 &clipBudget),
                     "generation.clip",
                     "generation clip " + c.file + " does not load");
         }
@@ -2184,7 +2203,8 @@ bool VerifyRigGeneration(const std::filesystem::path& manifestPath,
                 "the manifest digests differ from the companion");
         VerifyImpl(generation.companion, generation.mesh);
         const auto sources = RootDefinitions(definitions, *generation.companion.geometry);
-        const auto stem = std::filesystem::path(meshFile.file).stem().string();
+        const auto stem = Luminumbra::Filesystem::GenericUtf8PathString(
+            Luminumbra::Filesystem::PathFromUtf8(meshFile.file).stem());
         for (size_t i = 0; i < sources.size(); ++i) {
             const auto& source = sources[i];
             const auto& file = roots[i];

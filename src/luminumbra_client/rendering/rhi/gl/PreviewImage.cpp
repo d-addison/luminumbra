@@ -1,9 +1,14 @@
 #include "../PreviewImage.h"
 #include "../../RenderPipeline.h"
+#include "../GraphicsDevice.h"
+#include "../PassResources.h"
 #include "Resources.h"
+#include "core/Log.h"
 
+#include <algorithm>
 #include <array>
 #include <glad/glad.h>
+#include <vector>
 
 namespace Luminumbra::Rendering::Rhi {
 
@@ -17,14 +22,18 @@ bool PreviewImage::ensure(int width, int height) {
         return false;
     if (width == m_width && height == m_height)
         return true;
-    GLint maximum = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maximum);
-    if (width > maximum || height > maximum)
-        return false;
+    // Another device refuses an image that is too large when it is asked for one.
+    const bool opengl = !without_opengl();
+    if (opengl) {
+        GLint maximum = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maximum);
+        if (width > maximum || height > maximum)
+            return false;
+    }
 
     GLint previous_texture = 0, previous_read = 0, previous_draw = 0;
     const bool backdrop = m_use == PreviewUse::MenuBackdrop;
-    if (backdrop) {
+    if (backdrop && opengl) {
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
         glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read);
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw);
@@ -64,7 +73,7 @@ bool PreviewImage::ensure(int width, int height) {
         if (!ok)
             reset();
     }
-    if (backdrop) {
+    if (backdrop && opengl) {
         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture));
         glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous_read));
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previous_draw));
@@ -77,6 +86,16 @@ bool PreviewImage::ensure(int width, int height) {
 }
 
 bool PreviewImage::upload_rgb(std::span<const unsigned char> pixels) {
+    if (auto* other = PassResources::owner(texture())) {
+        const auto count = static_cast<std::size_t>(m_width) * static_cast<std::size_t>(m_height);
+        if (m_use != PreviewUse::TerrainSlice || pixels.size() != count * 3)
+            return false;
+        // These devices have no image of three bytes for each pixel, and store four.
+        std::vector<unsigned char> texels(count * 4, 255);
+        for (std::size_t i = 0; i < count; ++i)
+            std::copy_n(pixels.data() + i * 3, 3, texels.data() + i * 4);
+        return other->write(texture(), 0, 0, std::as_bytes(std::span(texels)));
+    }
     const auto image = Gl::Resources::sampled_name(resources(), texture(), ViewDimension::Image2D);
     if (m_use != PreviewUse::TerrainSlice || !image ||
         pixels.size() !=
@@ -107,6 +126,17 @@ bool PreviewImage::redirect(RenderPipeline& pipeline) const {
 }
 
 void PreviewImage::copy_backdrop(bool capture) const {
+    if (const auto target = resources().fbo("target");
+        m_use == PreviewUse::MenuBackdrop && PassResources::owner(target)) {
+        const Extent extent{static_cast<u32>(m_width), static_cast<u32>(m_height)};
+        auto& commands = current_device().graphics();
+        const bool copied = capture
+                                ? commands.copy_color(resources(), {}, texture(), extent)
+                                : commands.present({resources(), target, {}, extent, extent, true});
+        if (!copied)
+            LUMINUMBRA_CORE_ERROR("The menu backdrop could not be copied");
+        return;
+    }
     const auto framebuffer = Gl::Resources::target_name(resources(), "target");
     if (m_use != PreviewUse::MenuBackdrop || !framebuffer)
         return;

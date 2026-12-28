@@ -108,6 +108,8 @@ struct MeleeState {
     [[nodiscard]] bool Record(MeleeHit hit);
     void Parried(std::uint8_t incoming);
     void Stop();
+    // A downed body has no swing to recover from or follow up.
+    void GoDown();
     void React(Reaction kind, std::uint8_t duration, bool leg, bool guard_break);
 };
 
@@ -123,7 +125,8 @@ public:
     [[nodiscard]] bool Begin(const BodyProfile& profile,
                              const BodyState& previous,
                              const MeleeRules& rules,
-                             BodyLoad load = {});
+                             BodyLoad load = {},
+                             MeleeState* initial = nullptr);
     [[nodiscard]] bool Owns(const BodyEdge& edge) const;
     [[nodiscard]] LegalityVerdict Legal(const LegalityQuery& query) const;
     [[nodiscard]] bool Decide(const ResolvedTick& input);

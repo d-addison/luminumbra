@@ -4,6 +4,7 @@
 #include "../core/CaptureContentPaths.h"
 #include "../core/DeterministicRng.h"
 #include "../core/FilesystemPath.h"
+#include "SolidDigest.h"
 #include "luminumbra/core/Types.h"
 
 #include <algorithm>
@@ -101,27 +102,6 @@ body::RockShape Shape(const Json& part) {
     return shape;
 }
 
-class Digest {
-public:
-    void fold(std::uint64_t word) {
-        m_value = DeterministicRng::mix(m_value ^ word);
-    }
-    void fold(float value) {
-        fold(static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(value + 0.0f)));
-    }
-    void fold(const glm::vec3& value) {
-        fold(value.x);
-        fold(value.y);
-        fold(value.z);
-    }
-    [[nodiscard]] std::uint64_t value() const {
-        return m_value;
-    }
-
-private:
-    std::uint64_t m_value = 0x524F434B46494C44ull;
-};
-
 double Unit(std::uint64_t hash) {
     return static_cast<double>(hash >> 40) / 16777216.0;
 }
@@ -181,7 +161,7 @@ std::optional<RockChoice> ChooseRock(const glm::vec3& surface,
 std::uint64_t RockShapesDigest(const RockShapes& shapes) {
     if (!shapes || shapes->empty())
         return 0;
-    Digest digest;
+    SolidDigest digest;
     for (const auto& shape : *shapes) {
         digest.fold(shape.bottom);
         digest.fold(shape.height);
@@ -242,16 +222,7 @@ body::ColumnRocksPtr RockField::column(int x, int z) const {
         poses.resize(kMaxPerColumn);
     body::ColumnRocksPtr result;
     if (!poses.empty()) {
-        Digest digest;
-        digest.fold(m_digest);
-        for (const auto& pose : poses) {
-            digest.fold(pose.id);
-            digest.fold(static_cast<std::uint64_t>(pose.shape));
-            digest.fold(pose.origin);
-            digest.fold(pose.yaw);
-            digest.fold(pose.scale);
-        }
-        rocks->digest = digest.value();
+        rocks->digest = ColumnDigest(m_digest, poses);
         rocks->shapes = m_shapes;
         result = std::move(rocks);
     }

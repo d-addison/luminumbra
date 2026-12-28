@@ -1,6 +1,8 @@
 #include "app/WildlifeLibrary.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <initializer_list>
@@ -54,6 +56,22 @@ public:
         return path;
     }
 
+    // A file name inside the species' own folder: no directories, no dot-dot.
+    std::string Name(const Json& row, const std::string& where, const char* key) {
+        const auto found = row.find(key);
+        const bool text = found != row.end() && found->is_string();
+        std::string name = text ? found->get<std::string>() : std::string();
+        const auto plain = [](unsigned char c) {
+            return std::isalnum(c) || c == '_' || c == '.' || c == '-';
+        };
+        if (name.empty() || name.size() > 64 || name.front() == '.' ||
+            !std::ranges::all_of(name, plain))
+            Fail(where,
+                 std::string("'") + key +
+                     "' must be a file name of up to 64 letters, digits, '_', '.' and '-'");
+        return name;
+    }
+
     Vec3 Vector(const Json& row, const std::string& where, const char* key, float low, float high) {
         const auto found = row.find(key);
         Vec3 result(1.0f);
@@ -78,7 +96,8 @@ private:
 
 WildlifeModel ReadModel(Reader& read, const std::string& id, const Json& row) {
     const std::string where = "model '" + id + "'";
-    if (!read.Object(row, where, {"mesh", "idle_clip", "walk_clip", "albedo", "normal", "gait"}))
+    if (!read.Object(
+            row, where, {"mesh", "idle_clip", "walk_clip", "albedo", "normal", "orm", "gait"}))
         return {};
     return {id,
             read.Path(row, where, "mesh"),
@@ -86,7 +105,64 @@ WildlifeModel ReadModel(Reader& read, const std::string& id, const Json& row) {
             read.Path(row, where, "walk_clip"),
             read.Path(row, where, "albedo"),
             read.Path(row, where, "normal"),
-            read.Path(row, where, "gait")};
+            row.contains("orm") ? read.Path(row, where, "orm") : std::string(),
+            read.Path(row, where, "gait"),
+            false,
+            {}};
+}
+
+WildlifeOwn ReadOwn(Reader& read, const std::string& where, const Json& row) {
+    WildlifeOwn own;
+    if (!read.Object(row,
+                     where,
+                     {"mesh",
+                      "idle_clip",
+                      "walk_clip",
+                      "albedo",
+                      "normal",
+                      "orm",
+                      "gait",
+                      "clips",
+                      "scale",
+                      "tint",
+                      "gait_speed"}))
+        return own;
+    own.mesh = read.Name(row, where, "mesh");
+    own.idle_clip = read.Name(row, where, "idle_clip");
+    own.walk_clip = read.Name(row, where, "walk_clip");
+    own.albedo = read.Name(row, where, "albedo");
+    own.normal = read.Name(row, where, "normal");
+    if (row.contains("orm"))
+        own.orm = read.Name(row, where, "orm");
+    own.gait = read.Name(row, where, "gait");
+    if (row.contains("scale"))
+        own.scale = read.Vector(row, where, "scale", 0.05f, 10.0f);
+    if (row.contains("tint"))
+        own.tint = read.Vector(row, where, "tint", 0.0f, 1.0f);
+    const auto speed = row.find("gait_speed");
+    if (speed != row.end()) {
+        if (!speed->is_number() || !(speed->get<float>() >= 0.01f))
+            read.Fail(where, "'gait_speed' must be at least 0.01");
+        else
+            own.gait_speed = speed->get<float>();
+    }
+    const auto clips = row.find("clips");
+    if (clips == row.end())
+        return own;
+    if (!clips->is_object()) {
+        read.Fail(where, "'clips' must be an object");
+        return own;
+    }
+    for (const auto& name : kFlightClipNames) {
+        const auto clip = clips->find(std::string(name));
+        if (clip != clips->end())
+            own.clips.emplace_back(name,
+                                   read.Name(*clips, where + " clips", std::string(name).c_str()));
+    }
+    for (const auto& [key, unused] : clips->items())
+        if (std::ranges::find(kFlightClipNames, key) == kFlightClipNames.end())
+            read.Fail(where, "'clips' has unknown clip '" + key + "'");
+    return own;
 }
 
 WildlifeSpecies ReadSpecies(Reader& read,
@@ -96,8 +172,10 @@ WildlifeSpecies ReadSpecies(Reader& read,
     const std::string where = "species '" + id + "'";
     WildlifeSpecies species;
     species.id = id;
-    if (!read.Object(row, where, {"model", "scale", "tint", "gait_speed", "coat", "joints"}))
+    if (!read.Object(row, where, {"model", "scale", "tint", "gait_speed", "coat", "joints", "own"}))
         return species;
+    if (row.contains("own"))
+        species.own = ReadOwn(read, where + " own", row["own"]);
     const auto name = row.find("model");
     const auto model = name != row.end() && name->is_string()
                            ? std::ranges::find(models, name->get<std::string>(), &WildlifeModel::id)
@@ -230,8 +308,10 @@ void ReadFeet(const Json& gait,
     const Json row = field(field(gait, "species"), species.c_str());
     if (!row.is_object())
         return fail("has no gait");
-    if (field(row, "profile") == Json("flight"))
-        return; // nothing touches the ground
+    if (field(row, "profile") == Json("flight")) {
+        look.flies = true;
+        return;
+    }
     const Json feet = field(row, "feet");
     if (!feet.is_object() || feet.empty())
         return fail("'feet' must name the joints that touch the ground");
@@ -323,7 +403,53 @@ bool ReadWildlifeTable(const std::filesystem::path& root,
         return false;
     }
     const std::string text{std::istreambuf_iterator<char>(input), {}};
-    return ParseWildlifeTable(text, table, errors);
+    if (!ParseWildlifeTable(text, table, errors))
+        return false;
+    InstallOwnModels(root, table, errors);
+    return true;
+}
+
+void InstallOwnModels(const std::filesystem::path& root,
+                      WildlifeTable& table,
+                      std::vector<std::string>& errors) {
+    namespace fs = std::filesystem;
+    for (auto& species : table.species) {
+        if (!species.own)
+            continue;
+        const auto& own = *species.own;
+        const std::string folder = std::string(kInstalledCreaturesDirectory) + "/" + species.id;
+        const auto there = [&](const std::string& file) {
+            std::error_code ignored;
+            return fs::is_regular_file(root / folder / file, ignored);
+        };
+        const std::string required[] = {
+            own.mesh, own.idle_clip, own.walk_clip, own.albedo, own.normal, own.gait};
+        if (!std::ranges::all_of(required, there))
+            continue; // not installed here: the shared model stays
+        WildlifeModel model;
+        model.id = species.id;
+        model.installed = true;
+        const auto path = [&](const std::string& file) {
+            return folder + "/" + file;
+        };
+        model.mesh = path(own.mesh);
+        model.idle_clip = path(own.idle_clip);
+        model.walk_clip = path(own.walk_clip);
+        model.albedo = path(own.albedo);
+        model.normal = path(own.normal);
+        if (!own.orm.empty())
+            model.orm = path(own.orm); // The renderer reports a missing one.
+        model.gait = path(own.gait);
+        for (const auto& [name, file] : own.clips) {
+            if (there(file))
+                model.clips.emplace_back(name, path(file));
+            else
+                errors.push_back(std::string(kWildlifeTablePath) + ": species '" + species.id +
+                                 "': the installed clip '" + name + "' is missing; leaving it out");
+        }
+        species.own_model = table.models.size();
+        table.models.push_back(std::move(model));
+    }
 }
 
 Rendering::SurfaceStateModel::CreatureCoat WildlifeCoat(const std::filesystem::path& root,
@@ -346,25 +472,61 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
 
     WildlifeLibrary loaded;
     std::vector<anim::SkinnedMeshAsset> meshes(table.models.size());
-    loaded.m_rigs.resize(table.models.size());
+    std::vector<std::shared_ptr<GaitRig>> rigs(table.models.size());
     std::vector<Json> gaits;
-    // Try every file, so one report names everything that is missing.
+    // Try every file, so one report names everything that is missing. An installed model that
+    // cannot be used only costs its species that model.
     bool usable = true;
+    std::vector<bool> ok(table.models.size(), false);
     for (std::size_t i = 0; i < table.models.size(); ++i) {
         const auto& model = table.models[i];
         anim::AnimClipAsset idle;
         anim::AnimClipAsset walk;
-        const auto check = [&](bool ok, const std::string& file) {
-            if (!ok)
-                errors.push_back("cannot load " + (root / file).string());
-            usable = usable && ok;
+        bool good = true;
+        const auto check = [&](bool found, const std::string& file) {
+            if (!found)
+                errors.push_back("cannot load " + Filesystem::GenericUtf8PathString(
+                                                      root / Filesystem::PathFromUtf8(file)));
+            good = good && found;
         };
-        check(anim::LoadSkinnedMeshAsset((root / model.mesh).string(), meshes[i]), model.mesh);
-        check(anim::LoadAnimClipAsset((root / model.idle_clip).string(), idle), model.idle_clip);
-        check(anim::LoadAnimClipAsset((root / model.walk_clip).string(), walk), model.walk_clip);
-        if (usable)
-            loaded.m_rigs[i] = {
-                anim::BuildSkeleton(meshes[i]), anim::BuildClip(idle), anim::BuildClip(walk)};
+        check(anim::LoadSkinnedMeshAsset(root / Filesystem::PathFromUtf8(model.mesh), meshes[i]),
+              model.mesh);
+        if (good) {
+            const auto& mesh = meshes[i];
+            const auto role = mesh.role < anim::kSkinRoles.size() ? anim::kSkinRoles[mesh.role]
+                                                                  : std::string_view{"creature"};
+            check(mesh.indices.size() <= 3 * anim::SkinTriangleCap(role) &&
+                      mesh.joints.size() <= anim::kSkinBoneCaps.front(),
+                  model.mesh);
+        }
+        check(anim::LoadAnimClipAsset(root / Filesystem::PathFromUtf8(model.idle_clip), idle),
+              model.idle_clip);
+        check(anim::LoadAnimClipAsset(root / Filesystem::PathFromUtf8(model.walk_clip), walk),
+              model.walk_clip);
+        if (good) {
+            rigs[i] = std::make_shared<GaitRig>(GaitRig{
+                anim::BuildSkeleton(meshes[i]), anim::BuildClip(idle), anim::BuildClip(walk), {}});
+            for (const auto& [name, file] : model.clips) {
+                anim::AnimClipAsset asset;
+                if (!anim::LoadAnimClipAsset(root / Filesystem::PathFromUtf8(file), asset)) {
+                    errors.push_back(
+                        "cannot load " +
+                        Filesystem::GenericUtf8PathString(root / Filesystem::PathFromUtf8(file)) +
+                        "; leaving it out");
+                    continue;
+                }
+                auto& flight = rigs[i]->flight;
+                auto clip = anim::BuildClip(asset);
+                (name == "fold"       ? flight.fold
+                 : name == "unfold"   ? flight.unfold
+                 : name == "take_off" ? flight.take_off
+                 : name == "fly"      ? flight.fly
+                 : name == "glide"    ? flight.glide
+                                      : flight.land) = std::move(clip);
+            }
+        }
+        ok[i] = good;
+        usable = usable && (good || model.installed);
     }
     if (!usable)
         return false;
@@ -380,18 +542,35 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
             plain.id = kind.name;
             plain.tint = kind.base_color;
         }
-        const auto& source = row == table.species.end() ? plain : *row;
+        // Its own model, when installed and usable, comes with its own build.
+        WildlifeSpecies source = row == table.species.end() ? plain : *row;
+        const bool own =
+            source.own && source.own_model < table.models.size() && ok[source.own_model];
+        if (own) {
+            source.model = source.own_model;
+            source.scale = source.own->scale;
+            source.tint = source.own->tint;
+            if (source.own->gait_speed > 0.0f)
+                source.gait_speed = source.own->gait_speed;
+            source.joints.clear();
+        }
         WildlifeLook look;
-        look.rig = &loaded.m_rigs[source.model];
+        look.rig = rigs[source.model];
         look.mesh = table.models[source.model].mesh;
         look.texture_set = static_cast<std::int32_t>(source.model);
+        look.own_model = own;
         look.scale = source.scale;
         look.tint = source.tint;
         look.gait_speed = source.gait_speed;
         look.coat = source.coat;
         Shape(source, meshes[source.model], look, errors);
         ReadFeet(gaits[source.model], table.models[source.model].gait, kind.name, look, errors);
-        loaded.m_looks.emplace(kind.species_id, std::move(look));
+        look.can_fly = kind.can_fly;
+        look.max_bank = kind.max_bank;
+        look.max_pitch = kind.max_pitch;
+        look.growth = kind.growth;
+        loaded.m_looks.emplace(kind.species_id,
+                               std::make_shared<const WildlifeLook>(std::move(look)));
     }
     *this = std::move(loaded);
     return !empty();
@@ -399,7 +578,12 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
 
 const WildlifeLook* WildlifeLibrary::Find(std::uint16_t species_id) const {
     const auto found = m_looks.find(species_id);
-    return found == m_looks.end() ? nullptr : &found->second;
+    return found == m_looks.end() ? nullptr : found->second.get();
+}
+
+std::shared_ptr<const WildlifeLook> WildlifeLibrary::Share(std::uint16_t species_id) const {
+    const auto found = m_looks.find(species_id);
+    return found == m_looks.end() ? nullptr : found->second;
 }
 
 } // namespace Luminumbra::Client

@@ -10,9 +10,17 @@ on:
       - '.github/workflows/audio-qualification.yml'
       - 'vendor/steam-audio/**'
       - 'vendor/audio-dependencies.json'
+      - 'vendor/steam-audio-sdk/**'
+      - 'cmake/steam-audio.cmake'
+      - 'src/luminumbra_client/audio/Acoustic*'
       - 'src/luminumbra_client/audio/DiffuseReverb.*'
+      - 'src/luminumbra_client/audio/Spatializer.h'
+      - 'src/luminumbra_client/audio/SteamAudioBackend.*'
+      - 'test/audio/acoustic_*'
       - 'test/audio/diffuse_reverb*'
       - 'tools/audio/**'
+      - 'tools/qualify/native_*.py'
+      - 'tools/qualify/test_native_measurements.py'
 
 permissions:
   contents: read
@@ -66,13 +74,37 @@ jobs:
       - name: Verify dependency record, hashes and licences
         run: |
           python -I -B tools/audio/test_check_audio_dependencies.py
+          python -I -B tools/audio/test_stage_steam_audio.py
           python -I -B tools/audio/check_audio_dependencies.py
+      # Not cached: only the workflows on the cache cleanup list may save one.
+      - name: Stage the verified Steam Audio files
+        run: |
+          python -I -B tools/audio/stage_steam_audio.py --fetch --archives build/steam-audio-archives \
+            --output build/steam-audio-sdk \
+            --platform ${{ startsWith(matrix.toolchain, 'windows') && 'windows-x64' || 'linux-x64' }}
       # BUILD_TESTING=OFF states that this configure needs none of the engine
-      # suite's Python packages. The standalone project registers its two tests
+      # suite's Python packages. The standalone project registers its tests
       # regardless.
       - name: Build the subset and its probes
         run: |
-          cmake -S tools/audio/qualification -B build/audio-qualification -DBUILD_TESTING=OFF ${{ matrix.configure }}
+          cmake -S tools/audio/qualification -B build/audio-qualification -DBUILD_TESTING=OFF -DLUMINUMBRA_STEAM_AUDIO_ROOT="$PWD/build/steam-audio-sdk" ${{ matrix.configure }}
           cmake --build build/audio-qualification --config Release --parallel 2
-      - name: Run the smoke test and the allocation and lock probe
+      - name: Run the audio tests and the allocation and lock probes
         run: ctest --test-dir build/audio-qualification -C Release --output-on-failure
+      - name: Record and replay the real-time probe
+        run: |
+          directory=build/audio-qualification/bin
+          if [[ "${{ matrix.toolchain }}" == windows-msvc ]]; then directory+=/Release; fi
+          python -I -B tools/qualify/test_native_measurements.py
+          python -I -B tools/qualify/native_evidence.py capture acoustics --bin "$directory" \
+            --candidate "$GITHUB_SHA" --out build/probe
+          python -I -B tools/qualify/native_evidence.py check acoustics \
+            --candidate "$GITHUB_SHA" --out build/probe
+      - name: Preserve the probe and any failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audio-probe-${{ matrix.toolchain }}
+          path: |
+            build/probe
+            build/audio-qualification/Testing/Temporary/LastTest.log

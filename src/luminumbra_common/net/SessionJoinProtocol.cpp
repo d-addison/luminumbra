@@ -82,8 +82,9 @@ public:
         return {source.begin(), source.end()};
     }
 
-    // Credentials, nonces and proofs.
-    void secret(std::array<std::uint8_t, 32>& out) {
+    // Credentials, nonces, proofs, identities and signatures.
+    template<std::size_t Size>
+    void secret(std::array<std::uint8_t, Size>& out) {
         const auto source = take(out.size());
         std::copy(source.begin(), source.end(), out.begin());
     }
@@ -135,7 +136,18 @@ bool ValidAccept(const SessionJoinAccept& message) {
                ? message.piece_bytes == 0
                : message.piece_bytes != 0 && message.piece_bytes <= kMaxJoinPieceBytes;
 }
+
+bool ValidPreset(std::string_view preset) {
+    return !preset.empty() && preset.size() <= kMaxWorldPresetBytes &&
+           std::ranges::all_of(preset, [](char c) { return c >= ' ' && c <= '~'; });
+}
 } // namespace
+
+bool ValidSessionCharacter(std::string_view id) {
+    return id.empty() || (id.size() <= kMaxCharacterBytes && std::ranges::all_of(id, [](char c) {
+                              return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+                          }));
+}
 
 const char* DescribeSessionJoinRefusal(SessionJoinRefusal refusal) {
     switch (refusal) {
@@ -174,8 +186,8 @@ const char* DescribeSessionJoinRefusal(SessionJoinRefusal refusal) {
 }
 
 std::optional<SessionJoinTag> PeekSessionJoinTag(Bytes frame) {
-    if (frame.empty() || frame[0] < static_cast<std::uint8_t>(SessionJoinTag::Request) ||
-        frame[0] > static_cast<std::uint8_t>(SessionJoinTag::Proof))
+    if (frame.empty() || frame[0] < static_cast<std::uint8_t>(SessionJoinTag::Hello) ||
+        frame[0] > static_cast<std::uint8_t>(SessionJoinTag::Request))
         return std::nullopt;
     return static_cast<SessionJoinTag>(frame[0]);
 }
@@ -192,9 +204,13 @@ SessionFrame EncodeSessionJoinRequest(const SessionJoinRequest& message) {
         out.put(package.digest);
     }
     out.put(message.player);
+    out.put(message.credential_number);
     out.bytes(message.nonce);
     out.put(message.completed_tick);
     out.put(message.completed_hash);
+    out.bytes(message.identity);
+    out.put(static_cast<std::uint8_t>(message.character.size()));
+    out.text(message.character);
     return out.finish();
 }
 
@@ -216,9 +232,17 @@ bool DecodeSessionJoinRequest(Bytes frame, SessionJoinRequest& out) {
     }
     in.require(luminumbra::mods::ValidPackageIdentities(out.packages));
     out.player = in.get<std::uint64_t>();
+    out.credential_number = in.get<std::uint32_t>();
+    in.require((out.player == 0) == (out.credential_number == 0));
     in.secret(out.nonce);
     out.completed_tick = in.get<std::uint64_t>();
     out.completed_hash = in.get<std::uint64_t>();
+    in.secret(out.identity);
+    in.require(out.player == 0 || out.identity == SessionIdentity{});
+    const auto character = in.get<std::uint8_t>();
+    in.require(character <= kMaxCharacterBytes);
+    out.character = in.text(character);
+    in.require(ValidSessionCharacter(out.character) && (out.player == 0 || out.character.empty()));
     return in.end();
 }
 
@@ -227,7 +251,10 @@ SessionFrame EncodeSessionJoinAccept(const SessionJoinAccept& message) {
     out.put(message.attempt);
     out.put(message.player);
     out.put(static_cast<std::uint8_t>(message.returning));
-    out.bytes(message.returning ? message.proof : message.credential);
+    if (message.returning)
+        out.bytes(message.proof);
+    out.bytes(message.credential);
+    out.put(message.credential_number);
     out.put(message.base_tick);
     out.put(message.checkpoint_bytes);
     out.put(message.piece_bytes);
@@ -242,7 +269,11 @@ bool DecodeSessionJoinAccept(Bytes frame, SessionJoinAccept& out) {
     const auto returning = in.get<std::uint8_t>();
     in.require(returning <= 1);
     out.returning = returning != 0;
-    in.secret(out.returning ? out.proof : out.credential);
+    if (out.returning)
+        in.secret(out.proof);
+    in.secret(out.credential);
+    out.credential_number = in.get<std::uint32_t>();
+    in.require(out.credential_number != 0);
     out.base_tick = in.get<std::uint64_t>();
     out.checkpoint_bytes = in.get<std::uint32_t>();
     out.piece_bytes = in.get<std::uint32_t>();
@@ -432,6 +463,75 @@ bool DecodeSessionProof(Bytes frame, SessionProof& out) {
     Reader in(frame, SessionJoinTag::Proof);
     in.secret(out);
     return in.end();
+}
+
+SessionFrame EncodeSessionSignature(const SessionSignature& signature) {
+    Writer out(SessionJoinTag::Signature);
+    out.bytes(signature);
+    return out.finish();
+}
+
+bool DecodeSessionSignature(Bytes frame, SessionSignature& out) {
+    Reader in(frame, SessionJoinTag::Signature);
+    in.secret(out);
+    return in.end();
+}
+
+SessionFrame EncodeSessionHello(const SessionHello& hello) {
+    Writer out(SessionJoinTag::Hello);
+    out.put(hello.version);
+    out.bytes(hello.key);
+    return out.finish();
+}
+
+bool DecodeSessionHello(Bytes frame, SessionHello& out) {
+    Reader in(frame, SessionJoinTag::Hello);
+    out.version = in.get<std::uint16_t>();
+    if (in.ok() && out.version != kSessionJoinVersion)
+        return true;
+    in.secret(out.key);
+    return in.end();
+}
+
+SessionFrame EncodeSessionLinkKey(const SessionLinkKey& key) {
+    Writer out(SessionJoinTag::LinkKey);
+    out.bytes(key);
+    return out.finish();
+}
+
+bool DecodeSessionLinkKey(Bytes frame, SessionLinkKey& out) {
+    Reader in(frame, SessionJoinTag::LinkKey);
+    in.secret(out);
+    return in.end();
+}
+
+SessionFrame EncodeSessionAsk() {
+    return Writer(SessionJoinTag::Ask).finish();
+}
+
+bool DecodeSessionAsk(Bytes frame) {
+    return Reader(frame, SessionJoinTag::Ask).end();
+}
+
+SessionFrame EncodeSessionWorld(const SessionWorldInfo& world) {
+    if (!ValidPreset(world.preset))
+        return {};
+    Writer out(SessionJoinTag::World);
+    out.put(world.version);
+    out.put(world.seed);
+    out.put(static_cast<std::uint8_t>(world.preset.size()));
+    out.text(world.preset);
+    return out.finish();
+}
+
+bool DecodeSessionWorld(Bytes frame, SessionWorldInfo& out) {
+    Reader in(frame, SessionJoinTag::World);
+    out.version = in.get<std::uint16_t>();
+    out.seed = in.get<std::uint64_t>();
+    const auto size = in.get<std::uint8_t>();
+    in.require(size <= kMaxWorldPresetBytes);
+    out.preset = in.text(size);
+    return in.end() && ValidPreset(out.preset);
 }
 
 } // namespace Luminumbra::Net

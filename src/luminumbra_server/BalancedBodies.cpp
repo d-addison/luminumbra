@@ -2,6 +2,7 @@
 
 #include "ServerWorldRunner.h"
 #include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/game/BipedRoster.h"
 
@@ -26,7 +27,7 @@ std::optional<ServerBodyPlan> BalancedPlan() {
     plan.spawn.policy_epoch = 1;
     plan.spawn.join_epoch = 1;
     plan.spawn.item_digest = body::Sha256Hex("none");
-    plan.spawn.module_digest = body::Sha256Hex("biped/1");
+    plan.spawn.module_digest = body::Sha256Hex(body::kBipedMovementPolicy);
     plan.biped = std::move(policy);
     return plan;
 }
@@ -50,6 +51,17 @@ bool UseDurableBodies(ServerWorldRunnerConfig& config) {
     if (!UseBalancedBodies(config) || !config.body_plan)
         return false;
     config.body_plan->durable_world = true;
+    return true;
+}
+
+bool UseSessionBodies(ServerWorldRunnerConfig& config) {
+    auto plan = BalancedPlan();
+    if (!plan || config.avatar_count < 0)
+        return false;
+    for (std::uint32_t id = 0; id < static_cast<std::uint32_t>(config.avatar_count); ++id)
+        plan->owners.push_back({id, id, World::SessionBodyKey(std::uint64_t{id} + 1)});
+    plan->durable_world = true;
+    config.body_plan = std::move(*plan);
     return true;
 }
 

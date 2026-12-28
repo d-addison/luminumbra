@@ -18,8 +18,12 @@ std::uint64_t Distance(std::uint64_t a, std::uint64_t b) {
     return a < b ? b - a : a - b;
 }
 
+// What a rejected sound takes back. A step or landing carries a delayed
+// resonance of the structure it struck, which would otherwise sound after the
+// correction removed the contact.
 bool Fades(body::BodySoundKind kind) {
-    return kind == body::BodySoundKind::ActionStart;
+    return kind == body::BodySoundKind::ActionStart || kind == body::BodySoundKind::Footstep ||
+           kind == body::BodySoundKind::Land;
 }
 } // namespace
 
@@ -95,10 +99,11 @@ BodySoundUpdate BodySoundTimeline::Reconcile(std::uint64_t first) {
                 (match == open.end() || distance < Distance(match->id.tick, event.id.tick)))
                 match = it;
         }
-        // An action sound that already faded stays silent if the action returns.
-        Heard entry{event.id};
+        // A sound that already faded stays silent if its contact returns.
+        Heard entry{.id = event.id, .played = event.id};
         if (match != open.end()) {
             entry.faded = match->faded;
+            entry.played = match->played;
             open.erase(match);
         } else if (last - event.id.tick <= kLateTicks) {
             update.play.push_back(event);
@@ -111,7 +116,7 @@ BodySoundUpdate BodySoundTimeline::Reconcile(std::uint64_t first) {
             entry.absent = true;
             if (Fades(entry.id.kind) && !entry.faded) {
                 entry.faded = true;
-                update.fade.push_back(entry.id);
+                update.fade.push_back(entry.played);
             }
         }
         heard_.push_back(entry);

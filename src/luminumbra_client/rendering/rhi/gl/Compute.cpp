@@ -1,5 +1,6 @@
 #include "Compute.h"
 #include "../../AttributedGl.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "FrameBuffers.h"
 #include "LegacyLabels.h"
@@ -288,6 +289,8 @@ void StorageImage::reset() noexcept {
     if (const auto name = Gl::image_name(m_handle)) {
         images().retire(m_handle);
         glDeleteTextures(1, &name);
+    } else if (auto* other = PassResources::owner(m_handle)) {
+        other->release(m_handle);
     }
     m_handle = {};
 }
@@ -301,6 +304,14 @@ bool StorageImage::allocate(ImageDesc desc, const char* label) {
         desc.levels > static_cast<u32>(std::bit_width(largest)) ||
         (volume ? desc.levels != 1 : desc.depth != 1))
         return false;
+    if (auto* other = PassResources::current()) {
+        StorageImage made;
+        made.m_handle = other->create_image(desc, label);
+        if (!made.m_handle)
+            return false;
+        *this = std::move(made);
+        return true;
+    }
     const auto width = static_cast<GLsizei>(desc.width);
     const auto height = static_cast<GLsizei>(desc.height);
     const auto levels = static_cast<GLsizei>(desc.levels);
@@ -342,8 +353,9 @@ bool StorageImage::allocate(ImageDesc desc, const char* label) {
         glGetTextureParameteriv(name, GL_TEXTURE_IMMUTABLE_LEVELS, &allocated_levels);
         if (allocated_levels != levels)
             return false;
-        glTextureParameteri(name, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
-        glTextureParameteri(name, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTextureParameteri(
+            name, GL_TEXTURE_MIN_FILTER, desc.linear ? GL_LINEAR : GL_NEAREST_MIPMAP_NEAREST);
+        glTextureParameteri(name, GL_TEXTURE_MAG_FILTER, desc.linear ? GL_LINEAR : GL_NEAREST);
         glTextureParameteri(name, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTextureParameteri(name, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         Gl::label_gl_object(GL_TEXTURE, name, label);
@@ -358,9 +370,19 @@ bool StorageBuffer::allocate(std::size_t bytes,
                              const void* data) {
     if (!bytes || bytes > static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max()))
         return false;
+    if (auto* other = PassResources::current()) {
+        const auto made = other->create_buffer(bytes, usage, label, data);
+        if (!made)
+            return false;
+        reset();
+        m_handle = made;
+        return true;
+    }
     auto name = Gl::buffer_name(m_handle);
-    if (!name)
+    if (!name) {
+        reset(); // It may have been made on another device.
         glGenBuffers(1, &name);
+    }
     if (!name)
         return false;
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, name);
@@ -388,6 +410,8 @@ bool StorageBuffer::allocate(std::size_t bytes,
 }
 
 bool StorageBuffer::update(std::size_t offset, std::size_t bytes, const void* data) const {
+    if (auto* other = PassResources::owner(m_handle))
+        return data && other->write(m_handle, offset, {static_cast<const std::byte*>(data), bytes});
     const auto* slot = Gl::frame_buffers().find(m_handle);
     if (!slot || !data || offset > slot->buffer_bytes || bytes > slot->buffer_bytes - offset)
         return false;
@@ -402,6 +426,8 @@ bool StorageBuffer::update(std::size_t offset, std::size_t bytes, const void* da
 }
 
 bool StorageBuffer::read_capture(std::span<std::byte> bytes) const {
+    if (auto* other = PassResources::owner(m_handle))
+        return other->read(m_handle, bytes);
     const auto* slot = Gl::frame_buffers().find(m_handle);
     if (!slot || bytes.empty() || bytes.size() > slot->buffer_bytes)
         return false;
@@ -418,6 +444,8 @@ bool StorageBuffer::read_capture(std::span<std::byte> bytes) const {
 }
 
 void StorageBuffer::clear() const {
+    if (auto* other = PassResources::owner(m_handle))
+        return other->clear(m_handle);
     if (const auto* slot = Gl::frame_buffers().find(m_handle)) {
         allocations()[Gl::frame_buffers().index(*slot)].after = NextUse::None;
         const auto name = slot->object;
@@ -430,6 +458,8 @@ void StorageBuffer::clear() const {
 }
 
 void StorageBuffer::reset() noexcept {
+    if (auto* other = PassResources::owner(m_handle))
+        other->release(m_handle);
     Gl::release_buffer(std::exchange(m_handle, {}));
 }
 } // namespace Luminumbra::Rendering::Rhi

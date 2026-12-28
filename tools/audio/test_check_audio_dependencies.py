@@ -22,6 +22,7 @@ class AudioDependencies(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = pathlib.Path(temporary.name)
         shutil.copytree(REPOSITORY / "vendor/steam-audio", self.root / "vendor/steam-audio")
+        shutil.copytree(REPOSITORY / "vendor/steam-audio-sdk", self.root / "vendor/steam-audio-sdk")
         (self.root / "data").mkdir()
         for name in COPIED:
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -78,6 +79,23 @@ class AudioDependencies(unittest.TestCase):
         self.assertIn("data licence is not allowed", self.problems())
         entry["spdx"] = "CC0-1.0"
         self.assertEqual(self.problems(), "")
+
+    def test_release_pins_and_notices_are_checked(self):
+        sdk = next(l for l in self.record["libraries"] if l["obtained"] == "release")
+        hrtf = self.record["data"][0]
+        for entry in (sdk, hrtf):
+            entry["archive"]["sha256"], kept = "abc", entry["archive"]["sha256"]
+            self.assertIn("every archive and file needs a sha256", self.problems())
+            entry["archive"]["sha256"] = kept
+        files = sdk["platforms"]["linux-x64"]
+        files["../libphonon.so"] = files["lib/libphonon.so"]
+        self.assertIn("unsafe path", self.problems())
+        del files["../libphonon.so"]
+        self.assertEqual(self.problems(), "")
+        (self.root / "vendor/steam-audio-sdk/NOTICE.txt").write_text("changed\n", encoding="utf-8")
+        self.assertIn("NOTICE.txt does not match", self.problems())
+        (self.root / "vendor/steam-audio-sdk/NOTICE.txt").unlink()
+        self.assertIn("NOTICE.txt is missing", self.problems())
 
 
 if __name__ == "__main__":

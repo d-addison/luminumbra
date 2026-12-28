@@ -234,7 +234,8 @@ def validate(artifact_dir, request_path, expectations_path):
         require(capture[key] == expectations[key], 'external '+key+' pin mismatch')
     require(type(expectations['source_dirty']) is bool and capture['source_dirty'] is expectations['source_dirty'], 'source dirtiness pin')
     resources = {'static_asset.vert','static_asset.frag','lighting_pass.vert','lighting_pass.frag','surface_weather.glsl','config_constants.gen.glsl',
-        'far_world_position.glsl', 'gbuffer_finish.glsl', 'specular_aa.glsl', 'ssao.vert', 'post.frag'}
+        'far_world_position.glsl', 'gbuffer_finish.glsl', 'cloud_shadow.glsl',
+        'cloud_shadow.comp', 'specular_aa.glsl', 'ssao.vert', 'post.frag'}
     if glass:
         resources.update(('glass_oit.vert', 'glass_oit.frag', 'volumetric_lighting.vert', 'glass_oit_resolve.frag',
                           'glass_motion.glsl', 'lod_fade.glsl', 'prop_variation.glsl', 'static_wear.glsl'))
