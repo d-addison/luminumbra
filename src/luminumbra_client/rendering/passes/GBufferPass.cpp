@@ -804,12 +804,11 @@ bool GBufferPass::aiming_down_sights() const {
     return m_bodyFrame && m_bodyPass == BodyPass::Local && m_bodyFrame->aiming_down_sights;
 }
 
-void GBufferPass::prepare_shadow_casters(
-    const RenderContext& ctx,
-    entt::registry& registry,
-    bool impostors,
-    const std::shared_ptr<const StaticDrawSnapshot>& authored,
-    const TexturePoolConfig& pool) {
+void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
+                                         entt::registry& registry,
+                                         bool impostors,
+                                         const std::shared_ptr<const StaticDrawSnapshot>& authored,
+                                         const TexturePoolConfig& pool) {
     RecycleStaticCasters(m_authoredCasters, m_authoredCasterScratch, kTreeCasterGroupBudget);
     prepare_static_props(registry, ctx.frozen_replay);
     m_shadowCasterGroups.clear();

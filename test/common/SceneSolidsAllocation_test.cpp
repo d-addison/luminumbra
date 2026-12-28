@@ -338,7 +338,11 @@ TEST(SceneSolidsAllocationTest, RepeatedFailureStopsBeforeCompletionAndRefusesCa
     CheckPublicationFailures(2);
 }
 
-enum class Preflight { Regional, Legacy, LegacyBatch };
+enum class Preflight {
+    Regional,
+    Legacy,
+    LegacyBatch
+};
 
 void RefuseSecondShape(Preflight mode) {
     Luminumbra::TestSupport::HeadlessRoot root;

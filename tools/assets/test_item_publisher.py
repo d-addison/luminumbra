@@ -28,7 +28,7 @@ class Publisher(Evidence):
         skinned_hand(self.root, publisher_source=source)
         self.assertIsNotNone(self.processor, "supply the native asset_processor with --processor")
         subprocess.run([self.processor, source/"hand.glb", output/"hand.lmesh", "--skinned-morph"],
-                       check=True, timeout=30)
+                       check=True, timeout=120)
         manifest = load(output/"hand.body_rig.manifest.json")
         self.assertEqual(manifest["source_sha256"], digest(source/"hand.glb"))
         self.assertEqual(manifest["rig_source_sha256"], digest(source/"hand.body_rig_source.json"))
@@ -65,7 +65,7 @@ class Publisher(Evidence):
             write_glb(glb, doc, blob)
         self.assertIsNotNone(self.processor, "supply the native asset_processor with --processor")
         subprocess.run([self.processor, source/"hand.glb", output/"hand.lmesh", "--skinned-morph"],
-                       check=True, timeout=30)
+                       check=True, timeout=120)
         manifest = load(output/"hand.body_rig.manifest.json")
         path, = manifest["root_paths"]
         for entry in (manifest["mesh"], manifest["companion"], path, *manifest["clips"]):

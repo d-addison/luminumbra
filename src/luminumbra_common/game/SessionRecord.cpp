@@ -236,9 +236,8 @@ bool ReadRecord(std::string_view text, SessionRecord& next, std::array<std::uint
         !in.Take(host.size(), mark)) {
         return false;
     }
-    std::ranges::transform(mark, host.begin(), [](char byte) {
-        return static_cast<std::uint8_t>(byte);
-    });
+    std::ranges::transform(
+        mark, host.begin(), [](char byte) { return static_cast<std::uint8_t>(byte); });
     if (!in.Get(next.own) || !ReadMembers(in, next.members) ||
         !in.Text(World::SessionRoster::kMaxStateBytes, next.roster) ||
         !in.Text(SessionActions::kMaxStateBytes, next.actions) || !in.done()) {

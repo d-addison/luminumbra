@@ -433,11 +433,10 @@ bool FullscreenDevice::draw_static(const StaticBatch& batch) {
     try {
         const auto pool = Scenes::pool_of(batch);
         auto& set = static_set(batch.resources);
-        StaticUploads uploads{
-            set, {batch.resources, batch.view, batch.snapshot, pool, batch.stats}};
-        if (!run(*program, [&](Steps& steps) {
-                return plan_static(batch, *program, steps, uploads);
-            }))
+        StaticUploads uploads{set,
+                              {batch.resources, batch.view, batch.snapshot, pool, batch.stats}};
+        if (!run(*program,
+                 [&](Steps& steps) { return plan_static(batch, *program, steps, uploads); }))
             return false;
         uploads.commit();
         if (!set.blended.empty())

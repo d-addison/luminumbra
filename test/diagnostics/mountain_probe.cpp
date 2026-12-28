@@ -31,8 +31,8 @@ struct Options {
     int seed = 424242;
     int size_m = 8000;
     int step_m = 16;
-    int seeds = 1;            // consecutive seeds from --seed; maps only for the first
-    double require_share = 0; // each seed must put a landmark in reach of this share of starts
+    int seeds = 1;               // consecutive seeds from --seed; maps only for the first
+    double require_share = 0;    // each seed must put a landmark in reach of this share of starts
     double require_walkable = 0; // each seed must keep this share of its land walkable
     bool require_passes = false; // every long ridge line needs two walkable passes
     bool require_spawn = false;  // the player start must not be walled in

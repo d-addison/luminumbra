@@ -571,10 +571,8 @@ private:
     bool select(const Geometry& geometry, const IndirectRange& range, Step& step);
     bool scene_target(const SceneDraw& draw, Step& step);
     bool plan_scene(const SceneDraw& draw, Program& program, Steps& steps);
-    bool plan_static(const StaticBatch& batch,
-                     Program& program,
-                     Steps& steps,
-                     StaticUploads& uploads);
+    bool
+    plan_static(const StaticBatch& batch, Program& program, Steps& steps, StaticUploads& uploads);
     bool plan_static_casters(const StaticCasterBatch& batch, Program& program, Steps& steps);
     bool plan_static_glass(
         const StaticGlass& glass, Program& program, const Views& views, Step& next, Steps& steps);

@@ -57,9 +57,7 @@ public:
     template<typename Build>
     Entry get(const Key& key, Build&& build) {
         return find_or_build(
-            key,
-            [&] { return std::make_shared<const Value>(std::forward<Build>(build)()); },
-            true);
+            key, [&] { return std::make_shared<const Value>(std::forward<Build>(build)()); }, true);
     }
 
     // A builder can supply its own immutable entry. A null entry is a cached negative result.

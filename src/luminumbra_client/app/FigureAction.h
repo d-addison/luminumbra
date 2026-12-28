@@ -38,7 +38,7 @@ struct FigureAction {
     float progress = 0;
     bool allowFull = false;
     bool committed = false;
-    bool inHand = false;     // draw/stow custody is independent of animation progress
+    bool inHand = false; // draw/stow custody is independent of animation progress
     // One-shot restoration/late-join boundary: discards pending outgoing crossings and
     // suppresses markers through the restored progress even on an unchanged sequence.
     // Set false on subsequent live pictures.

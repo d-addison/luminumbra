@@ -370,13 +370,13 @@ void ContainerScreen::Ask(Wanted wanted) {
         m_clicks.push_back(wanted);
 }
 
-void ContainerScreen::Move(ItemSpot from) {
+void ContainerScreen::Move(UI::ItemSpot from) {
     const ItemSide other =
         from.side == ItemSide::Pack ? (Chest() ? ItemSide::Chest : ItemSide::Hand) : ItemSide::Pack;
     Move(from, {other});
 }
 
-void ContainerScreen::Move(ItemSpot from, ItemSpot to) {
+void ContainerScreen::Move(UI::ItemSpot from, UI::ItemSpot to) {
     const auto* seen = m_view.At(from);
     if (!seen || seen->name.empty() || from == to)
         return;

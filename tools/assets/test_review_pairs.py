@@ -11,7 +11,8 @@ import unittest
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parent)]
+sys.path[:0] = [str(HERE), str(HERE.parent), str(HERE.parent / "ci")]
+from fault_paths import same_path
 import flip_diff
 from ppm_to_png import png_bytes, write_png
 import review_pairs as review
@@ -97,7 +98,7 @@ class ReviewPairs(unittest.TestCase):
 
         def replace_after_read(path):
             data = read(path)
-            if path == candidate:
+            if same_path(path, candidate):
                 write_png(candidate, 1, 1, WHITE)
             return data
 
@@ -247,7 +248,7 @@ class ReviewPairs(unittest.TestCase):
         def interleave(path):
             nonlocal started
             entries = list(iterdir(path))
-            if path == self.output and not started:
+            if same_path(path, self.output) and not started:
                 # The first writer has already taken a snapshot of the directory.
                 started = True
                 publish(second)

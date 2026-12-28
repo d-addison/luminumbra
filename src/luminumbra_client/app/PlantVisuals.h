@@ -105,7 +105,7 @@ struct PlantVisuals {
         std::shared_ptr<PlanJob> job;
         std::uint64_t base = 0;
         std::uint64_t target = 0;
-        bool grew = false; // the plant was growing when the plan started
+        bool grew = false;         // the plant was growing when the plan started
         std::uint64_t started = 0; // the frame the plan was dispatched in
         std::uint64_t ready = 0;   // the frame it was first seen finished (0: not yet)
         bool expired = false;      // it took too long: the plant takes its new model at once

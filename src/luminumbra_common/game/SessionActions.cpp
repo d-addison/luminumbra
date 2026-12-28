@@ -681,8 +681,8 @@ void SessionActions::Settle(const luminumbra::game::CombatReport& committed,
             if (!boxes || !boxes->PackDepositResult(pending.owner).value_or(false)) {
                 continue;
             }
-        } else if (std::ranges::find(committed.spent, pending.owner,
-                                     &luminumbra::game::CombatSpent::owner) ==
+        } else if (std::ranges::find(
+                       committed.spent, pending.owner, &luminumbra::game::CombatSpent::owner) ==
                    committed.spent.end()) {
             continue;
         }

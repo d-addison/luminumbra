@@ -1928,11 +1928,6 @@ int main(int argc, char* argv[]) {
         scenario_config.preset_json_override = std::move(json_text);
     }
     const ScenarioRunnerFactory scenario_runner_factory = GetScenarioRunnerFactory();
-    const auto flight = Luminumbra::Client::AdmitProfileFlight(scenario_runner_factory, argc, argv);
-    if (flight.refused && !HasCommandLineOption(argc, argv, "--traversal")) {
-        LUMINUMBRA_CORE_ERROR("--profile-fly requires the QA client");
-        return 6;
-    }
     // Refuse unavailable scenarios before any window/GL work.
     if (scenario_config.active() && !scenario_runner_factory) {
         // Exit code for a `--scenario` request against a binary compiled WITHOUT the
@@ -2166,6 +2161,11 @@ int main(int argc, char* argv[]) {
     //  rendering (,  ): opt-in froxel volumetrics tier.
     const auto volumetric_option = GetCommandLineOption(argc, argv, "--volumetric-quality", "");
     std::optional<int> volumetric_override;
+    const auto flight = Luminumbra::Client::AdmitProfileFlight(scenario_runner_factory, argc, argv);
+    if (flight.refused) {
+        LUMINUMBRA_CORE_ERROR("--profile-fly requires the QA client");
+        return 6;
+    }
     g_app.capture.profile_fly_seconds = flight.seconds;
     DeclareProfileFlight(g_app.capture.profile_fly_seconds > 0.0);
     try {

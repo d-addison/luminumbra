@@ -99,7 +99,9 @@ inline std::optional<KitPartRequest> KitItemJoin::PartOf(std::uint32_t type) con
     if (!item || !item->render)
         return std::nullopt;
     const auto part = ParseKitPartReference(item->render->model_id);
-    const auto* pin = part ? pins.Pin(part->kit) : nullptr;
+    if (!part)
+        return std::nullopt;
+    const auto* pin = pins.Pin(part->kit);
     if (!pin)
         return std::nullopt;
     return KitPartRequest{std::string(part->kit), std::string(part->part), *pin};

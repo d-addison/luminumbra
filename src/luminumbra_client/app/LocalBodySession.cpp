@@ -273,11 +273,12 @@ bool LocalBodySession::Join(const glm::vec3& eye, const body::BodyState& like, s
         body::BodyPosture pose;
         pose.phase = pose.goal = 2;
         body::PostureRequest request{.target = body::Stance::Prone};
-        if (m_policy->arms &&
+        if (const auto& arms = m_policy->arms;
+            arms &&
             std::ranges::any_of(m_session.GetGroundObjects().objects(), [](const auto& item) {
                 return (item.second.flags & world::GroundObject::kHeld) != 0;
             })) {
-            const auto& solids = m_policy->arms->carry.solids;
+            const auto& solids = arms->carry.solids;
             request.carried = {solids.shapes.data(), solids.count};
         }
         body::WorkBudget work;

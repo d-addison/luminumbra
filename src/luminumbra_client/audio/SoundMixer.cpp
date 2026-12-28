@@ -441,10 +441,11 @@ struct SoundMixer::Impl {
     }
 
     // Level at the listener before the layer's own offsets.
-    [[nodiscard]] float DistanceDb(const SoundEvent& event, const glm::vec3& position) const {
+    [[nodiscard]] float DistanceDb(const SoundEvent& event,
+                                   const glm::vec3& source_position) const {
         if (!event.spatial)
             return 0.0f;
-        const float distance = glm::length(position - listener.position);
+        const float distance = glm::length(source_position - listener.position);
         if (!(distance < event.max_distance_m))
             return -200.0f;
         // Falls with distance, then eases to nothing over the last fifth of the range.

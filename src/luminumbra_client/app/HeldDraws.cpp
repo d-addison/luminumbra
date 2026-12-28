@@ -221,7 +221,7 @@ void HeldDraws::Update(std::vector<HeldPart> held, KitGroundDraws& ground) {
         const auto pivot = known && model != Box() ? known->pivot : glm::dvec3(0.0);
         item = {part.id, model, pivot, part.position, part.yaw};
     }
-    ground.SetHeld(std::move(held));
+    ground.SetHeld(held);
 }
 
 void HeldDraws::Wear(std::uint64_t body,

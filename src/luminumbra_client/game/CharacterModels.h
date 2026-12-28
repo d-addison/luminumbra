@@ -93,7 +93,8 @@ private:
                      float seconds,
                      App::FigurePlay& play,
                      luminumbra::animation::Pose& out) const;
-    void ApplyLookAndResponse(const App::FigureMotion& motion, App::ActionPlayback* state,
+    void ApplyLookAndResponse(const App::FigureMotion& motion,
+                              App::ActionPlayback* state,
                               luminumbra::animation::Pose& out) const;
     std::shared_ptr<const luminumbra::animation::ActionSet> m_actions;
     luminumbra::animation::ActionStyle m_style = luminumbra::animation::ActionStyle::Realistic;

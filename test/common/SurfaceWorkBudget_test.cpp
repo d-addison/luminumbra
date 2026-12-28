@@ -487,7 +487,8 @@ TEST(SurfaceWorkBudget, NextStoppableBatchEndTakesTheRemainderAndNeverWraps) {
     EXPECT_EQ(budget::NextStoppableBatchEnd(192, 200, 64, {}), std::optional<std::size_t>(200u));
     EXPECT_EQ(budget::NextStoppableBatchEnd(200, 200, 64, {}), std::nullopt);
     EXPECT_EQ(budget::NextStoppableBatchEnd(0, 200, 0, {}), std::nullopt);
-    EXPECT_EQ(budget::NextStoppableBatchEnd(kMax - 1, kMax, 64, {}), std::optional<std::size_t>(kMax));
+    EXPECT_EQ(budget::NextStoppableBatchEnd(kMax - 1, kMax, 64, {}),
+              std::optional<std::size_t>(kMax));
     EXPECT_EQ(budget::NextStoppableBatchEnd(kMax, kMax, 64, {}), std::nullopt);
     std::stop_source stopped;
     stopped.request_stop();

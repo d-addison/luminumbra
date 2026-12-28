@@ -7,7 +7,7 @@ import shutil
 import struct
 import sys
 import unittest
-import wave
+from wave import open as open_wave
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -1098,7 +1098,7 @@ class Submission(Evidence):
 
     def test_dc_audio(self):
         for frames in (1, 400):
-            with wave.open(str(self.root/"ring.wav"), "wb") as w:
+            with open_wave(str(self.root/"ring.wav"), "wb") as w:
                 w.setparams((1, 2, 8000, 0, "NONE", ""))
                 w.writeframes(b"\x01\x00"*frames)
             test_item_admission.Admission.pin_resource(self, "ring", "ring.wav")

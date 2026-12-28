@@ -58,7 +58,7 @@ struct FigurePlay {
     bool actionSlot = true;
     void ResetModel() {
         FigurePlay fresh;
-        fresh.cursor = std::move(cursor);
+        fresh.cursor = cursor;
         fresh.actionSlot = actionSlot;
         *this = std::move(fresh);
     }

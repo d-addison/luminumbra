@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import struct
-import wave
+from wave import open as open_wave
 from pathlib import Path
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "test/fixtures/item_contracts"
@@ -196,7 +196,7 @@ def author(root, broken=False, actor_fault=None, model_fault=None, rigid=False,
         actor_fault = model_fault
     (root/"hand.glb").write_bytes(scene_bytes(True, actor_fault, rigid, alternate))
     (root/"drawing.txt").write_bytes(b"Press the pad to strike the bell. Tap by hand if empty.\n")
-    with wave.open(str(root/"ring.wav"), "wb") as stream:
+    with open_wave(str(root/"ring.wav"), "wb") as stream:
         stream.setparams((1, 2, 8000, 0, "NONE", ""))
         stream.writeframes(struct.pack("<400h", *(int(2000*math.sin(x*.3)) for x in range(400))))
     save(root/"flash.json", {"id": "flash", "kind": "light", "parameters": {"lumens": 2}})

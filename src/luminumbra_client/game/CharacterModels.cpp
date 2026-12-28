@@ -144,7 +144,8 @@ void CharacterFigure::Pose(const App::FigureMotion& motion,
 }
 
 void CharacterFigure::ApplyLookAndResponse(const App::FigureMotion& motion,
-                                           App::ActionPlayback* state, anim::Pose& out) const {
+                                           App::ActionPlayback* state,
+                                           anim::Pose& out) const {
     if (m_head >= 0 && static_cast<std::size_t>(m_head) < out.joints.size()) {
         Pitch(out.joints[static_cast<std::size_t>(m_head)], motion.lying ? 0.0f : -motion.pitch);
     }
@@ -153,9 +154,11 @@ void CharacterFigure::ApplyLookAndResponse(const App::FigureMotion& motion,
         const auto& active = *state->output.clip;
         const auto* upper = m_actions->Find(active.item, active.action, m_style, false);
         if (upper) {
-            const auto layers = std::to_array<anim::BodyPoseLayer>(
-                {{anim::BodyLayerKind::Additive, action->response, action->reference,
-                  &upper->mask, action->responseWeight}});
+            const auto layers = std::to_array<anim::BodyPoseLayer>({{anim::BodyLayerKind::Additive,
+                                                                     action->response,
+                                                                     action->reference,
+                                                                     &upper->mask,
+                                                                     action->responseWeight}});
             anim::EvaluateBodyLayers(out, layers, out, nullptr, nullptr, &state->scratch);
         }
     }
@@ -509,9 +512,9 @@ bool CharacterModels::Publish(const fs::path& directory,
     };
     const auto existing = std::ranges::find_if(m_figures, matchesExisting);
     if ((existing != m_figures.end()) != replace) {
-        errors.push_back("character pack " + name + ": " +
-                         (replace ? "pack or race is not loaded"
-                                  : "duplicate pack or playable race"));
+        errors.push_back(
+            "character pack " + name + ": " +
+            (replace ? "pack or race is not loaded" : "duplicate pack or playable race"));
         return false;
     }
     auto textures = m_textures;

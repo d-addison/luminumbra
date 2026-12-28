@@ -2,7 +2,7 @@
 
 import io
 import struct
-import wave
+from wave import Error as WaveError, open as open_wave
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
@@ -336,7 +336,7 @@ def texture(data, spec):
 
 def pcm(data):
     try:
-        with wave.open(io.BytesIO(data)) as stream:
+        with open_wave(io.BytesIO(data)) as stream:
             frames = stream.getnframes()
             width = stream.getsampwidth()
             size = width*stream.getnchannels()*frames
@@ -360,7 +360,7 @@ def pcm(data):
                 low = np.minimum(low, block.min(axis=0))
                 high = np.maximum(high, block.max(axis=0))
             require((high-low).max() >= .0002*(1 << (width*8-1)), "short or silent PCM")
-    except wave.Error as exc:
+    except WaveError as exc:
         raise Invalid("invalid PCM WAV") from exc
 
 

@@ -864,8 +864,9 @@ float WalkingVerticalSpeed(const JPH::CharacterVirtual& character,
     return grounded ? jump_speed : character.GetLinearVelocity().GetY() + gravity_step;
 }
 
-JPH::Ref<JPH::Shape> FeetCapsule(float half_height, float offset,
-                                  float radius = PhysicsSystem::kCreatureCapsuleRadiusM) {
+JPH::Ref<JPH::Shape> FeetCapsule(float half_height,
+                                 float offset,
+                                 float radius = PhysicsSystem::kCreatureCapsuleRadiusM) {
     const JPH::Ref<JPH::Shape> capsule =
         JPH::CapsuleShapeSettings(half_height, radius).Create().Get();
     return JPH::RotatedTranslatedShapeSettings(

@@ -50,8 +50,8 @@ struct HudGameState {
     ContainerDraws containerDraws;
     ContainerScreen containerScreen;
     CommandResultFeed commandResults; // the frame's command results, drained once, read by all
-    PackSounds packSounds;       // pack moves of the own world that wait for their tick
-    WildfireLooks wildfireLooks; // its burning plants
+    PackSounds packSounds;            // pack moves of the own world that wait for their tick
+    WildfireLooks wildfireLooks;      // its burning plants
     HearthCapture hearthCapture;
     BodyShot bodyShot;                         // a scripted body for photographs, off in play
     Luminumbra::Client::PlayerRace playerRace; // the race this player plays and its body settings

@@ -2145,8 +2145,8 @@ bool process_skinned_gltf(cgltf_data* data,
     };
 
     if (rig.enabled) {
-        if (!PublishRigGeneration(input_path, output_path, rig, clips, rootPaths,
-                                  actionText, joints, writeMesh)) {
+        if (!PublishRigGeneration(
+                input_path, output_path, rig, clips, rootPaths, actionText, joints, writeMesh)) {
             return false;
         }
     } else {
@@ -3280,8 +3280,8 @@ int main(int argc, char* argv[]) {
                                           Luminumbra::Kit::LodBuild* lods) {
             return ProcessMesh(input, output, kit, lods, materials);
         };
-        const bool compiled = Luminumbra::Kit::CompileKit(
-            argv[1], argv[2], argv[4], argv[5], withLibrary, compile);
+        const bool compiled =
+            Luminumbra::Kit::CompileKit(argv[1], argv[2], argv[4], argv[5], withLibrary, compile);
         return compiled ? 0 : 1;
     }
     if (argc < 3) {

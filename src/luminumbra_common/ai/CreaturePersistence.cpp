@@ -424,9 +424,8 @@ public:
     void ref(const char* name, entt::entity& value) {
         ++fields;
         if (!reading) {
-            const auto [kind, id] = context.ecology
-                                        ? EcologyReference(*context.registry, value)
-                                        : DurableReference(*context.registry, value);
+            const auto [kind, id] = context.ecology ? EcologyReference(*context.registry, value)
+                                                    : DurableReference(*context.registry, value);
             data[name] = {{"kind", kind}, {"id", id}};
             return;
         }

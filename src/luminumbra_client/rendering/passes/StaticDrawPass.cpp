@@ -384,10 +384,10 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
     return stats;
 }
 
-StaticDrawStats StaticDrawPass::PrepareCasters(
-    const RenderView& view,
-    const std::shared_ptr<const StaticDrawSnapshot>& snapshot,
-    const TexturePoolConfig& pool) {
+StaticDrawStats
+StaticDrawPass::PrepareCasters(const RenderView& view,
+                               const std::shared_ptr<const StaticDrawSnapshot>& snapshot,
+                               const TexturePoolConfig& pool) {
     auto& impl = *m_impl;
     Impl::ScratchReset reset{impl};
     StaticDrawStats stats;

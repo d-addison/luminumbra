@@ -234,10 +234,8 @@ TEST(GBufferDraw, StandInRendersAfterModelDestructionBeforeTheNextUpdate) {
         float scale() const override {
             return 1.0f;
         }
-        void Pose(const app::FigureMotion&,
-                  float,
-                  app::FigurePlay&,
-                  anim::Pose& out) const override {
+        void
+        Pose(const app::FigureMotion&, float, app::FigurePlay&, anim::Pose& out) const override {
             out = anim::MakeBindPose(skeleton());
         }
         std::string file;

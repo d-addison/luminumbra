@@ -5668,8 +5668,12 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                                                 int collision_radius,
                                                 int render_lod0_radius,
                                                 const std::stop_token& stop) {
-    return PrepareSurfaceNear(
-               world_pos, physics_system, surface_radius, collision_radius, render_lod0_radius, stop)
+    return PrepareSurfaceNear(world_pos,
+                              physics_system,
+                              surface_radius,
+                              collision_radius,
+                              render_lod0_radius,
+                              stop)
         .run();
 }
 

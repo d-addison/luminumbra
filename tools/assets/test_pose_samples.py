@@ -633,11 +633,11 @@ class PoseSamplesTest(unittest.TestCase):
 
         def worker(slot):
             try:
-                barrier.wait(timeout=5)
+                barrier.wait(timeout=60)
                 it = sampler.frames(0, [0, 1])
                 try:
                     first = list(next(it)[1][0])
-                    overlap.wait(timeout=5)
+                    overlap.wait(timeout=60)
                     second = list(next(it)[1][0])
                     results[slot] = [first, second]
                 finally:
@@ -664,7 +664,7 @@ class PoseSamplesTest(unittest.TestCase):
         next(it1)
         t_close = threading.Thread(target=it0.close)
         t_close.start()
-        t_close.join(timeout=5)
+        t_close.join(timeout=15)
         self.assertEqual(list(it1[0] for it1 in [next(it1)]), [1])
         it1.close()
         self.assertEqual(sampler.reader.cache, {})

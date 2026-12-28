@@ -22,7 +22,7 @@ class GameSession;
 enum class SessionInputKind : std::uint8_t {
     Command = 2,
     Body = 3,
-    Action = 4, // one SessionAction, then a Body input or nothing
+    Action = 4,  // one SessionAction, then a Body input or nothing
     Guarded = 5, // one SessionAction and its SessionGuard, then a Body input or nothing
 };
 

@@ -28,12 +28,12 @@ struct StartChoice {
     bool capped = false;   // a cap (candidates or walked cells) ended the search
     bool recorded = false; // a saved world's start, pinned (RecordStart); nothing else is set
     bool trapped = false;  // the walkable ground around `position` is a closed pocket
-    int candidates = 0;  // judged
-    int rank = 0;        // 0 to kMaxRank: how many of the rules the chosen candidate meets
-    float reach_m = 0;   // straight-line distance the walkable ground carries the player
-    float path_m = 0;    // walk to the landmark
-    float relief_m = 0;  // landmark height above the start
-    Vec3 summit{};       // the landmark, valid when path_m > 0
+    int candidates = 0;    // judged
+    int rank = 0;          // 0 to kMaxRank: how many of the rules the chosen candidate meets
+    float reach_m = 0;     // straight-line distance the walkable ground carries the player
+    float path_m = 0;      // walk to the landmark
+    float relief_m = 0;    // landmark height above the start
+    Vec3 summit{};         // the landmark, valid when path_m > 0
 };
 
 inline constexpr int kStartMaxRank = 6;

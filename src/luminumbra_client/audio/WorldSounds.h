@@ -223,7 +223,7 @@ struct FireSource {
     float fuel = 0.0f; // Fractions in [0, 1].
     float moisture = 0.0f;
     float embers = 0.0f;
-    float heat = 0.0f; // Of the flame, or of an object that has not caught yet.
+    float heat = 0.0f;     // Of the flame, or of an object that has not caught yet.
     float wind_mps = 0.0f; // At the fire, independent of shelter around the listener.
     // The reporter measured rain, shelter and wind at this fire: `moisture` and `wind_mps`
     // already hold them and nobody samples the weather for it again.

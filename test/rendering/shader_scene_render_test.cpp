@@ -2871,7 +2871,6 @@ protected:
         glUniform1f(Uniform("u_fadeStart"), 10);
         glUniform1f(Uniform("u_fadeEnd"), 20);
         glUniform3f(Uniform("u_sunColor"), 1, 1, 1);
-        glUniform1f(Uniform("u_sunIntensity"), 2);
         glUniform3f(Uniform("u_moonDir"), 0, 1, 0);
         glUniform3f(Uniform("u_ambientColor"), .05f, .05f, .05f);
 

@@ -59,8 +59,7 @@ public:
     void UseWallProbe(WallProbe probe) {
         m_wall = std::move(probe);
     }
-    using ActionSource =
-        std::function<const FigureAction*(const luminumbra::body::BodyKey&)>;
+    using ActionSource = std::function<const FigureAction*(const luminumbra::body::BodyKey&)>;
     void UseActions(ActionSource source) {
         m_actions = std::move(source);
     }

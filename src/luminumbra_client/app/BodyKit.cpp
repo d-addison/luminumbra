@@ -138,9 +138,12 @@ BodyKit LoadBodyKit(const std::filesystem::path& manifestPath,
             sources.push_back({extra.name, extra.clip.get()});
         }
         try {
-            kit.actions = std::make_shared<const anim::ActionSet>(anim::ReadActionSet(
-                bytes, kit.manifestSha256, generation.companion,
-                anim::BuildSkeleton(generation.mesh), sources));
+            kit.actions = std::make_shared<const anim::ActionSet>(
+                anim::ReadActionSet(bytes,
+                                    kit.manifestSha256,
+                                    generation.companion,
+                                    anim::BuildSkeleton(generation.mesh),
+                                    sources));
         } catch (const std::exception& e) {
             Refuse("kit.actions", e.what());
         }

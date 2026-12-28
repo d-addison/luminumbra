@@ -134,9 +134,9 @@ class CheckPlacesTest(unittest.TestCase):
         self.assertFails("calm area", mutate=lambda a: a["things"][0].update(x_mm=0, z_mm=-3500))
 
     def test_surface_things_may_sit_over_a_line(self):
-        def top(a):
+        def on_surface(a):
             a["things"][0].update(x_mm=-1000, z_mm=0, support="surface", support_y_mm=700, y_mm=700)
-        self.assertEqual(self.failures(mutate=top), [])
+        self.assertEqual(self.failures(mutate=on_surface), [])
 
     def test_floating_thing(self):
         self.assertFails("floats", mutate=lambda a: a["things"][0].update(y_mm=200))

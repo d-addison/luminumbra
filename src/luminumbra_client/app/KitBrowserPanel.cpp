@@ -272,8 +272,8 @@ bool KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
                     throw std::runtime_error("Native resolution unavailable for kit preview.");
                 renderer.set_authored_static_draws(std::move(draws));
                 if (overlay && !capture) {
-                    const auto projection = camera.GetProjectionMatrix(
-                        static_cast<int>(width), static_cast<int>(height));
+                    const auto projection = camera.GetProjectionMatrix(static_cast<int>(width),
+                                                                       static_cast<int>(height));
                     DrawBounds(frame, glm::dmat4(projection) * view);
                 }
                 return shown;

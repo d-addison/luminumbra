@@ -51,7 +51,7 @@ struct WorldKitContent {
     std::optional<WorldContentKit> cover;
     // Surface pages for the cover cards, or empty: cards keep the procedural blade.
     std::optional<Rendering::CoverSurface> coverSurface;
-    std::map<std::string, Model> plants; // Part id to its model. Cards cover the rest.
+    std::map<std::string, Model> plants;        // Part id to its model. Cards cover the rest.
     std::map<std::string, Model> glowingPlants; // Same geometry, rare luminous sites only.
     std::optional<Trees> trees;
     std::vector<Model> rocks;

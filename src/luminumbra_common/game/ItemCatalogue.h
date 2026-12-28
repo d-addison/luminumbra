@@ -121,7 +121,8 @@ struct ItemDefinition {
     [[nodiscard]] bool Accepts(ItemState state, std::uint32_t despawn) const {
         using Luminumbra::Containers::ItemStateKind;
         if (kind == ItemKind::Cell) {
-            return despawn == 0 && state.Fits(ItemStateKind::Cell) && cell->Allows(state.cell);
+            return despawn == 0 && cell && state.Fits(ItemStateKind::Cell) &&
+                   cell->Allows(state.cell);
         }
         if (kind == ItemKind::Tool && socket) {
             return despawn == 0 && state.Fits(ItemStateKind::SocketTool) &&

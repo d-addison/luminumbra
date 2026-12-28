@@ -363,7 +363,7 @@ def debugger_commands():
     commands = ["r @$t0=0", "r @$t1=0"]
 
     def observe_call(symbol, action):
-        escaped = action.replace('"', r'\"')
+        escaped = action.replace("\\", r"\\").replace('"', r'\"')
         commands.append(f'bp {symbol} "{escaped}; gc"')
 
     observe_call("acoustic_spatializer_test!AudioProbeWindow",

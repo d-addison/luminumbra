@@ -24,7 +24,7 @@ namespace Luminumbra::world {
 enum class PropHandling : std::uint8_t;
 enum class SessionActionKind : std::uint8_t;
 struct PropHandsReport;
-}
+} // namespace Luminumbra::world
 
 namespace Luminumbra::Client::Audio {
 

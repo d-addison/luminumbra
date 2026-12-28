@@ -22,8 +22,8 @@ bool ValidId(std::string_view id) {
 // A file inside the pack: relative, forward slashes, nothing that climbs out.
 bool InsidePack(const std::string& path) {
     if (path.empty() || path.size() > 200 || path.front() == '/' ||
-        path.find('\0') != std::string::npos ||
-        path.find('\\') != std::string::npos || path.find(':') != std::string::npos)
+        path.find('\0') != std::string::npos || path.find('\\') != std::string::npos ||
+        path.find(':') != std::string::npos)
         return false;
     std::size_t start = 0;
     while (start <= path.size()) {

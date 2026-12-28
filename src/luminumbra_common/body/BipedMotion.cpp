@@ -9,8 +9,8 @@ namespace luminumbra::body {
 namespace {
 // A cycle covers two contacts. Preserve each gait's cadence when tuning its speed,
 // then scale the cycle by the actual rig's stride in StrideUm.
-constexpr std::array<int, 4> Strides(
-    const std::array<int, 4>& speeds, const std::array<int, 4>& steps_per_minute) {
+constexpr std::array<int, 4> Strides(const std::array<int, 4>& speeds,
+                                     const std::array<int, 4>& steps_per_minute) {
     std::array<int, 4> ppm{};
     for (std::size_t i = 0; i < ppm.size(); ++i)
         ppm[i] = static_cast<int>(

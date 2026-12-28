@@ -80,8 +80,7 @@ inline constexpr float kStillSpeed = 0.15f;
 }
 
 [[nodiscard]] constexpr bool IsStepCycle(Move move) {
-    return move == Move::Walk || move == Move::Jog || move == Move::Run ||
-           move == Move::CrouchWalk;
+    return move == Move::Walk || move == Move::Jog || move == Move::Run || move == Move::CrouchWalk;
 }
 
 [[nodiscard]] Move ChooseMove(const MoveInput& input, const MoveSpeeds& speeds);

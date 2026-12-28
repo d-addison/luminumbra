@@ -17254,8 +17254,7 @@ TEST(GameSessionHeadlessWorldTest, CallbackWaterSettlesForEmptyPlantAndCreatureT
                 ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f});
             } else if (participant == 2) {
                 auto& registry = session.GetRegistry();
-                const auto creature =
-                    Luminumbra::simulation::CreateSimulationParticipant(registry);
+                const auto creature = Luminumbra::simulation::CreateSimulationParticipant(registry);
                 registry.emplace<C::TransformComponent>(creature);
                 registry.emplace<C::MortalComponent>(creature);
                 registry.emplace<C::CreatureComponent>(creature);

@@ -428,9 +428,6 @@ PYTHON_SELF_CHECKS = {
     "tools/assets/test_asset_kit.py": ("tools/assets/test_asset_kit.py",),
     "tools/assets/matlib.py": ("tools/assets/test_matlib.py",),
     "tools/assets/test_matlib.py": ("tools/assets/test_matlib.py",),
-    "tools/assets/character_look_check.py": ("tools/assets/test_character_look_check.py",),
-    "tools/assets/character_runtime.py": ("tools/assets/test_character_look_check.py",),
-    "tools/assets/test_character_look_check.py": ("tools/assets/test_character_look_check.py",),
     "tools/assets/ground_textures.py": ("tools/assets/test_ground_textures.py",),
     "tools/assets/ground_preview.py": ("tools/assets/test_ground_textures.py",),
     "tools/assets/test_ground_textures.py": ("tools/assets/test_ground_textures.py",),
@@ -576,6 +573,7 @@ NATIVE_PYTHON_INPUTS = frozenset({
     "tools/assets/matlib.py", "tools/assets/test_matlib.py", "tools/assets/asset_kit.py", "tools/assets/physical_materials.py",
     "tools/assets/cover_surface.py",
     "tools/ui/check_l10n_a11y.py",
+    "tools/blender/authoring/probes/test_probes.py",
 })
 SERVER_PERF_PYTHON_PREFIXES = ("tools/perf/", "tools/persistence/")
 
@@ -802,7 +800,8 @@ def tracked_paths(root: Path) -> list[str]:
 
 def _python_runner(argv: list[str]) -> tuple[set[str], list[tuple[PurePosixPath, str]]]:
     """Recognize script execution and unittest discovery, not arbitrary .py arguments."""
-    if not argv or not re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?|\$\{Python3?_EXECUTABLE\}", argv[0]):
+    if not argv or not re.fullmatch(
+            r"python(?:3(?:\.\d+)?)?(?:\.exe)?|\$\{Python3?_EXECUTABLE\}|\$\{_vl_python\}", argv[0]):
         return set(), []
     index = 1
     while index < len(argv):

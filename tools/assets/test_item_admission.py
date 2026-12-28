@@ -7,7 +7,7 @@ import os
 import struct
 import sys
 import unittest
-import wave
+from wave import open as open_wave
 from pathlib import Path
 
 import numpy as np
@@ -245,7 +245,7 @@ class Admission(Evidence):
         self.result("animation.clips", code=1)
 
     def test_silent_rebound_wav(self):
-        with wave.open(str(self.root/"ring.wav"), "wb") as w:
+        with open_wave(str(self.root/"ring.wav"), "wb") as w:
             w.setparams((1, 2, 8000, 0, "NONE", ""))
             w.writeframes(bytes(256))
         self.pin_resource("ring", "ring.wav")

@@ -365,7 +365,9 @@ std::optional<Vec3> PromotedPosition(const entt::registry& registry,
 std::function<bool(const Vec3&)> ResidentOccupied(std::span<const Resident> people) {
     if (people.empty())
         return {};
-    return [people](const Vec3& at) { return Residents::Blocks(people, at, at); };
+    return [people](const Vec3& at) {
+        return Residents::Blocks(people, at, at);
+    };
 }
 
 void RestoreFull(entt::registry& registry,
