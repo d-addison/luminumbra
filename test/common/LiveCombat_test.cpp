@@ -317,7 +317,8 @@ TEST(ItemInSight, WaitingDropsRemainTargetableOutsideTheActionRange) {
     const std::deque<GroundObject> waiting{item};
     for (const bool room : {true, false}) {
         const auto target = Luminumbra::Client::ItemInSight(ground, eye, front, &waiting, room);
-        ASSERT_TRUE(target);
+        if (!target)
+            FAIL() << "Expected a waiting drop in sight";
         EXPECT_EQ(*target, item);
     }
     EXPECT_FALSE(Luminumbra::Client::ItemInSight(ground, eye, front));
@@ -335,7 +336,8 @@ TEST_F(LiveCombatTest, BodyGrabsRecoverWaitingDropsAtCapacity) {
     const Vec3 eye = Support::StandingEye(*session, 100.0f, 100.0f);
     const Vec3 front = glm::normalize(Vec3(first.x_mm, first.y_mm, first.z_mm) * 0.001f - eye);
     const auto target = Luminumbra::Client::ItemInSight(*session, eye, front);
-    ASSERT_TRUE(target);
+    if (!target)
+        FAIL() << "Expected the first waiting drop in sight";
     EXPECT_EQ(target->id, first.id);
     ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(target->id))}, {2, Input(2, Grab(target->id))}}));
     ASSERT_EQ(session->BodyCombat().taken.size(), 1u);
@@ -383,7 +385,8 @@ TEST_F(LiveCombatTest, BodyGrabsRecoverWaitingDropsAtCapacity) {
     ASSERT_TRUE(session->Thrown()->Flies(first.id));
     ASSERT_EQ(session->GroundPickupRoom(), 1u);
     const auto next = Luminumbra::Client::ItemInSight(*session, eye, front);
-    ASSERT_TRUE(next);
+    if (!next)
+        FAIL() << "Expected the ground item in sight";
     ASSERT_EQ(next->id, ground_id);
     ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(next->id))}}));
     EXPECT_EQ(Hands(1).object, luminumbra::game::GroundItemKey(ground_id));
@@ -872,11 +875,13 @@ TEST(ThrownHits, TheNearerTargetIsStruckAndNotTheLowerNumber) {
     };
     const std::array near_last{target(1, 230, -360), target(2, 210, 360)};
     const auto struck = FirstStruck(near_last, {0, 900, 0}, {400, 900, 0}, 60);
-    ASSERT_TRUE(struck);
+    if (!struck)
+        FAIL() << "Expected to strike the nearer target";
     EXPECT_EQ(struck->target.id, 2u);
     const std::array tie{target(8, 210, 360), target(5, 210, -360)};
     const auto first = FirstStruck(tie, {0, 900, 0}, {400, 900, 0}, 60);
-    ASSERT_TRUE(first);
+    if (!first)
+        FAIL() << "Expected a strike in a tie";
     EXPECT_EQ(first->target.id, 5u) << "an exact tie goes by the number";
 }
 
@@ -966,7 +971,8 @@ TEST_F(LiveCombatTest, ProneSwingUsesTuckedHandHeightAndClearsLowObstacle) {
     ASSERT_TRUE(session->GetPhysicsSystem()->register_collision_solid(tucked));
     ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
     const auto hit = Hit();
-    ASSERT_TRUE(hit.has_value());
+    if (!hit)
+        FAIL() << "Expected contact with the world";
     EXPECT_EQ(hit->contact.layer, body::ContactLayer::World);
 }
 
@@ -1000,7 +1006,8 @@ TEST_F(LiveCombatTest, ProneGuardUsesTuckedHandHeightAboveGround) {
     // whereas an untucked underground guard [-250, 350] mm misses completely.
     ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}, Holding(2)}));
     const auto hit = Hit(2);
-    ASSERT_TRUE(hit.has_value());
+    if (!hit)
+        FAIL() << "Expected a blocked hit";
     EXPECT_EQ(hit->defense, body::Defense::Block);
 }
 

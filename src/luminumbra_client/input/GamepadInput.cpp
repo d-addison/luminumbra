@@ -501,9 +501,9 @@ void GamepadInput::ApplyTool(GamepadFrame& frame) {
             continue;
         }
         off |= others;
-        if (*button == GamepadButton::LeftTrigger) {
+        if (button == GamepadButton::LeftTrigger) {
             frame.left_trigger = 0.0f;
-        } else if (*button == GamepadButton::RightTrigger) {
+        } else if (button == GamepadButton::RightTrigger) {
             frame.right_trigger = 0.0f;
         }
     }

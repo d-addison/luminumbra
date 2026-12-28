@@ -19,7 +19,9 @@
 #include <cmath>
 #include <cstdint>
 #include <numbers>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace Luminumbra::Client::Audio;
@@ -300,6 +302,13 @@ VoiceCaptionTable Captions() {
     return {{{"speech.l0", "aa bb"}, {"speech.l1", "cc dd"}}};
 }
 
+std::size_t ClipIndex(const VoicePackStore& store, std::string_view id) {
+    const auto clip = store.Find(id);
+    if (!clip)
+        throw std::runtime_error("Missing voice clip " + std::string(id));
+    return *clip;
+}
+
 struct Heard {
     std::vector<SpeechLineFrame> frames;
     std::vector<SpeechCaption> captions;
@@ -342,7 +351,7 @@ protected:
 TEST_F(SpeechPlaybackTest, ASaidLineIsHeardAtItsLevelCaptionedAndEndsOnceAtItsEnd) {
     const Heard heard = Run(1.5, [&](double t) {
         if (t == 0.0) {
-            EXPECT_TRUE(playback.Say({.clip = *store.Find("l0"), .speaker = 1}));
+            EXPECT_TRUE(playback.Say({.clip = ClipIndex(store, "l0"), .speaker = 1}));
         }
     });
     const double level = DefaultRoleMix(SoundRole::Voice).level_lufs - 6.0; // The file's gain.
@@ -383,10 +392,10 @@ TEST_F(SpeechPlaybackTest, ANewLineOfTheSameSpeakerEndsTheEarlierOneWhereItWas) 
     std::size_t most_at_once = 0;
     const Heard heard = Run(1.5, [&](double t) {
         if (t == 0.0) {
-            EXPECT_TRUE(playback.Say({.clip = *store.Find("l0"), .speaker = 1}));
+            EXPECT_TRUE(playback.Say({.clip = ClipIndex(store, "l0"), .speaker = 1}));
         }
         if (std::abs(t - 0.2) < 1e-9) {
-            EXPECT_TRUE(playback.Say({.clip = *store.Find("l1"), .speaker = 1}));
+            EXPECT_TRUE(playback.Say({.clip = ClipIndex(store, "l1"), .speaker = 1}));
         }
         most_at_once = std::max(most_at_once, playback.PlayingCount());
     });
@@ -404,7 +413,8 @@ TEST_F(SpeechPlaybackTest, ANewLineOfTheSameSpeakerEndsTheEarlierOneWhereItWas) 
 TEST_F(SpeechPlaybackTest, ALineTakenAwayMidwayEndsInterruptedAndFiresNothingMore) {
     const Heard heard = Run(1.0, [&](double t) {
         if (t == 0.0) {
-            EXPECT_TRUE(playback.Say({.clip = *store.Find("l0"), .speaker = 1, .event_id = 77}));
+            EXPECT_TRUE(
+                playback.Say({.clip = ClipIndex(store, "l0"), .speaker = 1, .event_id = 77}));
         }
         if (std::abs(t - 0.04) < 1e-9)
             rig.mixer->Reject(77); // The mixer fades it out in 80 ms; the file runs to 500 ms.
@@ -428,7 +438,7 @@ TEST_F(SpeechPlaybackTest, ACaptionWhoseFirstCrossingIsInTheLastFrameIsNotLost) 
     // One update starts the line, then none while it plays out: the next one is a long hitch.
     (void)RenderOffline(*rig.mixer, 1.5, [&](double t) {
         if (t == 0.0) {
-            EXPECT_TRUE(playback.Say({.clip = *store.Find("l0"), .speaker = 1}));
+            EXPECT_TRUE(playback.Say({.clip = ClipIndex(store, "l0"), .speaker = 1}));
             (void)playback.Update(static_cast<float>(kBlockSeconds));
         }
     });
@@ -448,8 +458,8 @@ TEST(SpeechLifetime,
     {
         SpeechPlayback playback(
             *rig.mixer, store, rig.slots, Captions(), SpeechConfig{.worker = false});
-        ASSERT_TRUE(playback.Say({.clip = *store.Find("l0"), .speaker = 1}));
-        ASSERT_TRUE(playback.Say({.clip = *store.Find("l1"), .speaker = 2}));
+        ASSERT_TRUE(playback.Say({.clip = ClipIndex(store, "l0"), .speaker = 1}));
+        ASSERT_TRUE(playback.Say({.clip = ClipIndex(store, "l1"), .speaker = 2}));
         for (int i = 0; i < 3; ++i) {
             (void)playback.Update(0.01f);
             rig.mixer->Update(0.01f);
@@ -495,7 +505,8 @@ TEST(SpeechCaptions, OnlyTheRightLocaleWithinTheLimitsIsAccepted) {
         };
     const auto parsed =
         ParseVoiceCaptions(text("luminumbra.locale.v1", "xx", {{"k", "aa bb"}}), "xx");
-    ASSERT_TRUE(parsed.has_value());
+    if (!parsed)
+        FAIL() << "Expected valid captions";
     EXPECT_EQ(parsed->strings.at("k"), "aa bb");
     EXPECT_FALSE(ParseVoiceCaptions(text("luminumbra.locale.v1", "yy", {{"k", "a"}}), "xx"));
     EXPECT_FALSE(ParseVoiceCaptions(text("other.v1", "xx", {{"k", "a"}}), "xx"));
@@ -576,7 +587,8 @@ TEST(VoiceMaskFilterAudio, TheCutoffIsTheEnginesOnePoleLowPassAtThatFrequency) {
 TEST(VoiceMaskFilterAudio, CoverChoosesTheCutoffOfTheSlotsLowPassCurveExactlyAndZeroIsOpen) {
     const SoundLibrary library = WithSpeechSlots(BaseLibrary());
     const auto slots = FindSpeechSlots(library);
-    ASSERT_TRUE(slots.has_value());
+    if (!slots)
+        FAIL() << "Expected speech slots";
     const SoundCurve& curve = library.Events()[(*slots)[0].event]
                                   .layers[0]
                                   .modulation[static_cast<std::size_t>(SoundParameter::Cover)]
@@ -622,7 +634,7 @@ TEST_F(SpeechPlaybackTest, ARequestsMaskFilterIsAppliedToTheLineItStarts) {
     const Heard heard = Run(1.5, [&](double t) {
         if (t == 0.0) {
             EXPECT_TRUE(
-                playback.Say({.clip = *store.Find("l0"),
+                playback.Say({.clip = ClipIndex(store, "l0"),
                               .speaker = 1,
                               .mask_filter = VoiceMaskFilter{1.0f, kOpenLowpassHz, -6.0f}}));
         }
@@ -635,7 +647,7 @@ TEST_F(SpeechPlaybackTest, ARequestsMaskFilterIsAppliedToTheLineItStarts) {
 TEST_F(SpeechPlaybackTest, ALineSlowedByItsMaskStillEndsOnceAtItsOwnEndInLineTime) {
     const Heard heard = Run(1.8, [&](double t) {
         if (t == 0.0) {
-            EXPECT_TRUE(playback.Say({.clip = *store.Find("l0"),
+            EXPECT_TRUE(playback.Say({.clip = ClipIndex(store, "l0"),
                                       .speaker = 1,
                                       .mask_filter = VoiceMaskFilter{0.5f, kOpenLowpassHz, 0.0f}}));
         }

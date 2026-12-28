@@ -113,7 +113,8 @@ Place(const Json& row, const ItemCatalogue& items, const Containers::ContainerTa
                           .max = Number(entry.at("max"), 1, Containers::kMaxStackCount),
                           .recovered = individual};
         if (entry.contains("charge")) {
-            Require(item->cell.has_value(), "only a power cell has a charge");
+            if (!item->cell)
+                throw std::invalid_argument("only a power cell has a charge");
             one.charge = Number(entry.at("charge"), 0, item->cell->capacity);
         }
         if (entry.contains("damaged")) {

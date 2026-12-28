@@ -555,7 +555,8 @@ void HeadlessAudioTest::ReloadAndCancelSoak(bool master) {
             auto* mixer = manager.Sounds();
             ASSERT_NE(mixer, nullptr);
             const auto wind = mixer->Library().Find("wind");
-            ASSERT_TRUE(wind.has_value());
+            if (!wind)
+                FAIL() << "Missing wind event";
             wind_handle = mixer->Sustain(1, {.event = *wind});
             ASSERT_TRUE(wind_handle);
         }
@@ -648,7 +649,8 @@ TEST_F(HeadlessAudioTest, MasterReloadRepeatsSynthesizedOutput) {
         auto* mixer = harness.Manager().Sounds();
         ASSERT_NE(mixer, nullptr);
         const auto wind = mixer->Library().Find("wind");
-        ASSERT_TRUE(wind.has_value());
+        if (!wind)
+            FAIL() << "Missing wind event";
         const auto wind_handle = mixer->Sustain(1, {.event = *wind});
         ASSERT_TRUE(wind_handle);
         out.clear();
@@ -696,7 +698,8 @@ TEST_F(HeadlessAudioTest, FileBackedMixerLayerUsesTrackedVfsAndCleanlyDrains) {
         EXPECT_EQ(files.opens.load(), 1u);
         EXPECT_EQ(harness.Resources().files, 0u);
         const auto chime = mixer->Library().Find("chime");
-        ASSERT_TRUE(chime.has_value());
+        if (!chime)
+            FAIL() << "Missing chime event";
         const auto handle = mixer->Play({.event = *chime});
         ASSERT_TRUE(handle);
         out.clear();

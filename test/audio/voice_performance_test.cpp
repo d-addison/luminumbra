@@ -62,7 +62,8 @@ void ExpectRefused(const std::vector<std::uint8_t>& bytes, const std::string& re
 
 TEST(VoicePerformance, ReadsEveryFieldOfTheGoldenBytes) {
     const auto result = ParseVoicePerformance(Golden());
-    ASSERT_TRUE(result.performance.has_value()) << result.error;
+    if (!result.performance)
+        FAIL() << result.error;
     EXPECT_EQ(*result.performance, GoldenModel());
 }
 
@@ -79,7 +80,8 @@ TEST(VoicePerformance, ALineWithoutMaskStyleOrContourReadsBack) {
     model.pitch_cst.clear();
     model.loudness_cdb.clear();
     const auto result = ParseVoicePerformance(WritePerformanceFile(model));
-    ASSERT_TRUE(result.performance.has_value()) << result.error;
+    if (!result.performance)
+        FAIL() << result.error;
     EXPECT_EQ(*result.performance, model);
 }
 
@@ -248,7 +250,8 @@ TEST(VoicePerformance, DamagedFilesAreRefusedOrReadBackCleanlyAndNeverCrash) {
         const auto result = ParseVoicePerformance(bytes);
         if (result.performance) {
             const auto again = ParseVoicePerformance(WritePerformanceFile(*result.performance));
-            ASSERT_TRUE(again.performance.has_value()) << again.error;
+            if (!again.performance)
+                FAIL() << again.error;
             EXPECT_EQ(*again.performance, *result.performance);
         } else {
             EXPECT_FALSE(result.error.empty());

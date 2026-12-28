@@ -80,7 +80,7 @@ inline std::unique_ptr<GameSession>
 SessionBodyWorld(const std::string& root,
                  JobSystem& jobs,
                  world::SessionPlayers& players,
-                 std::vector<luminumbra::foliage::SpeciesTemplate> species = {},
+                 const std::vector<luminumbra::foliage::SpeciesTemplate>& species = {},
                  const std::function<void(GameSession&)>& before_open = {},
                  bool persistent = false) {
     auto game = std::make_unique<GameSession>(world::OwnerContinuationOptions{

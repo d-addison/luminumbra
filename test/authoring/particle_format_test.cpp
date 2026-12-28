@@ -187,7 +187,8 @@ TEST(ParticleFormat, DefaultsComeFromSchemaWithoutRewritingTheSource) {
     effect["attachments"] =
         Json::array({{{"kind", "sound"}, {"event", "ring"}, {"anchor", "source"}}});
     const auto result = Parse(effect);
-    ASSERT_TRUE(result.system.has_value());
+    if (!result.system)
+        FAIL() << Json(result.diagnostics).dump();
     const auto& schema = ParticleSystemSchema();
     const auto& rules = schema.at("$defs");
     const auto& system = *result.system;
@@ -209,7 +210,8 @@ TEST(ParticleFormat, ParameterSitesAndLinearCurves) {
     auto effect = Effect();
     auto& modules = effect.at("emitters").front().at("modules");
     const auto implicit = Parse(effect);
-    ASSERT_TRUE(implicit.system.has_value());
+    if (!implicit.system)
+        FAIL() << Json(implicit.diagnostics).dump();
     const auto& curves = implicit.system->emitters().front().modules.at(2).curves;
     ASSERT_EQ(curves.size(), 2u);
     EXPECT_EQ(curves.front().field, "color");
@@ -226,7 +228,8 @@ TEST(ParticleFormat, ParameterSitesAndLinearCurves) {
     EXPECT_EQ(ParticleCurve{}.sample(0.5), (std::array<double, 3>{0, 0, 0}));
     modules.at(2)["interpolation"] = "linear";
     const auto named = Parse(effect);
-    ASSERT_TRUE(named.system.has_value());
+    if (!named.system)
+        FAIL() << Json(named.diagnostics).dump();
     const auto& life = named.system->emitters().front().modules.at(2);
     EXPECT_DOUBLE_EQ(life.curves.back().sample(0.75).front(), 0.375);
 
@@ -355,7 +358,8 @@ TEST(ParticleFormat, InputCurvesPhasesAndQuality) {
         "max_displacement_px":2}
     ])json");
     const auto parsed = Parse(effect);
-    ASSERT_TRUE(parsed.system) << Json(parsed.diagnostics).dump();
+    if (!parsed.system)
+        FAIL() << Json(parsed.diagnostics).dump();
     const auto& curves = parsed.system->emitters().front().modules.front().curves;
     ASSERT_EQ(curves.size(), 1u);
     EXPECT_EQ(curves.front().input, "heat");
@@ -399,7 +403,8 @@ TEST(ParticleFormat, IdsAreOptionalStableAndFileWide) {
     ASSERT_TRUE(Parse(effect).system.has_value());
     std::swap(emitters.front(), emitters.back());
     const auto result = Parse(effect);
-    ASSERT_TRUE(result.system.has_value());
+    if (!result.system)
+        FAIL() << Json(result.diagnostics).dump();
     EXPECT_EQ(result.system->emitters().back().modules.front().id, "origin");
     RejectChange(effect, "/emitters/1/id", "leaf", "duplicate_id");
     RejectChange(effect, "/emitters/1/modules/0/id", "tone", "duplicate_id");
@@ -501,7 +506,8 @@ std::uint32_t Word(const std::vector<std::uint8_t>& bytes, std::size_t at) {
 TEST(ParticleFormat, RoundTripDigestAndEditorIsolation) {
     auto effect = Effect();
     const auto parsed = Parse(effect);
-    ASSERT_TRUE(parsed.system.has_value());
+    if (!parsed.system)
+        FAIL() << Json(parsed.diagnostics).dump();
     const auto bytes = BakeParticleSystem(*parsed.system);
     EXPECT_EQ(bytes, BakeParticleSystem(*parsed.system));
     ASSERT_GT(bytes.size(), 92u);
@@ -523,18 +529,21 @@ TEST(ParticleFormat, RoundTripDigestAndEditorIsolation) {
 
     effect["editor"] = {{"notes", "free text"}, {"positions", {1, 2}}, {"handles", nullptr}};
     const auto edited = Parse(effect);
-    ASSERT_TRUE(edited.system.has_value());
+    if (!edited.system)
+        FAIL() << Json(edited.diagnostics).dump();
     EXPECT_TRUE(Json::parse(edited.system->formatted()).contains("editor"));
     EXPECT_EQ(bytes, BakeParticleSystem(*edited.system));
     const auto loaded = LoadParticleBake(bytes, kFile);
-    ASSERT_TRUE(loaded.system.has_value());
+    if (!loaded.system)
+        FAIL() << Json(loaded.diagnostics).dump();
     EXPECT_EQ(loaded.system->definition(), parsed.system->definition());
     EXPECT_EQ(loaded.system->formatted(), parsed.system->formatted());
     EXPECT_FALSE(loaded.system->definition().contains("editor"));
     EXPECT_EQ(bytes, BakeParticleSystem(*loaded.system));
     effect["seed"] = 43;
     const auto changed = Parse(effect);
-    ASSERT_TRUE(changed.system.has_value());
+    if (!changed.system)
+        FAIL() << Json(changed.diagnostics).dump();
     EXPECT_NE(bytes, BakeParticleSystem(*changed.system));
     Rejected(LoadParticleBake(bytes, kFile, changed.system->sourceDigest()), "stale_bake", "");
     EXPECT_TRUE(LoadParticleBake(bytes, kFile, edited.system->sourceDigest()).system);
@@ -547,7 +556,8 @@ TEST(ParticleFormat, OversizeBakeAndSectionsFailBeforeSourceAdmission) {
     Rejected(LoadParticleBake(invalid, kFile), "bake_bounds", "");
 
     const auto parsed = Parse(Effect());
-    ASSERT_TRUE(parsed.system);
+    if (!parsed.system)
+        FAIL() << Json(parsed.diagnostics).dump();
     const auto bytes = BakeParticleSystem(*parsed.system);
     for (const auto& [slot, limit] : {std::pair{76u, 1'000'000u},
                                       std::pair{80u, 128u * 1024},
@@ -593,7 +603,8 @@ struct RestoreLocale {
 
 TEST(ParticleFormat, GroupingCannotChangeDigestWidthOrBakeBytes) {
     const auto original = Parse(Effect());
-    ASSERT_TRUE(original.system);
+    if (!original.system)
+        FAIL() << Json(original.diagnostics).dump();
     const auto bytes = BakeParticleSystem(*original.system);
     RestoreLocale restore;
     std::locale::global(std::locale(std::locale::classic(), new GroupedNumbers));
@@ -660,21 +671,26 @@ TEST(ParticleFormat, CompleteFireExamplesBakeIdenticallyAcrossLocales) {
         const auto file = root / (example.at("id").get<std::string>() + ".json");
         std::ofstream(file, std::ios::binary) << example.dump();
         const auto parsed = ReadParticleSystem(file);
-        ASSERT_TRUE(parsed.system) << Json(parsed.diagnostics).dump();
+        if (!parsed.system)
+            FAIL() << Json(parsed.diagnostics).dump();
         const auto bytes = BakeParticleSystem(*parsed.system);
         const auto again = ReadParticleSystem(file);
-        ASSERT_TRUE(again.system);
+        if (!again.system)
+            FAIL() << Json(again.diagnostics).dump();
         EXPECT_EQ(bytes, BakeParticleSystem(*again.system));
         RestoreLocale restore;
         std::locale::global(std::locale(std::locale::classic(), new GroupedNumbers));
         const auto grouped = ReadParticleSystem(file);
-        ASSERT_TRUE(grouped.system) << Json(grouped.diagnostics).dump();
+        if (!grouped.system)
+            FAIL() << Json(grouped.diagnostics).dump();
         EXPECT_EQ(bytes, BakeParticleSystem(*grouped.system));
         const auto refreshed = ReadParticleSystem(file, ParticleChecksums::Refresh);
-        ASSERT_TRUE(refreshed.system);
+        if (!refreshed.system)
+            FAIL() << Json(refreshed.diagnostics).dump();
         EXPECT_EQ(bytes, BakeParticleSystem(*refreshed.system));
         const auto loaded = LoadParticleBake(bytes, file);
-        ASSERT_TRUE(loaded.system);
+        if (!loaded.system)
+            FAIL() << Json(loaded.diagnostics).dump();
         EXPECT_EQ(loaded.system->definition(), parsed.system->definition());
         const auto& emitters = loaded.system->emitters();
         const auto smoke = std::find_if(
@@ -695,7 +711,8 @@ TEST(ParticleFormat, CompleteFireExamplesBakeIdenticallyAcrossLocales) {
 
 TEST(ParticleFormat, EveryTruncationAndSingleByteCorruptionIsRefused) {
     const auto effect = Parse(Effect());
-    ASSERT_TRUE(effect.system.has_value());
+    if (!effect.system)
+        FAIL() << Json(effect.diagnostics).dump();
     const auto bytes = BakeParticleSystem(*effect.system);
     ASSERT_TRUE(LoadParticleBake(bytes, kFile).system.has_value());
     auto mutated = bytes;

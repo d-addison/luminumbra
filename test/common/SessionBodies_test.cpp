@@ -90,7 +90,8 @@ TEST_F(SessionBodiesTest, PlayersAndBodiesChangeTogetherOrNotAtAll) {
     const auto id = session->SpawnGroundObject(7, avatars.front().position, 0, 0);
     ASSERT_NE(id, 0u);
     const auto waiting = session->TakeGroundObject(id);
-    ASSERT_TRUE(waiting);
+    if (!waiting)
+        FAIL() << "Expected a waiting item";
     std::string bytes;
     actions.Capture(bytes);
     Luminumbra::world::SessionBytes::PutItem(bytes, *waiting);

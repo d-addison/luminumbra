@@ -507,6 +507,25 @@ TEST(PlaceArranger, ASeedChangesTheArrangement) {
         EXPECT_NE(ToJson(At(id, 1)), ToJson(At(id, 2))) << id;
 }
 
+TEST(PlaceArranger, AGroupWithoutWeightLeavesItsSlotEmpty) {
+    Catalogue catalogue;
+    auto& entry = catalogue.tables.emplace_back().entries.emplace_back();
+    entry.id = "only";
+    Place place;
+    place.extent_x_mm = place.extent_z_mm = 1000;
+    auto& group = place.spots.emplace_back().groups.emplace_back();
+    group.id = "one";
+    group.min = group.max = 1;
+    group.ring_max_mm = 0;
+    ASSERT_EQ(Arrange(catalogue, place, 1, {}, Flat).things.size(), 1u);
+
+    entry.weight = 0;
+    const auto result = Arrange(catalogue, place, 1, {}, Flat);
+    EXPECT_TRUE(result.things.empty());
+    ASSERT_EQ(result.groups.size(), 1u);
+    EXPECT_EQ(result.groups.front().placed, 0);
+}
+
 TEST(PlaceArranger, EveryPlaceFillsItsGroups) {
     for (const auto& id : kPlaceIds) {
         for (std::uint64_t seed = 1; seed <= 20; ++seed) {

@@ -1004,7 +1004,8 @@ TEST(SceneSolidsTest, StructuresAreSolidToTheTopWithAndWithoutCaves) {
                             if (upper.sdf_data[static_cast<std::size_t>(i + 17 * y + 289 * j)] < 0)
                                 top = glm::ivec3(x * 16 + i, 16 + y, z * 16 + j);
             }
-        ASSERT_TRUE(top) << "no structure reaches the upper slab";
+        if (!top)
+            FAIL() << "no structure reaches the upper slab";
         const Vec3 at(*top);
         ASSERT_TRUE(physics.prepare_simulation_collisions(std::span(&at, 1), 1));
         const auto hit = physics.audio_raycast(at + Vec3(0, 6, 0), at - Vec3(0, 6, 0));

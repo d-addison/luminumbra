@@ -2209,7 +2209,8 @@ TEST(WornGearTest, StancesAndMediaKeepGearUnshearedAboveGroundAndMatched) {
             players.ForEachTorso(
                 scene,
                 [&](const body::BodyKey&, const client::App::FigureTorso& t) { remoteTorso = t; });
-            ASSERT_TRUE(remoteTorso.has_value()) << label;
+            if (!remoteTorso)
+                FAIL() << label;
             for (int col = 0; col < 4; ++col)
                 for (int row = 0; row < 4; ++row)
                     EXPECT_NEAR(localTorso.model[col][row], remoteTorso->model[col][row], 1e-4f)
@@ -2553,7 +2554,8 @@ TEST(WornGearTest, PronePouchClearsBothArmsAndTimberOnEitherSide) {
     // Project the actual idle arm vertices through the prone pose.
     std::optional<client::App::FigureTorso> torso;
     players.ForEachTorso(scene, [&](auto, const auto& t) { torso = t; });
-    ASSERT_TRUE(torso);
+    if (!torso)
+        FAIL() << "Expected a torso";
     float end = std::numeric_limits<float>::max();
     for (const auto& v : boxes.vertices) {
         const auto joint = v.joints[0];
@@ -2602,7 +2604,8 @@ TEST(WornGearTest, PronePouchClearsBothArmsAndTimberOnEitherSide) {
     players.Update(scene, roster, kPlayer, 0.0f, 0.0f);
     torso.reset();
     players.ForEachTorso(scene, [&](auto, const auto& t) { torso = t; });
-    ASSERT_TRUE(torso);
+    if (!torso)
+        FAIL() << "Expected a torso";
     EXPECT_NEAR(torso->model[2].y, -1.0f, 1e-5f);
     EXPECT_NEAR(torso->model[3].y, 0.15f, 1e-5f);
     EXPECT_TRUE(torso->palette.empty());

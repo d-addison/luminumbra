@@ -120,6 +120,10 @@ UniformReceiver* exchange_uniform_receiver(UniformReceiver* receiver);
 bool has_uniform_receiver();
 
 // Transitional loose parameters until the per-program block migration.
+// Keep overloads in definition order so Doxygen can match the handle alias.
+void set_uniform(ProgramHandle program, std::string_view name, const glm::ivec3& value);
+void set_uniform(ProgramHandle program, std::string_view name, std::span<const glm::vec2> values);
+void set_uniform(ProgramHandle program, std::string_view name, std::span<const Vec3> values);
 void set_uniform(ProgramHandle program, std::string_view name, bool value);
 void set_uniform(ProgramHandle program, std::string_view name, int value);
 void set_uniform(ProgramHandle program, std::string_view name, float value);
@@ -128,9 +132,7 @@ void set_uniform(ProgramHandle program, std::string_view name, float x, float y)
 void set_uniform(ProgramHandle program, std::string_view name, const glm::vec3& value);
 void set_uniform(ProgramHandle program, std::string_view name, float x, float y, float z);
 void set_uniform(ProgramHandle program, std::string_view name, const glm::vec4& value);
-void set_uniform(ProgramHandle program, std::string_view name, const glm::ivec3& value);
 void set_uniform(ProgramHandle program, std::string_view name, const glm::uvec4& value);
-void set_uniform(ProgramHandle program, std::string_view name, std::span<const glm::vec2> values);
 void set_uniform(ProgramHandle program, std::string_view name, float x, float y, float z, float w);
 void set_uniform(ProgramHandle program, std::string_view name, const glm::mat2& mat);
 void set_uniform(ProgramHandle program, std::string_view name, const glm::mat3& mat);

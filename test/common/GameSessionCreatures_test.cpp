@@ -825,7 +825,8 @@ TEST(GameSessionCreatures, SpeciesGrowthSurvivesDistantTicksAndReopen) {
     genome.generation = 1;
     life.age_ticks = genome.age_ticks = 2000;
     const auto* species = game.GetSpeciesTable()->FindByName("deer");
-    ASSERT_TRUE(species && species->growth);
+    if (!species || !species->growth)
+        FAIL() << "Expected a growth profile before saving";
     EXPECT_EQ(species->growth->Stage(life.age_ticks, life.lifespan_ticks), A::LifeStage::Young);
     for (int tick = 0; tick < 32; ++tick)
         ASSERT_NO_FATAL_FAILURE(Tick(game));
@@ -853,7 +854,8 @@ TEST(GameSessionCreatures, SpeciesGrowthSurvivesDistantTicksAndReopen) {
               registry.get<C::CreatureRegionComponent>(parent).persistent_id);
     const auto& after = loaded.get<C::MortalComponent>(e);
     const auto* kind = reopened.GetSpeciesTable()->FindByName("deer");
-    ASSERT_TRUE(kind && kind->growth);
+    if (!kind || !kind->growth)
+        FAIL() << "Expected a growth profile after loading";
     EXPECT_EQ(after.age_ticks, life.age_ticks);
     EXPECT_EQ(kind->growth->Stage(after.age_ticks, after.lifespan_ticks), A::LifeStage::Adult);
     EXPECT_EQ(A::GrowthOf(kind, &after), pose);
@@ -1172,7 +1174,7 @@ TEST(GameSessionCreatures, AThirstyAnimalDrinksFromTheGeneratedWater) {
         const auto found = backward.Nearest(static_cast<float>(x), 100.0f);
         const auto& expected = answers[static_cast<std::size_t>(x / 24)];
         ASSERT_EQ(found.has_value(), expected.has_value()) << x;
-        if (!found)
+        if (!found || !expected)
             continue;
         EXPECT_EQ(found->x, expected->x);
         EXPECT_EQ(found->z, expected->z);
@@ -1181,7 +1183,8 @@ TEST(GameSessionCreatures, AThirstyAnimalDrinksFromTheGeneratedWater) {
         if (found->x > 16.0f && found->x < 496.0f)
             water = found;
     }
-    ASSERT_TRUE(water) << "this terrain should hold water";
+    if (!water)
+        FAIL() << "this terrain should hold water";
 
     game.PinActiveRegion(origin, true);
     game.SetReplicatedSimulationAnchors({{water->x, 10.0f, water->z}});
@@ -1556,7 +1559,8 @@ TEST(GameSessionCreatures, AnAnimalWhoseFinalSquareIsFullStaysDistantAndOtherwis
         ASSERT_TRUE(std::isfinite(world.trunk_at.x)) << "the terrain has no open ground for it";
         auto& game = world.game;
         const auto crossing = FindCrossing(*game.GetWorldSystem(), world.trunk_at);
-        ASSERT_TRUE(crossing) << "no place inside the trunk is moved across the square edge";
+        if (!crossing)
+            FAIL() << "no place inside the trunk is moved across the square edge";
         game.PinActiveRegion(origin, true);
         const auto waiting = world.Add(crossing->saved);
         world.Wait(waiting);

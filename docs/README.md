@@ -48,7 +48,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Visual Catalog](visual-catalog.md) | Maintained visual scenario groups ([Baselines](visual-baselines.md) · [Regression guide](visual-regression.md)) |
 | [Shader-Ball Look-Dev](@ref shaderball-lookdev) | Finish class calibration under pinned lighting rigs |
 | [GPU Capture Recipe](gpu-capture-recipe.md) | Named passes, RenderDoc / Nsight Graphics captures, and CPU-side PIX timing |
-| [Vulkan Hardware Run](gpu-hardware-run.md) | Recording a run for one GPU vendor |
+| [Vulkan Hardware Run](@ref vulkan-hardware-run) | Recording a run for one GPU vendor |
 | [World Anomaly Sweep](development/world-anomaly-sweep.md) | Headless seam, prop, and roof anomaly checks |
 
 ---
@@ -81,7 +81,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [LAN Discovery and Public Directory](@ref server-discovery) | Beacon limits, host leases and standalone directory deployment |
 | [Audio Release Policy](audio-release-policy.md) | Shipping audio defaults, `--no-audio` capture contract, and device behavior |
 | [Sound Engine](audio-sound-engine.md) | Sound events, default mix, placement, device recovery, and tests without a device |
-| [Voice Packs](audio-voice-packs.md) | Spoken-line packs: manifests, binary performance format, loudness, export and memory limit |
+| [Voice Packs](@ref audio-voice-packs) | Spoken-line packs: manifests, binary performance format, loudness, export and memory limit |
 | [Developer Console](developer-console.md) | Commands, bindings, and diagnostics ([UI & Input Services](@ref ui-input-services)) |
 | [Recovery & Durability](recovery-durability-qualification.md) | Crash recovery, save verification, and regional admission contracts |
 

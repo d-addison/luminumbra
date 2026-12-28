@@ -695,9 +695,12 @@ TEST_F(FarWorldSessionController, UnchangedRefreshHoldsOneImageAndSamplesAhead) 
     std::uint64_t v4_hash = 0, v5_hash = 0;
     for (std::size_t i = 0; i < settled->tile_count; ++i) {
         const auto& tile = settled->tiles[i];
-        ASSERT_TRUE(tile.observation.target.has_value());
+        const auto& target = tile.observation.target;
+        if (!target)
+            FAIL() << "Missing target for tile " << i;
         const auto tier = FarTierAt(tile.key.tier);
-        ASSERT_TRUE(tier.has_value());
+        if (!tier)
+            FAIL() << "Missing tier for tile " << i;
         const auto side = std::uint64_t(tier->tile_edge_meters / tier->sample_spacing_meters + 3);
         const auto span = tile.observation.target_built.span;
         const auto rows =
@@ -705,9 +708,9 @@ TEST_F(FarWorldSessionController, UnchangedRefreshHoldsOneImageAndSamplesAhead) 
         const auto columns = side * side;
         hash_records += 2 + 2 * columns + 2 * columns * rows;
         if (tile.key == tiles[0])
-            v4_hash = tile.observation.target->identity.content_hash;
+            v4_hash = target->identity.content_hash;
         else if (tile.key == tiles[1])
-            v5_hash = tile.observation.target->identity.content_hash;
+            v5_hash = target->identity.content_hash;
     }
     ASSERT_NE(v4_hash, 0u);
     ASSERT_NE(v5_hash, 0u);
@@ -782,14 +785,18 @@ TEST_F(FarWorldSessionController, UnchangedRefreshHoldsOneImageAndSamplesAhead) 
     ASSERT_NE(updated, nullptr);
     for (std::size_t i = 0; i < updated->tile_count; ++i) {
         const auto& tile = updated->tiles[i];
-        ASSERT_TRUE(tile.observation.target.has_value());
+        const auto& target = tile.observation.target;
+        if (!target)
+            FAIL() << "Missing target for tile " << i;
         if (tile.key == tiles[0]) {
-            EXPECT_EQ(tile.observation.target->identity.content_hash, v4_hash);
+            EXPECT_EQ(target->identity.content_hash, v4_hash);
         } else if (tile.key == tiles[1]) {
-            EXPECT_NE(tile.observation.target->identity.content_hash, v5_hash);
-            ASSERT_TRUE(tile.observation.target->water_bound.has_value());
-            EXPECT_FALSE(tile.observation.target->water_bound->known_dry);
-            EXPECT_FLOAT_EQ(tile.observation.target->water_bound->max_y, 5.0f);
+            EXPECT_NE(target->identity.content_hash, v5_hash);
+            const auto& bound = target->water_bound;
+            if (!bound)
+                FAIL() << "Missing water bound for tile " << i;
+            EXPECT_FALSE(bound->known_dry);
+            EXPECT_FLOAT_EQ(bound->max_y, 5.0f);
         }
     }
 }

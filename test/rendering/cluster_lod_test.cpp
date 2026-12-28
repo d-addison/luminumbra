@@ -172,7 +172,8 @@ TEST(ClusterLod, PlacedBuildingBlocksRespectBudgetAndWorldScale) {
         std::to_array<const StaticDraw*>({&scene->draws.front(), &scene->draws.back()});
     EXPECT_FALSE(BuildClusterProxy(parts, 1).has_value());
     const auto base = BuildClusterProxy(parts, 12);
-    ASSERT_TRUE(base.has_value());
+    if (!base)
+        FAIL() << "Missing base proxy";
     EXPECT_GT(base->max_deviation_m, 0);
     EXPECT_LE(base->draw.mesh->indices.size(), 36u);
     for (auto& draw : scene->draws) {
@@ -180,7 +181,8 @@ TEST(ClusterLod, PlacedBuildingBlocksRespectBudgetAndWorldScale) {
         draw.model[12] *= 2;
     }
     const auto large = BuildClusterProxy(parts, 12);
-    ASSERT_TRUE(large.has_value());
+    if (!large)
+        FAIL() << "Missing scaled proxy";
     EXPECT_FLOAT_EQ(large->max_deviation_m, 2 * base->max_deviation_m);
 }
 
@@ -240,7 +242,8 @@ TEST(ClusterLod, GroundEditsReplaceTheVeryNextDistantDraw) {
         const auto authority = ground.serialize();
         const auto parts = placed.Snapshot(&ground);
         const auto expected = Bake(*parts);
-        ASSERT_TRUE(expected.has_value());
+        if (!expected)
+            FAIL() << "Missing expected proxy";
         lod.Import(parts);
         const auto far = lod.Select(LodView{800}, {0, 0, 10000});
         ASSERT_EQ(far->draws.size(), 1u);

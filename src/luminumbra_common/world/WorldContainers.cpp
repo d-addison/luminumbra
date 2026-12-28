@@ -311,6 +311,7 @@ BankSearch FindBank(const Systems::SHIELD_WorldSystem& world,
                 const auto low = LevelGround(world, x, z);
                 if (!low || !water.Dry(x, z))
                     continue;
+                const auto y_mm = static_cast<std::int32_t>(Millimetres(*low));
                 // Facing +Z, +X, -Z, -X: the first of them with the river in reach.
                 constexpr std::array<std::array<int, 2>, 4> kFacing{
                     {{0, 1}, {1, 0}, {0, -1}, {-1, 0}}};
@@ -318,7 +319,7 @@ BankSearch FindBank(const Systems::SHIELD_WorldSystem& world,
                     if (water.Wet(x + static_cast<float>(kFacing[turn][0] * reach),
                                   z + static_cast<float>(kFacing[turn][1] * reach))) {
                         found = Spot{{static_cast<std::int32_t>(Millimetres(x)),
-                                      static_cast<std::int32_t>(Millimetres(*low)),
+                                      y_mm,
                                       static_cast<std::int32_t>(Millimetres(z))},
                                      turn};
                         return BankSearch::Found;

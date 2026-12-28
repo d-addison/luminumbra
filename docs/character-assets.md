@@ -448,7 +448,7 @@ limits halve. For v1 the processor bounds motion within one metre of the grip in
 direction. Use v2 for longer items. Character packs have a 256 MiB budget for decoded
 animation tracks and key data across roles, including staged and bound copies.
 
-## Textures of moving models
+## Textures of moving models {#textures-of-moving-models}
 
 People, animals and the player's own body use the same three textures: `albedo` (sRGB),
 `normal` (OpenGL, +Y up) and an optional `orm` (red occlusion, green roughness, blue metal).

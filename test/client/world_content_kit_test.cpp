@@ -423,7 +423,8 @@ TEST_F(WorldContentKitTest, PlantGrowthPreservesAdultAndAdvisesAfterMerge) {
     options.strictVariants = true;
     const auto kit = LoadAssetKit(text, glbs, AssetKitDigest(text), options);
     const auto& part = kit.parts.at("fern");
-    ASSERT_TRUE(part.plantGrowth);
+    if (!part.plantGrowth)
+        FAIL() << "Expected plant growth data";
     const auto& plant = *part.plantGrowth;
     EXPECT_TRUE(plant.grows);
     EXPECT_EQ(plant.texturePage, "leaf");

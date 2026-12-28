@@ -1300,7 +1300,8 @@ TEST_F(SessionActionsTest, AGroundReturnOverUnreadableSavedTerrainLatchesTheFaul
     const auto id = Drop(at);
     ASSERT_NE(id, 0u);
     auto object = session->TakeGroundObject(id);
-    ASSERT_TRUE(object);
+    if (!object)
+        FAIL() << "expected the dropped object";
     ASSERT_FALSE(session->GetRegionSchedulerFault());
     // Far from every loaded chunk, so the saved chunk below the item is the only record.
     object->x_mm += 400'000'000;
@@ -1319,8 +1320,10 @@ TEST_F(SessionActionsTest, AWaitingDropKeepsItsPlaceAgainstNewSpawns) {
     const auto at = Ground(101.0f, 102.0f);
     ASSERT_NE(Drop(at), 0u);
     ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
-    ASSERT_TRUE(Hands(1).items.front());
-    const auto id = Hands(1).items.front()->id;
+    const auto& slot = Hands(1).items.front();
+    if (!slot)
+        FAIL() << "expected an occupied slot";
+    const auto id = slot->id;
     // Fill the ground, once the delivery of earlier spawns has drained, until nothing more fits.
     bool full = false;
     for (int round = 0; round < 64 && !full; ++round) {
@@ -1575,7 +1578,8 @@ TEST_F(SessionActionsTest, CustodySavedVisitorAndWaitingIdsMustPrecedeTheAllocat
     ASSERT_NE(Drop(at), 0u);
     ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
     auto& slot = const_cast<SessionHands&>(Hands(1)).items.front();
-    ASSERT_TRUE(slot);
+    if (!slot)
+        FAIL() << "expected an occupied slot";
     const auto carried = Support::Value(slot);
     SessionRecord record;
     for (const auto& entry : players.roster().entries()) {
@@ -1841,7 +1845,8 @@ TEST_F(HarvestedItemsTest, AnUnknownFlightRefusesTheCheckpoint) {
     const auto id = LegacyDrop();
     ASSERT_NE(id, 0u);
     const auto item = session->TakeGroundObject(id);
-    ASSERT_TRUE(item);
+    if (!item)
+        FAIL() << "expected the dropped item";
     ASSERT_TRUE(session->Thrown()->Launch(1, *item, {0, 1000, 0}));
     ASSERT_TRUE(Thrown().Flies(id));
     ASSERT_NO_FATAL_FAILURE(RefuseLegacyCheckpoint("unknown thrown item type"));
@@ -2227,7 +2232,8 @@ TEST_F(SessionEatingTest, SavedVisitorItemsMustFitTheWorldBeforeAdoption) {
     session->SetItems(items);
     ASSERT_NO_FATAL_FAILURE(Carry(1, "berries"));
     auto& slot = const_cast<SessionHands&>(Hands(1)).items.front();
-    ASSERT_TRUE(slot);
+    if (!slot)
+        FAIL() << "expected an occupied slot";
     const auto item = Support::Value(slot);
     SessionRecord record;
     for (const auto& entry : players.roster().entries()) {
@@ -2260,13 +2266,16 @@ TEST_F(SessionEatingTest, CompositeIncludesTheVisitorBatchDate) {
     ASSERT_NO_FATAL_FAILURE(Carry(1, "berries"));
     const auto parts = Luminumbra::Persistence::AuthorityCaptureParts::Composite;
     const auto fresh = session->CaptureAuthorityHashes({}, parts);
-    ASSERT_TRUE(fresh.capture);
+    if (!fresh.capture)
+        FAIL() << "expected the original authority hash";
     auto& slot = const_cast<SessionHands&>(Hands(1)).items.front();
-    ASSERT_TRUE(slot);
+    if (!slot)
+        FAIL() << "expected an occupied slot";
     ASSERT_GT(slot->state.made_tick, 0u);
     --slot->state.made_tick;
     const auto older = session->CaptureAuthorityHashes({}, parts);
-    ASSERT_TRUE(older.capture);
+    if (!older.capture)
+        FAIL() << "expected the updated authority hash";
     EXPECT_NE(fresh.capture->composite, older.capture->composite);
 }
 
@@ -2412,7 +2421,8 @@ protected:
     void Hold(std::uint64_t player, const char* name) {
         const auto key = SessionBodyKey(player);
         const auto feet = session->BodyParticipantMotion(key);
-        ASSERT_TRUE(feet);
+        if (!feet)
+            FAIL() << "expected a body for the player";
         const auto object = session->SpawnGroundObject(TypeOf(name), feet->position, 0, 0);
         ASSERT_NE(object, 0u);
         ASSERT_TRUE(session->GiveGroundItem(key, object));
@@ -2494,7 +2504,8 @@ TEST_F(SessionCookingTest, AVisitorFeedsTheFireFromThePackAndEveryRefusalKeepsTh
     EXPECT_EQ(Tend(1, at, HearthAction::Give, 0, 2), Result::NothingThere) << "no hearth 2";
     // Food from the future is as good as spoiled.
     auto& slot = const_cast<SessionHands&>(Hands(1)).items.front();
-    ASSERT_TRUE(slot);
+    if (!slot)
+        FAIL() << "expected an occupied slot";
     const auto fresh = slot->state;
     slot->state.made_tick = session->GetSimulationTickCount() + 1000;
     EXPECT_EQ(Tend(1, at, HearthAction::Give), Result::Spoiled);

@@ -28,7 +28,8 @@ Json Entry(double ratio, double hz, double gain) {
 
 TEST(VoiceMaskFilters, AFilterIsFoundByVoiceAndMaskAndAVoiceWithoutFiltersIsFine) {
     const auto parsed = ParseVoiceMaskFilters(Voices({{"m1", Entry(0.9, 2500, -4)}}).dump());
-    ASSERT_TRUE(parsed.filters.has_value()) << parsed.error;
+    if (!parsed.filters)
+        FAIL() << parsed.error;
     const VoiceMaskFilter* found = parsed.filters->Find("va", "m1");
     ASSERT_NE(found, nullptr);
     EXPECT_FLOAT_EQ(found->pitch_ratio, 0.9f);
@@ -39,7 +40,8 @@ TEST(VoiceMaskFilters, AFilterIsFoundByVoiceAndMaskAndAVoiceWithoutFiltersIsFine
     EXPECT_EQ(parsed.filters->Count(), 1u);
 
     const auto none = ParseVoiceMaskFilters(Voices(Json()).dump());
-    ASSERT_TRUE(none.filters.has_value()) << none.error;
+    if (!none.filters)
+        FAIL() << none.error;
     EXPECT_EQ(none.filters->Count(), 0u);
 }
 

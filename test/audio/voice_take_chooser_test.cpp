@@ -41,7 +41,8 @@ TEST(VoiceTakeChooser, ALineOfThreeTakesNeverRepeatsTheLastTakeAndUsesEveryTakeE
     std::size_t last = manifest.clips.size();
     for (int i = 0; i < 1000; ++i) {
         const auto choice = chooser.Choose("v1", "a", "", "s1");
-        ASSERT_TRUE(choice.has_value());
+        if (!choice)
+            FAIL() << "missing take on play " << i;
         ASSERT_NE(choice->clip, last) << "play " << i;
         ASSERT_FALSE(choice->needs_runtime_mask);
         last = choice->clip;
@@ -59,7 +60,8 @@ TEST(VoiceTakeChooser, TheSameSeedAndRequestsPickTheSameTakes) {
         const auto a = first.Choose("v1", "a", "", "s1");
         const auto b = second.Choose("v1", "a", "", "s1");
         const auto c = other.Choose("v1", "a", "", "s1");
-        ASSERT_TRUE(a && b && c);
+        if (!a || !b || !c)
+            FAIL() << "missing take on play " << i;
         EXPECT_EQ(a->clip, b->clip);
         differs = differs || a->clip != c->clip;
     }
@@ -71,11 +73,16 @@ TEST(VoiceTakeChooser, EachSpeakerHasItsOwnLastTake) {
     manifest.clips = {Clip("a_t1", "a", "", "", 1), Clip("a_t2", "a", "", "", 2)};
     VoiceTakeChooser chooser(manifest, 5);
     // With two takes, a speaker alternates. A second speaker's plays do not disturb that.
-    std::size_t last_one = chooser.Choose("v1", "a", "", "s1")->clip;
+    const auto first = chooser.Choose("v1", "a", "", "s1");
+    if (!first)
+        FAIL() << "missing first take";
+    std::size_t last_one = first->clip;
     for (int i = 0; i < 50; ++i) {
-        const std::size_t one = chooser.Choose("v1", "a", "", "s1")->clip;
-        EXPECT_NE(one, last_one);
-        last_one = one;
+        const auto one = chooser.Choose("v1", "a", "", "s1");
+        if (!one)
+            FAIL() << "missing take on play " << i;
+        EXPECT_NE(one->clip, last_one);
+        last_one = one->clip;
         (void)chooser.Choose("v1", "a", "", "s2");
         (void)chooser.Choose("v1", "a", "", "s2");
         (void)chooser.Choose("v1", "a", "", "s2");
@@ -88,7 +95,8 @@ TEST(VoiceTakeChooser, ALineWithOneTakePlaysThatTakeEveryTime) {
     VoiceTakeChooser chooser(manifest, 9);
     for (int i = 0; i < 5; ++i) {
         const auto choice = chooser.Choose("v1", "b", "", "s1");
-        ASSERT_TRUE(choice.has_value());
+        if (!choice)
+            FAIL() << "missing take on play " << i;
         EXPECT_EQ(choice->clip, 0u);
     }
 }
@@ -103,7 +111,8 @@ TEST(VoiceTakeChooser, ATakeOfTheAskedFeelingIsPreferredButNeverARepeat) {
     std::size_t last = manifest.clips.size();
     for (int i = 0; i < 200; ++i) {
         const auto choice = chooser.Choose("v1", "c", "", "s1", "tense");
-        ASSERT_TRUE(choice.has_value());
+        if (!choice)
+            FAIL() << "missing take on play " << i;
         EXPECT_EQ(manifest.clips[choice->clip].feeling, "tense");
         EXPECT_NE(choice->clip, last);
         last = choice->clip;
@@ -112,7 +121,8 @@ TEST(VoiceTakeChooser, ATakeOfTheAskedFeelingIsPreferredButNeverARepeat) {
     last = manifest.clips.size();
     for (int i = 0; i < 50; ++i) {
         const auto choice = chooser.Choose("v1", "c", "", "s1", "absent");
-        ASSERT_TRUE(choice.has_value());
+        if (!choice)
+            FAIL() << "missing take on play " << i;
         EXPECT_NE(choice->clip, last);
         last = choice->clip;
     }
@@ -131,16 +141,19 @@ TEST(VoiceTakeChooser, AMaskedVariantIsASeparateSetAndTheBareLineIsTheFallback) 
     EXPECT_EQ(chooser.TakeCount("v1", "d", "veil"), 1u);
     for (int i = 0; i < 20; ++i) {
         const auto masked = chooser.Choose("v1", "d", "veil", "s1");
-        ASSERT_TRUE(masked.has_value());
+        if (!masked)
+            FAIL() << "missing masked take on play " << i;
         EXPECT_EQ(manifest.clips[masked->clip].id, "d_m1");
         EXPECT_FALSE(masked->needs_runtime_mask);
         const auto bare = chooser.Choose("v1", "d", "", "s1");
-        ASSERT_TRUE(bare.has_value());
+        if (!bare)
+            FAIL() << "missing bare take on play " << i;
         EXPECT_NE(manifest.clips[bare->clip].id, "d_m1");
     }
     // No rendered variant of this line in that mask: a bare take, flagged for the runtime filter.
     const auto fallback = chooser.Choose("v1", "e", "veil", "s1");
-    ASSERT_TRUE(fallback.has_value());
+    if (!fallback)
+        FAIL() << "missing fallback take";
     EXPECT_TRUE(fallback->needs_runtime_mask);
     EXPECT_EQ(manifest.clips[fallback->clip].mask, "");
 }
@@ -165,9 +178,11 @@ TEST(VoiceTakeChooser, TheHistoryIsBoundedAndOnlyTheOldestSpeakersAreForgotten) 
     for (std::size_t i = 0; i < kVoiceTakeHistoryMax + 100; ++i) {
         const std::string speaker = "speaker" + std::to_string(i);
         const auto one = chooser.Choose("v1", "f", "", speaker);
-        ASSERT_TRUE(one.has_value());
+        if (!one)
+            FAIL() << "missing first take on play " << i;
         const auto two = chooser.Choose("v1", "f", "", speaker);
-        ASSERT_TRUE(two.has_value());
+        if (!two)
+            FAIL() << "missing second take on play " << i;
         ASSERT_NE(one->clip, two->clip) << i;
         if (i == kVoiceTakeHistoryMax - 1)
             kept_clip = two->clip;
@@ -176,7 +191,8 @@ TEST(VoiceTakeChooser, TheHistoryIsBoundedAndOnlyTheOldestSpeakersAreForgotten) 
     // would have lost this one): the take that speaker had is never repeated.
     const auto next =
         chooser.Choose("v1", "f", "", "speaker" + std::to_string(kVoiceTakeHistoryMax - 1));
-    ASSERT_TRUE(next.has_value());
+    if (!next)
+        FAIL() << "missing next take";
     EXPECT_NE(next->clip, kept_clip);
 }
 
@@ -195,7 +211,8 @@ TEST(VoiceTakeChooser, TwoVoicesThatSpeakTheSameLineKeepTheirTakesAndTheirFilter
     for (int i = 0; i < 50; ++i) {
         const auto one = chooser.Choose("v1", "shared", "", "s1");
         const auto two = chooser.Choose("v2", "shared", "", "s1");
-        ASSERT_TRUE(one && two);
+        if (!one || !two)
+            FAIL() << "missing take for a voice on play " << i;
         EXPECT_EQ(manifest.clips[one->clip].voice, "v1");
         EXPECT_EQ(manifest.clips[two->clip].voice, "v2");
         // The other voice's takes do not count as the speaker's last take: v2 has one take and
@@ -208,13 +225,15 @@ TEST(VoiceTakeChooser, TwoVoicesThatSpeakTheSameLineKeepTheirTakesAndTheirFilter
     filters.Set("v1", "veil", {0.9f, 2'000.0f, -3.0f});
     filters.Set("v2", "veil", {1.1f, 9'000.0f, 2.0f});
     const auto fallback = chooser.Choose("v2", "shared", "veil", "s1");
-    ASSERT_TRUE(fallback.has_value());
+    if (!fallback)
+        FAIL() << "missing fallback take";
     EXPECT_TRUE(fallback->needs_runtime_mask);
     const VoiceMaskFilter* filter = filters.Find(manifest.clips[fallback->clip].voice, "veil");
     ASSERT_NE(filter, nullptr);
     EXPECT_EQ(filter->pitch_ratio, 1.1f);
     const auto rendered = chooser.Choose("v1", "shared", "veil", "s1");
-    ASSERT_TRUE(rendered.has_value());
+    if (!rendered)
+        FAIL() << "missing rendered take";
     EXPECT_FALSE(rendered->needs_runtime_mask);
     EXPECT_EQ(manifest.clips[rendered->clip].id, "v1_m1");
 }
@@ -228,15 +247,18 @@ TEST(VoiceTakeChooser, APackWhoseUnmaskedRenderingHasAMaskIdUsesItAsTheBase) {
     VoiceTakeChooser chooser(manifest, 4, "plain");
     EXPECT_EQ(chooser.TakeCount("v1", "g", ""), 2u);
     const auto none = chooser.Choose("v1", "g", "", "s1");
-    ASSERT_TRUE(none.has_value());
+    if (!none)
+        FAIL() << "missing base take";
     EXPECT_EQ(manifest.clips[none->clip].mask, "plain");
     EXPECT_FALSE(none->needs_runtime_mask);
     const auto filtered = chooser.Choose("v1", "g", "veil", "s1");
-    ASSERT_TRUE(filtered.has_value());
+    if (!filtered)
+        FAIL() << "missing filtered take";
     EXPECT_EQ(manifest.clips[filtered->clip].mask, "plain");
     EXPECT_TRUE(filtered->needs_runtime_mask);
     const auto rendered = chooser.Choose("v1", "h", "veil", "s1");
-    ASSERT_TRUE(rendered.has_value());
+    if (!rendered)
+        FAIL() << "missing rendered take";
     EXPECT_EQ(manifest.clips[rendered->clip].id, "h_v1");
     EXPECT_FALSE(rendered->needs_runtime_mask);
 }

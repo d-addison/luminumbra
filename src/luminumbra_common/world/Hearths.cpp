@@ -660,7 +660,6 @@ namespace {
 
 using luminumbra::game::CookingTable;
 using luminumbra::game::FoodState;
-using luminumbra::game::ItemCatalogue;
 using luminumbra::game::ItemKind;
 
 bool Ready(const CookingTable& table, const Hearth& hearth, std::size_t place) {
@@ -700,7 +699,7 @@ Joins CanJoin(const CookingTable& table,
 } // namespace
 
 HearthResult Hearths::Give(Hearth& hearth,
-                           const ItemCatalogue& items,
+                           const luminumbra::game::ItemCatalogue& items,
                            std::uint32_t type,
                            Containers::ItemState state,
                            std::uint64_t tick,
@@ -752,8 +751,11 @@ HearthResult Hearths::Give(Hearth& hearth,
     return {.id = hearth.id};
 }
 
-HearthResult Hearths::Collect(
-    Hearth& hearth, const ItemCatalogue& items, std::uint64_t tick, CookOutput& out, bool apply) {
+HearthResult Hearths::Collect(Hearth& hearth,
+                              const luminumbra::game::ItemCatalogue& items,
+                              std::uint64_t tick,
+                              CookOutput& out,
+                              bool apply) {
     const auto* table = items.Cooking().get();
     if (!table)
         return {HearthRefusal::NoCookingTable, {}, hearth.id};
@@ -906,7 +908,7 @@ HearthResult Hearths::CollectForAvatar(float body, std::uint32_t id, const glm::
 }
 
 bool Hearths::Admit(const ComponentRecord& record,
-                    const ItemCatalogue* items,
+                    const luminumbra::game::ItemCatalogue* items,
                     std::uint64_t tick,
                     std::string& error) {
     Hearth hearth;

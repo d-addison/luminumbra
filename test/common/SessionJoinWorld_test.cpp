@@ -281,7 +281,8 @@ TEST_F(ResidentWorldTest, DiggingTheGroundUnderAnIdleResidentMovesItToFirmGround
     {
         // The edit really took the ground from under the first resident.
         const auto ground = session->GroundBelowMm({p[0], p[1] + 1800, p[2]});
-        ASSERT_TRUE(ground);
+        if (!ground)
+            FAIL() << "Expected ground below the resident";
         ASSERT_LT(*ground, p[1] - 200);
     }
     for (std::uint64_t i = 0; i < 2 * Residents::kRetryTicks; ++i)
@@ -326,18 +327,21 @@ void ResidentWorldTest::EditWiderThanTheRoute(bool fill) {
             const std::array<std::int64_t, 3> at{
                 person.position_mm[0], person.position_mm[1], person.position_mm[2] + along};
             const auto ground = session->GroundBelowMm({at[0], at[1] + 12000, at[2]});
-            ASSERT_TRUE(ground) << person.id;
+            if (!ground)
+                FAIL() << person.id;
             if (fill) {
                 ASSERT_GT(*ground, at[1] + 200) << person.id << " " << along;
             } else {
                 ASSERT_LT(*ground, at[1] - 200) << person.id << " " << along;
             }
         }
-        const auto ground = *TopGround(*session, person);
+        const auto ground = TopGround(*session, person);
+        if (!ground)
+            FAIL() << "Missing ground under resident " << person.id;
         const auto x = static_cast<float>(person.position_mm[0]) / 1000;
         const auto z = static_cast<float>(person.position_mm[2]) / 1000;
         if (!fill) {
-            ASSERT_GT(static_cast<float>(ground) / 1000,
+            ASSERT_GT(static_cast<float>(*ground) / 1000,
                       session->GetWorldSystem()->WaterLevelAt(x, z))
                 << "the hole must stay dry for the test to mean anything";
         }
@@ -410,7 +414,8 @@ TEST_F(ResidentWorldTest, ASmallDigUnderAnIdleResidentLowersItWhereItStands) {
                         1000.0f;
     ASSERT_TRUE(session->EditTerrain(centre, kBowl, false));
     const auto dug = level(before);
-    ASSERT_TRUE(dug);
+    if (!dug)
+        FAIL() << "Expected ground after digging";
     ASSERT_LT(*dug, p[1] - 200) << "the dig must be more than a step of footing";
     ASSERT_GT(*dug, p[1] - 1200) << "the dig must stay small";
     Resident after = before;

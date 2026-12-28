@@ -275,7 +275,6 @@ TEST(SoundMixer, SustainedSoundFollowsTheWorldWithoutClicks) {
     wind["start_above"] = 0.2;
     wind["stop_below"] = 0.1;
     auto mixer = Mixer({{"wind", wind}});
-    SoundHandle first;
     std::set<std::uint64_t> handles;
     const auto audio = RenderOffline(*mixer, 8.0, [&](double t) {
         SoundRequest request = At(*mixer, "wind");
@@ -743,7 +742,8 @@ TEST(SoundPresets, TheLiveMixerUsesTheOneListOfPresets) {
     ASSERT_EQ(kSoundPresetCount, presets::kList.size());
     for (const auto& entry : presets::kList) {
         const auto found = FindSoundPreset(entry.name);
-        ASSERT_TRUE(found.has_value()) << entry.name;
+        if (!found)
+            FAIL() << entry.name;
         EXPECT_EQ(*found, entry.id);
         const SoundPresetMix& mix = PresetMix(*found);
         EXPECT_EQ(mix.name, entry.name);

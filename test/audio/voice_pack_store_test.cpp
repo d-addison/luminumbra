@@ -85,7 +85,8 @@ std::string Replaced(std::string text, const std::string& from, const std::strin
 TEST(VoiceManifest, ReadsALegalPackWithEveryLine) {
     const SyntheticPack pack = Uniform(3, 2 * kLeastLimit);
     const auto parsed = ParseVoicePackManifest(pack.manifest_json);
-    ASSERT_TRUE(parsed.manifest.has_value()) << parsed.error;
+    if (!parsed.manifest)
+        FAIL() << parsed.error;
     EXPECT_EQ(parsed.manifest->clips.size(), 3u);
     EXPECT_EQ(parsed.manifest->resident_limit_bytes, 2 * kLeastLimit);
     EXPECT_EQ(parsed.manifest->clips[1].voice, "vb");
@@ -303,8 +304,10 @@ TEST(VoicePackStore, UnknownLinesAreReported) {
     VoicePackStore store = MakeStore(pack);
     EXPECT_EQ(store.Acquire(2).status, VoiceLoadStatus::UnknownClip);
     EXPECT_FALSE(store.Find("l9").has_value());
-    ASSERT_TRUE(store.Find("l1").has_value());
-    EXPECT_EQ(*store.Find("l1"), 1u);
+    const auto line = store.Find("l1");
+    if (!line)
+        FAIL() << "expected the second line in the pack";
+    EXPECT_EQ(*line, 1u);
 }
 
 TEST(VoicePackStore, EvictUnusedDropsEverythingNobodyHolds) {

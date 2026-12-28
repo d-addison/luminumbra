@@ -127,7 +127,8 @@ TEST_F(ItemDropTest, UnknownTypesCannotConsumeIdsOrPoisonTheNextSave) {
     const auto id = Drop();
     ASSERT_NE(id, 0u);
     const auto item = live.TakeGroundObject(id);
-    ASSERT_TRUE(item);
+    if (!item)
+        FAIL() << "Expected a ground item";
     auto unknown = *item;
     unknown.type = 7;
     EXPECT_FALSE(live.ReturnGroundObject(unknown));

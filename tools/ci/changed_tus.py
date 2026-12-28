@@ -294,9 +294,14 @@ _CONFIGURATION_ONLY_SOURCES = frozenset({
     "src/luminumbra_client/rendering/rhi/diligent/VulkanClient.cpp",
     "test/core/profiler_enabled_compile.cpp",
     "test/rendering/dual_backend_diligent.cpp",
+    "test/rendering/matlib_render_test.cpp",
     "test/rendering/rhi_device_bringup_test.cpp",
+    "test/rendering/rhi_pilot_flip_test.cpp",
+    "test/rendering/rhi_vulkan_capture_test.cpp",
+    "test/rendering/rhi_vulkan_client_test.cpp",
     "test/rendering/rhi_vulkan_compute_test.cpp",
     "test/rendering/rhi_vulkan_device_test.cpp",
+    "test/rendering/rhi_vulkan_diagnostic_test.cpp",
     "test/rendering/rhi_vulkan_pass_test.cpp",
     "test/rendering/rhi_vulkan_profiling_test.cpp",
     "test/rendering/rhi_vulkan_scene_test.cpp",
@@ -319,29 +324,36 @@ _CONFIGURATION_ONLY_SOURCES = frozenset({
     "test/rendering/rhi_vulkan_module_test.cpp",
     "test/rendering/rhi_vulkan_gbuffer_test.cpp",
     "test/rendering/rhi_vulkan_scene_draw_test.cpp",
+    "test/rendering/rhi_vulkan_scene_mesh_test.cpp",
     "test/rendering/rhi_vulkan_shadow_test.cpp",
     "test/rendering/rhi_vulkan_static_test.cpp",
+    "test/rendering/rhi_vulkan_streams_test.cpp",
     "test/rendering/rhi_vulkan_decal_test.cpp",
     "test/rendering/rhi_vulkan_glass_test.cpp",
     "test/rendering/rhi_vulkan_waterfall_test.cpp",
     "test/rendering/rhi_vulkan_ui_test.cpp",
+    "test/rendering/shader_scene_render_test.cpp",
+    "test/rendering/shaderball_render_test.cpp",
+    "test/rendering/static_preview_render_test.cpp",
+    "test/static_preview/viewport_protocol_test.cpp",
     "test/static_scene/static_scene_test.cpp",
+    "tools/perf/profkit/selftest/marker_writer.cpp",
+    "tools/perf/profkit/selftest/planted.cpp",
     "tools/persistence/powerloss_shim.c",
+    "tools/static_preview/ViewportProtocol.cpp",
+    "tools/static_preview/ViewportServe.cpp",
+    "tools/static_preview/main.cpp",
 })
 
 
-def first_party(relative: Path) -> bool:
-    # The profiler fixture requires the Tracy-enabled configuration, qualified
-    # by the existing profile compile probe. The static-scene test only builds
-    # in the standalone tools/static_scene project, so the repository compile
-    # database never lists it. The power-loss shim is a Linux LD_PRELOAD library
-    # that the recovery qualification runner compiles itself, so CMake never
-    # lists it either. The Diligent devices and their tests only build with
-    # LUMINUMBRA_ENABLE_DILIGENT, which the fast compile databases leave off. Like the GL3 backend, changes to any of them still
-    # force full selection instead of claiming coverage in the default build.
+def first_party(relative: Path, *, configured: bool = False) -> bool:
+    # Tracy, Diligent, static preview and shader scenes are configuration dependent.
+    # The profiling self-tests and recovery runner compile their own fixtures.
+    # An absent optional source forces full selection. When a command exists,
+    # keep it in the database and check the source like any other unit.
     return (relative.parts[0] in {"src", "include", "test", "tools"}
             and relative.parts[:4] != ("src", "luminumbra_client", "ui", "gl3")
-            and relative.as_posix() not in _CONFIGURATION_ONLY_SOURCES)
+            and (configured or relative.as_posix() not in _CONFIGURATION_ONLY_SOURCES))
 
 
 def changed_paths(root: Path, base_ref: str, worktree=True, include_untracked=True) -> set[Path]:
@@ -421,7 +433,7 @@ def read_database(root: Path, build_dir: Path) -> list[dict]:
         if not directory.is_absolute() or not directory.is_dir():
             raise SelectionError("compile database needs existing absolute working directories")
         source = checked_resolve(directory / raw["file"])
-        if not source.is_relative_to(root) or not first_party(source.relative_to(root)):
+        if not source.is_relative_to(root) or not first_party(source.relative_to(root), configured=True):
             continue
         if source.suffix.lower() not in SOURCE_SUFFIXES:
             continue
@@ -1050,7 +1062,7 @@ def select(root: Path, entries: list[dict], changed: set[Path], jobs=2,
     for path in sorted(changed):
         relative = path.relative_to(root)
         suffix = path.suffix.lower()
-        if suffix in SOURCE_SUFFIXES and first_party(relative):
+        if suffix in SOURCE_SUFFIXES and first_party(relative, configured=path in by_file):
             if path.exists():
                 resolved = checked_resolve(path)
                 sources.add(resolved)

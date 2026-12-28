@@ -413,7 +413,8 @@ Containers::ItemState* GameSession::HeldItemStateForEdit(const body::BodyKey& ow
         return nullptr;
     }
     const auto grip = std::ranges::find_if(m_bodyCustody, held);
-    return grip->retained && grip->retained->id == object ? &grip->retained->state : nullptr;
+    auto& retained = grip->retained;
+    return retained && retained->id == object ? &retained->state : nullptr;
 }
 
 std::vector<body::BodyKey> GameSession::ApplyHands(const luminumbra::game::CombatReport& report) {
@@ -443,7 +444,11 @@ std::vector<body::BodyKey> GameSession::ApplyHands(const luminumbra::game::Comba
     // original grip in the publication and emits no release or consumption event.
     const auto transfer = [&](const body::BodyKey& key, auto accept) {
         const auto item = held(key);
-        if (item == m_bodyCustody.end() || (item->retained && !accept(*item->retained))) {
+        if (item == m_bodyCustody.end()) {
+            return false;
+        }
+        const auto& retained = item->retained;
+        if (retained && !accept(*retained)) {
             return false;
         }
         m_bodyCustody.erase(item);
@@ -594,8 +599,8 @@ bool GameSession::DropHeldItems(const body::BodyKey& owner) {
     if (std::ranges::count_if(m_bodyCustody, held) != 1) {
         return false;
     }
-    if (grip->retained) {
-        auto item = *grip->retained;
+    if (const auto& retained = grip->retained) {
+        auto item = *retained;
         const auto& at = grip->object.pose.position_mm;
         item.x_mm = at[0];
         item.y_mm = at[1];

@@ -659,7 +659,7 @@ and a kit without a surface, such as every kit made before this field, draws as 
 
 Add `"surface": {"directory": "cover/surface", "sha256": "<surface.json sha256>"}` to the
 `cover` role of `kit.json`. The directory holds a `surface.json` in the same style as
-@ref parts-canopy-surface:
+@ref parts-canopy-surface.
 
 ```json
 {

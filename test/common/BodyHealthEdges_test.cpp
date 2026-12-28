@@ -883,9 +883,12 @@ TEST_F(BodyHealthEdges, DepartureWithFullStoresKeepsEachItemThroughACheckpoint) 
     const auto pick =
         JoinSessionInput(SessionAction{++sequences[2], SessionActionKind::PickUp, aim, 0}, {});
     ASSERT_TRUE(Tick({}, {{2, pick}}));
-    ASSERT_NE(players.actions().Find(2), nullptr);
-    ASSERT_TRUE(players.actions().Find(2)->items.front());
-    ASSERT_EQ(players.actions().Find(2)->items.front()->id, carried);
+    const auto* hands = players.actions().Find(2);
+    ASSERT_NE(hands, nullptr);
+    const auto& slot = hands->items.front();
+    if (!slot)
+        FAIL() << "Expected the picked up item in hand";
+    ASSERT_EQ(slot->id, carried);
     auto& boxes = *session->PlacedContainers();
     auto pack = Box::MakeStore(BodyPacks::kPlaces, 0, 0);
     pack.slots[0] = {"stone", 1};
@@ -895,7 +898,8 @@ TEST_F(BodyHealthEdges, DepartureWithFullStoresKeepsEachItemThroughACheckpoint) 
     const auto at = Support::StandingEye(*session, 118, 100);
     for (std::size_t i = 0; i < ThrownItems::kMaxItems; ++i) {
         auto item = session->TakeGroundObject(session->SpawnGroundObject(stone, at, 0, 0));
-        ASSERT_TRUE(item);
+        if (!item)
+            FAIL() << "Expected a ground item";
         throws.push_back(*item);
     }
     ASSERT_TRUE(Tick());
@@ -1109,7 +1113,8 @@ TEST_F(BodyHealthEdges, FullGroundStorageSkipsTerrainSamplingForRetainedItemsAnd
     for (std::size_t i = 0; i < 64; ++i) {
         auto item =
             session->TakeGroundObject(session->SpawnGroundObject(StoneType(), at, 0, 1'000'000));
-        ASSERT_TRUE(item);
+        if (!item)
+            FAIL() << "Expected a ground item";
         items.push_back(*item);
     }
     ASSERT_NO_FATAL_FAILURE(FillGround());
@@ -1176,7 +1181,8 @@ TEST_F(BodyHealthEdges, AHandKeepsWhatAFullWorldCannotTake) {
     std::vector<GroundObject> throws;
     for (std::size_t i = 0; i < ThrownItems::kMaxItems; ++i) {
         auto item = session->TakeGroundObject(session->SpawnGroundObject(StoneType(), at, 0, 0));
-        ASSERT_TRUE(item);
+        if (!item)
+            FAIL() << "Expected a ground item";
         throws.push_back(*item);
     }
     ASSERT_NO_FATAL_FAILURE(FillGround());
@@ -1255,7 +1261,8 @@ TEST_F(BodyHealthEdges, HealthAndFlightRecordsMustIncreaseStrictly) {
     for (int i = 0; i < 2; ++i) {
         auto item = session->TakeGroundObject(session->SpawnGroundObject(
             StoneType(), Support::StandingEye(*session, 118, 100), 0, 0));
-        ASSERT_TRUE(item);
+        if (!item)
+            FAIL() << "Expected a ground item";
         ASSERT_TRUE(session->Thrown()->Launch(1, *item, {}));
     }
     const auto module = session->Health()->Module();
@@ -1464,7 +1471,8 @@ TEST_F(AloneTest, ObjectBudgetAloneCanRefuseTheHandBeforeWriting) {
     std::vector<GroundObject> extra;
     for (int i = 0; i < 4; ++i) {
         auto item = session->TakeGroundObject(session->SpawnGroundObject(stone, at, 0, 0));
-        ASSERT_TRUE(item);
+        if (!item)
+            FAIL() << "Expected a ground item";
         extra.push_back(*item);
     }
     for (int round = 0; round < 40; ++round) {
@@ -1506,7 +1514,8 @@ TEST_F(AloneTest, ASaveThatCannotHoldTheHandFails) {
     const auto at = Support::StandingEye(*session, 118.0f, 100.0f);
     const auto stone = Shipped()->FindByContainerId("stone")->type;
     auto extra = session->TakeGroundObject(session->SpawnGroundObject(stone, at, 0, 0));
-    ASSERT_TRUE(extra);
+    if (!extra)
+        FAIL() << "Expected an extra ground item";
     ASSERT_TRUE(Tick());
     while (session->SpawnGroundObject(stone, at, 0, 0) != 0) {}
     const auto notifications = session->CaptureGroundNotifications();

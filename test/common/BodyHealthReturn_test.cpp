@@ -193,7 +193,8 @@ TEST_F(BodyHealthReturn, NobodyStandsUpInDeepWater) {
                 return false;
         return Luminumbra::World::GroundClearOfRocks(world, at).value_or(at) == at;
     });
-    ASSERT_TRUE(lake) << "this world has water";
+    if (!lake)
+        FAIL() << "this world has water";
     ASSERT_FALSE(session->GetWorldSystem()->ResidentWaterAt(lake->x, lake->z))
         << "nobody has been there, so its water is not loaded";
     const auto before = State(2).position_mm;
@@ -221,7 +222,8 @@ TEST_F(BodyHealthReturn, ThePlaceIsJudgedWhereTheBodyReallyStands) {
     const auto rock = Search([&](const auto& world, const Vec3& at) {
         return at.y > world.WaterLevelAt(at.x, at.z) && shift(world, at) > 0.5f;
     });
-    ASSERT_TRUE(rock) << "this world has rocks";
+    if (!rock)
+        FAIL() << "this world has rocks";
     std::array<std::int64_t, 3> asked{};
     const auto before = State(2).position_mm;
     EXPECT_FALSE(Return(*rock, [&](const std::array<std::int64_t, 3>& feet) {

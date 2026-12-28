@@ -188,11 +188,11 @@ private:
                     pool.push_back(e);
             }
         }
-        if (pool.empty())
-            return nullptr;
         std::int64_t total = 0;
         for (const auto* e : pool)
             total += e->weight;
+        if (total <= 0)
+            return nullptr;
         std::int64_t at = Draw(rng, 0, total - 1);
         for (const auto* e : pool) {
             if (at < e->weight)

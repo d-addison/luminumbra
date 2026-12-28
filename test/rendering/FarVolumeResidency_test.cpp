@@ -3411,7 +3411,8 @@ void CaptureCollidingHandoffInput(const std::shared_ptr<FarVolumeMemoryPool>& po
                   request, source, {1, 20'000, 500'000, 20'000, 8u << 20}, pool, image),
               FarFrozenCaptureError::None);
     auto tile = MakeFarHandoffTileInput(wanted, image);
-    ASSERT_TRUE(tile);
+    if (!tile)
+        FAIL() << "Expected a handoff tile";
     input = std::move(*tile);
 }
 void CheckRejectedHandoffManifest(FarVolumeHandoff& owner,
@@ -3787,7 +3788,8 @@ protected:
         wanted.intent.extra_span = extra_span;
         wanted.build_headroom_bytes = build_headroom_bytes;
         auto input = MakeFarHandoffTileInput(wanted, held);
-        ASSERT_TRUE(input.has_value());
+        if (!input)
+            FAIL() << "Expected a handoff input";
         const std::array<FarHandoffTileInput, 1> inputs{std::move(*input)};
         const FarHandoffManifest manifest{7, serial, 0, policy.caves, policy.numeric, inputs};
         ASSERT_TRUE(owner.StageTarget(manifest));
@@ -6462,13 +6464,16 @@ TEST_F(FarSessionPublicationTest,
                 .compose_frozen(*world, fresh_request, policy, capture_limits, probe_pool, expected)
                 .ok());
         ASSERT_TRUE(expected);
-        ASSERT_TRUE(expected->WaterBound(0).has_value());
-        ASSERT_FALSE(expected->WaterBound(0)->known_dry);
+        const auto bound = expected->WaterBound(0);
+        if (!bound)
+            FAIL() << "Expected a water bound";
+        ASSERT_FALSE(bound->known_dry);
     }
     const auto expected_hash = expected->content_identity();
     const auto expected_bytes = expected->payload_bytes();
     const auto sand = expected->Sample(5, {0, 0, 0});
-    ASSERT_TRUE(sand);
+    if (!sand)
+        FAIL() << "Expected a sand sample";
     ASSERT_EQ(sand->material, static_cast<std::uint8_t>(MaterialType::Sand));
 
     const std::array<Save::AuthorityWindow, 1> windows{{{-6, 518, -6, 518}}};
@@ -6559,7 +6564,8 @@ TEST_F(FarSessionPublicationTest,
         wanted.identity.span_generation = 1;
         wanted.intent.extra_span = extra_span;
         auto input = MakeFarHandoffTileInput(wanted, held);
-        ASSERT_TRUE(input.has_value());
+        if (!input)
+            FAIL() << "Expected a handoff input";
         const std::array<FarHandoffTileInput, 1> inputs{std::move(*input)};
         const FarHandoffManifest manifest{7, 1, 0, policy.caves, policy.numeric, inputs};
         ASSERT_TRUE(owner.StageTarget(manifest));
@@ -6616,7 +6622,8 @@ TEST_F(FarSessionPublicationTest,
             ASSERT_EQ(held->WaterBound(0), expected->WaterBound(0));
             ASSERT_EQ(held->Sample(5, {0, 0, 0}, true), sand);
             const auto stone = held->Sample(5, {0, 0, 0});
-            ASSERT_TRUE(stone);
+            if (!stone)
+                FAIL() << "Expected a stone sample";
             ASSERT_EQ(stone->density, sand->density);
             ASSERT_EQ(stone->material, static_cast<std::uint8_t>(MaterialType::Stone));
             ASSERT_EQ(held->content_identity() == expected_hash, force_hash);
@@ -6626,7 +6633,8 @@ TEST_F(FarSessionPublicationTest,
             ASSERT_TRUE(stage(owner, fresh_tile(1), memory, synchronous));
             EXPECT_TRUE(held_weak.expired());
             const auto observed = HandoffObserve(owner, {5, 0, 0});
-            ASSERT_TRUE(observed.target);
+            if (!observed.target)
+                FAIL() << "Expected a target tile";
             EXPECT_EQ(observed.target->identity.content_hash, expected_hash);
         }
 
@@ -6644,7 +6652,8 @@ TEST_F(FarSessionPublicationTest,
             EXPECT_EQ(owner.AdmissionRefusal(), FarWorldRefusal::None);
             EXPECT_TRUE(held_weak.expired());
             const auto request = owner.TargetCoverageRequest({5, 0, 0});
-            ASSERT_TRUE(request.has_value());
+            if (!request)
+                FAIL() << "Expected a coverage request";
             EXPECT_EQ(request->span, (FarVolumeSpan{-512, 768}));
             EXPECT_EQ(HandoffObserve(owner, {5, 0, 0}).target_source_payload_bytes, expected_bytes);
         }
@@ -6666,7 +6675,8 @@ TEST_F(FarSessionPublicationTest,
             ASSERT_TRUE(stage(owner, fresh_tile(2), memory, synchronous));
             EXPECT_TRUE(held_weak.expired());
             const auto observed = HandoffObserve(owner, {5, 0, 0});
-            ASSERT_TRUE(observed.target.has_value());
+            if (!observed.target)
+                FAIL() << "Expected a target tile";
             EXPECT_EQ(observed.target->water_bound,
                       (std::optional<FarWorldWaterBound>{{false, 0.0f, 0.0f}}));
         }
@@ -6693,13 +6703,15 @@ TEST_F(FarSessionPublicationTest,
             ASSERT_TRUE(owner.TryPromote());
             constexpr auto ocean = kFarWorldWaterCells * 6;
             const auto original = HandoffObserve(owner, {5, 0, 0});
-            ASSERT_TRUE(original.serving);
+            if (!original.serving)
+                FAIL() << "Expected a serving tile";
             ASSERT_EQ(original.serving_water_indices, ocean - 6);
             EXPECT_FALSE(HandoffTileDiagnosticJson(owner, {5, 0, 0})["serving_older_than_target"]
                              .get<bool>());
             ASSERT_TRUE(stage(owner, fresh_tile(1), memory, synchronous));
             const auto pending = HandoffObserve(owner, {5, 0, 0});
-            ASSERT_TRUE(pending.target);
+            if (!pending.target)
+                FAIL() << "Expected a pending target";
             EXPECT_EQ(pending.target->identity, original.serving->identity);
             EXPECT_EQ(pending.target_source_payload_bytes, expected_bytes);
             EXPECT_EQ(pending.target_eligibility, FarVolumeEligibility::Wanted);
@@ -6756,8 +6768,10 @@ TEST_F(FarSessionPublicationTest,
             producer.compose_frozen(*world, request_a, policy, capture_limits, probe_pool, expected)
                 .ok());
         ASSERT_TRUE(expected);
-        ASSERT_TRUE(expected->WaterBound(0).has_value());
-        ASSERT_FALSE(expected->WaterBound(0)->known_dry);
+        const auto bound = expected->WaterBound(0);
+        if (!bound)
+            FAIL() << "Expected a water bound";
+        ASSERT_FALSE(bound->known_dry);
     }
     const auto expected_hash = expected->content_identity();
 
@@ -6789,7 +6803,8 @@ TEST_F(FarSessionPublicationTest,
             ASSERT_TRUE(owner.TryPromote());
             ASSERT_EQ(owner.State().serving_serial, serial_a1);
             const auto original = HandoffObserve(owner, {5, 0, 0});
-            ASSERT_TRUE(original.serving.has_value());
+            if (!original.serving)
+                FAIL() << "Expected a serving tile";
             ASSERT_GT(original.serving_gpu_bytes, 16384u);
             ASSERT_GT(pool->used(), pool->limit() - tight_headroom);
             const auto draws_before = HandoffDraws(owner);
@@ -6812,8 +6827,10 @@ TEST_F(FarSessionPublicationTest,
             const std::array tile_a{SessionFallbackTile(0, 1, tight_headroom)};
             ASSERT_TRUE(StageSessionBatch(owner, tile_a, memory, synchronous));
             const auto returned = HandoffObserve(owner, {5, 0, 0});
-            ASSERT_TRUE(returned.serving.has_value());
-            ASSERT_TRUE(returned.target.has_value());
+            if (!returned.serving)
+                FAIL() << "Expected the serving tile to return";
+            if (!returned.target)
+                FAIL() << "Expected a new target";
             EXPECT_EQ(returned.target->identity, original.serving->identity);
             EXPECT_EQ(returned.target_eligibility, FarVolumeEligibility::Settled);
             EXPECT_TRUE(IsFarTileCovering(returned.target_coverage));
@@ -6899,8 +6916,10 @@ TEST_F(FarSessionPublicationTest,
             const std::array tile_a{SessionFallbackTile(0)};
             ASSERT_TRUE(StageSessionBatch(owner, tile_a, memory, synchronous));
             const auto returned = HandoffObserve(owner, {5, 0, 0});
-            ASSERT_TRUE(returned.serving.has_value());
-            ASSERT_TRUE(returned.target.has_value());
+            if (!returned.serving)
+                FAIL() << "Expected the serving tile to return";
+            if (!returned.target)
+                FAIL() << "Expected a new target";
             EXPECT_EQ(returned.target->identity, returned.serving->identity);
             EXPECT_EQ(returned.target_eligibility, FarVolumeEligibility::Wanted);
             EXPECT_FALSE(IsFarTileCovering(returned.target_coverage));

@@ -1417,6 +1417,8 @@ TEST(BodyModuleIsolation, PickupReplacesGroundIdWithTheSurvivingCustodyKey) {
     constexpr std::uint64_t item = 86;
     world.SpawnItem(item, 0, 400);
     auto stale = TwoBipedWorld::GrabEdge(item);
+    if (!stale.target)
+        FAIL() << "Expected the grab to target the spawned item";
     ++stale.target->generation;
     const auto wait = world.MakeCommand(kBipedA, {stale, TwoBipedWorld::GrabEdge(item)});
     const auto grab = world.MakeCommand(kBipedB, {TwoBipedWorld::GrabEdge(item)});
@@ -1522,7 +1524,8 @@ TEST(BodyModuleIsolation, RestrictedHeldQueueRefusesOnlyExcessPresses) {
     late.tick = first.tick;
     const auto admitted = ledger.Admit(late);
     ASSERT_TRUE(admitted.late);
-    ASSERT_TRUE(admitted.overflow_range);
+    if (!admitted.overflow_range)
+        FAIL() << "Expected the refused edge range";
     EXPECT_EQ(admitted.overflow_range->first, late.edges.front().sequence);
     EXPECT_EQ(admitted.overflow_range->last, late.edges.front().sequence);
     ASSERT_EQ(ledger.state().ledger.queue.size(), 1U);

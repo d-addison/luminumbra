@@ -34,7 +34,7 @@ does not expose the driver version, so record it from the driver's own tool.
 
 ### Recorded hardware run
 
-A vendor counts as covered only after the [hardware run](gpu-hardware-run.md) was made on
+A vendor counts as covered only after the [hardware run](@ref vulkan-hardware-run) was made on
 one of its cards. Until then the capability report calls it `untested`.
 
 ## D3D12 with PIX or Nsight Graphics

@@ -238,7 +238,8 @@ TEST(PackMaking, TheBestToolOfAJobIsUsedFirst) {
     Put(store, 1, "knife", 1, 80);
     Put(store, 2, "knife", 1, 80);
     const auto found = luminumbra::game::FindTool(*Shipped(), store, "cut");
-    ASSERT_TRUE(found.has_value());
+    if (!found)
+        FAIL() << "Expected a cutting tool";
     EXPECT_EQ(*found, 1u) << "the first of the best";
     EXPECT_FALSE(luminumbra::game::FindTool(*Shipped(), store, "chop").has_value());
 }
@@ -251,10 +252,12 @@ TEST(DriedFood, ItKeepsLongerThanFreshFoodAndThenSpoils) {
     ASSERT_NE(fresh, nullptr);
     const auto state = dried->NewState(1000);
     const auto before = dried->FoodAt(state, 1000 + dried->keep_ticks - 1);
-    ASSERT_TRUE(before.has_value());
+    if (!before)
+        FAIL() << "Expected a food state before expiry";
     EXPECT_EQ(before->state, luminumbra::game::FoodState::Dried);
     const auto after = dried->FoodAt(state, 1000 + dried->keep_ticks);
-    ASSERT_TRUE(after.has_value());
+    if (!after)
+        FAIL() << "Expected a food state at expiry";
     EXPECT_EQ(after->state, luminumbra::game::FoodState::Spoiled);
     EXPECT_GT(dried->keep_ticks, fresh->keep_ticks);
 }

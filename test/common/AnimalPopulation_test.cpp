@@ -252,7 +252,7 @@ public:
             const auto& owner = registry.get<C::CreatureRegionComponent>(e);
             // A wish is an adult velocity; the stage speed is applied here, as in a session.
             const float stage = A::GrowthSpeedOf(registry, e, &Species(), lives.NaturalLifetimes());
-            const auto stay = [dt, stage](float from, float wish, std::int32_t region) {
+            const auto stay = [stage](float from, float wish, std::int32_t region) {
                 const float low = static_cast<float>(region) * 512.0f;
                 return std::clamp(from + wish * stage * dt, low + 1.0f, low + 511.0f);
             };
@@ -467,7 +467,8 @@ TEST(AnimalPopulation, YoungFollowOnlyALivingParentUntilMaturity) {
     Wildlife world("default", 1, 1);
     const auto* kind = world.Species().FindByName("grovestrider");
     ASSERT_NE(kind, nullptr);
-    ASSERT_TRUE(kind->growth);
+    if (!kind->growth)
+        FAIL() << "Expected a growth profile";
     ASSERT_GT(kind->growth->follow_m, 0u);
     entt::registry r;
     const auto parent = r.create(), child = r.create();
@@ -511,6 +512,8 @@ struct YoungAndParent {
 
     YoungAndParent() {
         kind = world.Species().FindByName("grovestrider");
+        if (!kind)
+            throw std::runtime_error("Missing species for the parent and child");
         parent = r.create();
         child = r.create();
         for (auto e : {parent, child}) {
@@ -546,7 +549,10 @@ TEST(AnimalPopulation, FinitelyLivedGrowthLeavesTheHistoricalSimulationAlone) {
     // run to its parent, so a world recorded before growth existed replays the same.
     YoungAndParent young, adult;
     ASSERT_TRUE(young.kind->growth);
-    adult.Age(adult.kind->growth->Maturity(10000));
+    const auto& growth = adult.kind->growth;
+    if (!growth)
+        FAIL() << "Expected a growth profile for the adult";
+    adult.Age(growth->Maturity(10000));
     young.r.get<C::CreatureGenomeComponent>(young.child).parent = entt::null;
     adult.r.get<C::CreatureGenomeComponent>(adult.child).parent = entt::null;
     young.Tick(false);
@@ -567,7 +573,10 @@ TEST(AnimalPopulation, FinitelyLivedGrowthLeavesTheHistoricalSimulationAlone) {
 
 TEST(AnimalPopulation, TheBrainHandsOverAnAdultVelocityAndTheMotionHostScalesItOnce) {
     YoungAndParent young, adult;
-    adult.Age(adult.kind->growth->Maturity(10000));
+    const auto& growth = adult.kind->growth;
+    if (!growth)
+        FAIL() << "Expected a growth profile for the adult";
+    adult.Age(growth->Maturity(10000));
     for (auto* each : {&young, &adult}) {
         each->r.get<C::CreatureGenomeComponent>(each->child).parent = entt::null;
         each->r.emplace<C::CreaturePhysicsComponent>(each->child); // a character integrates it
@@ -582,9 +591,7 @@ TEST(AnimalPopulation, TheBrainHandsOverAnAdultVelocityAndTheMotionHostScalesItO
     EXPECT_LT(stage, 1.0f);
     EXPECT_FLOAT_EQ(
         A::GrowthSpeedOf(adult.r, adult.child, &adult.world.Species(), true),
-        adult.kind->growth->At(adult.r.get<C::MortalComponent>(adult.child).age_ticks, 10000)
-                .speed /
-            1000.0f);
+        growth->At(adult.r.get<C::MortalComponent>(adult.child).age_ticks, 10000).speed / 1000.0f);
 }
 
 TEST(AnimalPopulation, ARunningYoungAnimalGainsNoRestWhileItFollowsItsParent) {
@@ -604,7 +611,8 @@ TEST(AnimalPopulation, AStrikeCapsuleFollowsTheGrowthBodyThePhysicsAvatarHas) {
     Wildlife world("default", 1, 1);
     const auto* kind = world.Species().FindByName("grovestrider");
     ASSERT_NE(kind, nullptr);
-    ASSERT_TRUE(kind->growth);
+    if (!kind->growth)
+        FAIL() << "Expected a growth profile";
     C::MortalComponent life;
     life.lifespan_ticks = 10000;
     std::uint32_t last_mass = 0;
@@ -635,7 +643,8 @@ TEST(AnimalPopulation, DistantGrowthUsesElapsedAgeAndReservesPredatorSquares) {
     for (const auto e : r.view<C::CreatureRegionComponent>()) {
         auto& life = r.get<C::MortalComponent>(e);
         const auto* kind = world.Species().Find(r.get<C::CreatureComponent>(e).species_id);
-        ASSERT_TRUE(kind && kind->growth);
+        if (!kind || !kind->growth)
+            FAIL() << "Expected a growth profile for the founder";
         const auto age = kind->growth->Maturity(life.lifespan_ticks) - 1;
         life.age_ticks = r.get<C::CreatureGenomeComponent>(e).age_ticks = age;
         ages.emplace(e, age);

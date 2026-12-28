@@ -1022,14 +1022,16 @@ TEST_F(ItemStateWorldTest, ACheckpointRejectsATimedToolInTheHand) {
     ASSERT_TRUE(captured->Encode(bytes, report)) << report.error;
 
     auto& retained = session->BodyCustody().front().retained;
-    ASSERT_TRUE(retained);
+    if (!retained)
+        FAIL() << "Expected a retained item";
     retained->despawn_after = retained->active_age + 1;
     EXPECT_FALSE(RuntimeCheckpoint::Capture(*session, report))
         << "capturing refuses a live world with a timed tool in hand";
     std::string owners;
     ASSERT_TRUE(session->CaptureOwnerContinuation(owners));
     const auto metadata_bytes = Support::ReadCheckpointMember(bytes, 0);
-    ASSERT_TRUE(metadata_bytes);
+    if (!metadata_bytes)
+        FAIL() << "Missing checkpoint metadata";
     auto metadata = nlohmann::json::parse(*metadata_bytes);
     metadata["owner_continuation"] = owners;
     ASSERT_TRUE(Support::ReplaceCheckpointMember(bytes, 0, metadata.dump()));
@@ -1055,12 +1057,15 @@ TEST_F(ItemStateWorldTest, CompositeIncludesTheConditionOfTheHeldTool) {
     ASSERT_NE(Held(1), nullptr);
     const auto parts = Luminumbra::Persistence::AuthorityCaptureParts::Composite;
     const auto full = session->CaptureAuthorityHashes({}, parts);
-    ASSERT_TRUE(full.capture);
+    if (!full.capture)
+        FAIL() << "Expected the initial hash";
     auto& retained = session->BodyCustody().front().retained;
-    ASSERT_TRUE(retained);
+    if (!retained)
+        FAIL() << "Expected a retained item";
     retained->state.condition = 42;
     const auto worn = session->CaptureAuthorityHashes({}, parts);
-    ASSERT_TRUE(worn.capture);
+    if (!worn.capture)
+        FAIL() << "Expected the hash after wear";
     EXPECT_NE(worn.capture->composite, full.capture->composite);
 }
 
@@ -1849,7 +1854,8 @@ TEST_F(WorldContainersTest, AHostAndAColdJoinerPlaceTheSameRiverWheelOnTheSameTi
         if (arrived)
             break;
     }
-    ASSERT_TRUE(chosen && arrived) << "found a river bank with clear arrival ground";
+    if (!chosen || !arrived)
+        FAIL() << "found a river bank with clear arrival ground";
     const auto bank_site = chosen->site;
     const auto bank_place = chosen->place;
     const float bx = static_cast<float>(bank_place.position_mm[0]) * 0.001f;
@@ -1883,8 +1889,10 @@ TEST_F(WorldContainersTest, AHostAndAColdJoinerPlaceTheSameRiverWheelOnTheSameTi
     };
     const auto host_wheel = find_wheel(*session);
     const auto guest_wheel = find_wheel(copy->session());
-    ASSERT_TRUE(host_wheel) << "host placed the river wheel";
-    ASSERT_TRUE(guest_wheel) << "joiner placed the river wheel";
+    if (!host_wheel)
+        FAIL() << "host placed the river wheel";
+    if (!guest_wheel)
+        FAIL() << "joiner placed the river wheel";
     EXPECT_EQ(host_wheel->position_mm, bank_place.position_mm);
     EXPECT_EQ(host_wheel->quarter_turns, bank_place.quarter_turns);
     EXPECT_EQ(*guest_wheel, *host_wheel);
@@ -2438,7 +2446,8 @@ TEST_F(WorldContainersTest, FoodGoesFromTheHandOntoTheFireAndAFailureLosesNothin
     ASSERT_NE(fires, nullptr) << "play modules include the hearths";
     const auto key = SessionBodyKey(1);
     const auto feet = session->BodyParticipantMotion(key);
-    ASSERT_TRUE(feet);
+    if (!feet)
+        FAIL() << "Expected a body position for the player";
     ASSERT_TRUE(fires->Place(feet->position + Luminumbra::Vec3(2.0f, 0.0f, 0.0f), 1000, 3).ok());
     const auto at = fires->Find(1)->Position();
     const auto fish = TypeOf("raw-fish");
@@ -2497,7 +2506,8 @@ TEST_F(WorldContainersTest, ADoneDishComesIntoTheHandAsANewItem) {
     ASSERT_NE(fires, nullptr);
     const auto key = SessionBodyKey(1);
     const auto feet = session->BodyParticipantMotion(key);
-    ASSERT_TRUE(feet);
+    if (!feet)
+        FAIL() << "Expected a body position for the player";
     ASSERT_TRUE(fires->Place(feet->position + Luminumbra::Vec3(2.0f, 0.0f, 0.0f), 1000, 3).ok());
     const auto at = fires->Find(1)->Position();
     ASSERT_TRUE(
@@ -2536,7 +2546,8 @@ TEST_F(WorldContainersTest, TheWorldsOwnPlayerGivesAndCollectsByCommandWithAnoth
     auto* fires = session->Fires();
     ASSERT_NE(fires, nullptr);
     const auto feet = session->BodyParticipantMotion(SessionBodyKey(1));
-    ASSERT_TRUE(feet);
+    if (!feet)
+        FAIL() << "Expected a body position for the player";
     ASSERT_TRUE(fires->Place(feet->position + Luminumbra::Vec3(2.0f, 0.0f, 0.0f), 1000, 3).ok());
     const auto at = fires->Find(1)->Position();
     const auto mm = fires->Find(1)->position_mm;

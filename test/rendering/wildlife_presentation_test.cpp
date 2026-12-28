@@ -373,8 +373,10 @@ TEST_F(WildlifePresentation, ARepeatWarningAfterRecoveryGrowlsAgain) {
 
 TEST_F(WildlifePresentation, VisitorsSeeTheSameBuildAndTheCarcassKeepsIt) {
     namespace A = luminumbra::ai;
-    ASSERT_TRUE(Plain().growth);
-    const auto& profile = *Plain().growth;
+    const auto& growth = Plain().growth;
+    if (!growth)
+        FAIL() << "Expected a growth profile";
+    const auto& profile = *growth;
     entt::registry scene;
     VisitedAnimals shown;
     const auto animal = AddDressed();
@@ -403,11 +405,13 @@ TEST_F(WildlifePresentation, VisitorsSeeTheSameBuildAndTheCarcassKeepsIt) {
 }
 
 TEST_F(WildlifePresentation, GaitAndCallChangeWithTheSameWalkingAnimal) {
-    ASSERT_TRUE(Plain().growth);
+    const auto& growth = Plain().growth;
+    if (!growth)
+        FAIL() << "Expected a growth profile";
+    const auto& profile = *growth;
     const auto animal = AddDressed();
     auto& life = registry.emplace<C::MortalComponent>(animal);
     life.lifespan_ticks = 10000;
-    const auto& profile = *Plain().growth;
     auto& motion = registry.get<WildlifeMotion>(animal);
     Walk(animal, Vec2(1.3f, 0.0f), 120);
     ASSERT_TRUE(motion.walking);

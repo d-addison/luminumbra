@@ -359,6 +359,8 @@ TEST(WorldKits, LivingTipsAreRareStableAndShareThePlantMeshAtEveryLevel) {
     const auto biomes = World::BiomeTable::Load(kSource / "data/common/atlas_biomes.json");
     ASSERT_TRUE(biomes.ok());
     const auto palette = ReadJson(kSource / "data/common/foliage/scatter_set.json");
+    if (!content.cover)
+        FAIL() << "content.cover is missing";
     const auto cover =
         Rendering::GroundCover::Compile(palette, &biomes, 42, std::nullopt, &*content.cover);
     std::size_t fern = 0;

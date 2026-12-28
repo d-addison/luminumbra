@@ -421,8 +421,9 @@ void BodyCapture::Neutralize(Scope scope, bool withdraw) {
                 const body::VerbSpec* spec = module_edge ? nullptr : BodyVerbSpec(queued.action);
                 if (spec && spec->hold) {
                     ++withdrawn[index];
-                    if (m_open[index] && m_open[index]->sequence == queued.edge.sequence)
-                        m_open[index].reset();
+                    auto& open = m_open[index];
+                    if (open && open->sequence == queued.edge.sequence)
+                        open.reset();
                 }
                 if (!module_edge && queued.action == InputAction::Throw) {
                     std::erase(m_cancelledThrows, queued.edge.sequence);
@@ -474,7 +475,8 @@ void BodyCapture::Neutralize(Scope scope, bool withdraw) {
     // its device should also close holds that outlived the physical press.
     if (scope == Scope::Pad) {
         for (std::size_t i = 0; i < m_open.size(); ++i) {
-            if (m_open[i] && m_open[i]->device == InputDevice::Pad)
+            const auto& open = m_open[i];
+            if (open && open->device == InputDevice::Pad)
                 EmitUp(static_cast<InputAction>(i), {});
         }
     }

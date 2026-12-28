@@ -50,7 +50,8 @@ TEST(DistantPolicyTest, GrowthIsContinuousAndRejectsUnknownOrUnsafeValues) {
         A::CreatureSpecies species;
         std::string error;
         ASSERT_TRUE(A::ParseCreatureSpecies(row, species, error)) << error;
-        ASSERT_TRUE(species.growth);
+        if (!species.growth)
+            FAIL() << "Expected a growth profile";
         const auto& g = *species.growth;
         const auto life = g.Lifetime(360000);
         const auto adult = g.Maturity(life);
@@ -569,7 +570,10 @@ TEST(DistantPolicyTest, ReversingAdjacentActivationsPreservesFoundersAndDryPassi
     std::shared_ptr<const DistantPolicy> policy;
     const auto preset =
         DistantPolicy::LoadSessionPreset(Json::parse(file), root / "data", true, policy);
-    ASSERT_TRUE(preset.ok && policy && policy->Bounds());
+    ASSERT_TRUE(preset.ok && policy);
+    const auto& bounds = policy->Bounds();
+    if (!bounds)
+        FAIL() << "Expected the session preset to define bounds";
     const auto& table = *preset.params.worldgen_dependencies->species_table;
     const Luminumbra::Systems::SHIELD_WorldSystem terrain(nullptr, nullptr, preset.params, 1337);
     const W::WildlifeGround ground(terrain, table, *policy);
@@ -579,10 +583,9 @@ TEST(DistantPolicyTest, ReversingAdjacentActivationsPreservesFoundersAndDryPassi
                                                   }};
     for (const bool hunts : {false, true}) {
         const float limit = hunts ? 64.f : 12.f;
-        EXPECT_FALSE(W::WildlifeGround::ClearOfPlayers(
-            *policy->Bounds(), players, limit - 0.01f, 256.f, hunts));
-        EXPECT_TRUE(
-            W::WildlifeGround::ClearOfPlayers(*policy->Bounds(), players, limit, 256.f, hunts));
+        EXPECT_FALSE(
+            W::WildlifeGround::ClearOfPlayers(*bounds, players, limit - 0.01f, 256.f, hunts));
+        EXPECT_TRUE(W::WildlifeGround::ClearOfPlayers(*bounds, players, limit, 256.f, hunts));
     }
     std::array<W::RegionKey, 4> order{{{-1, 0}, {0, 0}, {-1, -1}, {0, -1}}};
     const auto settle = [&] {

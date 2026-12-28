@@ -1149,7 +1149,8 @@ TEST_F(HunterAttacksTest, StreamingWaterAndChangingThePublishedHorizonCannotChan
     column->water_depth_mm.assign(4, 4000);
     column->has_water_sim.store(true);
     const auto resident = world->ResidentWaterAt(feet.x, z);
-    ASSERT_TRUE(resident);
+    if (!resident)
+        FAIL() << "expected resident water in the flooded column";
     ASSERT_EQ(resident->level_mm, bed + 4000);
     for (const bool publish : {true, false}) {
         registry.get<Threat>(hunter) = original;
@@ -1224,7 +1225,8 @@ TEST(HunterRules, UnstreamedTerrainStillBlocksSightWithRegionsOff) {
     const Vec3 from{1001, y + 4, 1001}, to{1001, y - 4, 1001};
     ASSERT_FALSE(physics->world_blocks(from, to));
     const auto hit = physics->simulation_hit(from, to);
-    ASSERT_TRUE(hit);
+    if (!hit)
+        FAIL() << "the ray missed the unstreamed terrain";
     EXPECT_NEAR(*hit, 0.5f, 0.05f);
     EXPECT_FALSE(physics->simulation_hit(from, from + Vec3(1, 0, 0)));
 }
@@ -1421,7 +1423,8 @@ TEST_F(HunterAttacksTest, SightUsesTheBodyYawOfARegisteredSolid) {
         wall.yaw = yaw;
         ASSERT_TRUE(physics->register_collision_solid(wall));
         const auto hit = physics->authority_hit(from, to);
-        ASSERT_TRUE(hit);
+        if (!hit)
+            FAIL() << "the ray missed the wall at yaw " << yaw;
         EXPECT_FLOAT_EQ(*hit, 0.375f);
     }
 }
@@ -1436,7 +1439,8 @@ TEST_F(HunterAttacksTest, ATrunkAcrossAColumnBoundaryBlocksAndClearsTheSameRay) 
     ASSERT_FALSE(physics->authority_hit(from, to));
     trees->SetGrown({{5, {95.95f, 500, kZ}, 0.3f, 3}});
     const auto hit = physics->authority_hit(from, to);
-    ASSERT_TRUE(hit);
+    if (!hit)
+        FAIL() << "the ray missed the trunk";
     EXPECT_GT(*hit, 0.0f);
     EXPECT_LT(*hit, 0.5f);
     trees->SetGrown({});
@@ -1513,7 +1517,8 @@ TEST_F(HunterAttacksTest, AuthorityRaysReusePublishedCollisionShapesPastTheFallb
     ASSERT_TRUE(world->PrepareTerrainVoxelEdit(edited + Vec3(0, 1.0f, 0), 1.6f));
     ASSERT_GT(world->EditTerrainVoxel(edited + Vec3(0, 1.0f, 0), 1.6f, true, nullptr), 0);
     const auto edited_hit = physics->authority_hit(edited + Vec3(0, 4, 0), edited - Vec3(0, 4, 0));
-    ASSERT_TRUE(edited_hit);
+    if (!edited_hit)
+        FAIL() << "the ray missed the edited terrain";
     EXPECT_LT(*edited_hit, 0.45f);
     EXPECT_EQ(physics->terrain_shape_build_count(), steady + 2);
     ASSERT_TRUE(physics->authority_hit(edited + Vec3(0, 4, 0), edited - Vec3(0, 4, 0)));
@@ -1637,7 +1642,8 @@ TEST_F(HunterAttacksTest, DeepWaterStopsAHunterAndItGivesUp) {
     auto* physics = session->GetPhysicsSystem();
     const auto bottom =
         physics->authority_hit({from_x, bed + 1, from_z}, {from_x, bed - 6, from_z});
-    ASSERT_TRUE(bottom);
+    if (!bottom)
+        FAIL() << "the ray missed the pit floor";
     const float floor = bed + 1 - *bottom * 7;
     ASSERT_LT(floor, bed - 1.5f);
     ASSERT_GT(water - floor, Luminumbra::Systems::PhysicsSystem::kCreatureCapsuleHeightM + 0.4f);

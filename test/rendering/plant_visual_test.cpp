@@ -719,7 +719,8 @@ TEST_F(PlantVisualTest, ToggleLeavesFieldsGrazingAndReplayHashesIdentical) {
                 EXPECT_GT(grazing.biomass, 0.25f);
             }
             const auto hashes = session.CaptureAuthorityHashes();
-            ASSERT_TRUE(hashes.capture);
+            if (!hashes.capture)
+                FAIL() << "Expected authority hashes";
             ASSERT_FALSE(hashes.capture->composite.empty());
             trace.push_back({StableChecksum(pages.soil().records()),
                              StableChecksum(pages.irrigation().records()),

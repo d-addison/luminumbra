@@ -150,22 +150,25 @@ bool GameSession::OwnedSerialsUnique() const {
 
 std::string GameSession::CarriedItems() const {
     std::string bytes;
-    std::vector<const body::HeldContinuation*> hands;
+    struct CarriedItem {
+        body::BodyKey owner;
+        const GroundObject* item;
+    };
+    std::vector<CarriedItem> hands;
     for (const auto& held : m_bodyCustody) {
         if (held.retained) {
-            hands.push_back(&held);
+            hands.push_back({held.object.parent, &*held.retained});
         }
     }
-    std::ranges::sort(hands, [](const auto* left, const auto* right) {
-        return body::CompareKeys(left->object.parent, right->object.parent) < 0;
+    std::ranges::sort(hands, [](const auto& left, const auto& right) {
+        return body::CompareKeys(left.owner, right.owner) < 0;
     });
-    for (const auto* held : hands) {
-        const auto& owner = held->object.parent;
+    for (const auto& [owner, item] : hands) {
         bytes.push_back('H');
         SessionBytes::Put(bytes, static_cast<std::uint8_t>(owner.kind));
         SessionBytes::Put(bytes, owner.id);
         SessionBytes::Put(bytes, owner.generation);
-        SessionBytes::PutItem(bytes, *held->retained);
+        SessionBytes::PutItem(bytes, *item);
     }
     if (m_sessionPlayers) {
         m_sessionPlayers->actions().AppendItems(bytes);
@@ -190,7 +193,8 @@ bool GameSession::RegisterPlayModules(std::string& error) {
     return RegisterPlayModules(error, nullptr);
 }
 
-bool GameSession::RegisterPlayModules(std::string& error, World::PropKinds prop_kinds) {
+bool GameSession::RegisterPlayModules(std::string& error,
+                                      std::shared_ptr<const World::PropCatalog> prop_kinds) {
     if (m_playModules) {
         error = "The play modules are already registered";
         return false;

@@ -2,6 +2,7 @@
 
 #include "../DrawHistory.h"
 #include "../RenderResourceHandles.h"
+#include "Program.h"
 #include "RhiBackend.h"
 
 #include <filesystem>
@@ -22,7 +23,6 @@ class RenderResourceRegistry;
 
 namespace Rhi {
 class UiBackend;
-class UniformReceiver;
 class PassResources;
 class TerrainStream;
 
@@ -40,8 +40,6 @@ struct SampledTexture {
     bool allow_unbound = false;
     int binding = -1;
 };
-
-void set_uniform(ProgramHandle, std::string_view, std::span<const Vec3>);
 
 struct Parameter {
     std::string_view name;

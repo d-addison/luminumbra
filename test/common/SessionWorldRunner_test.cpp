@@ -292,7 +292,8 @@ protected:
         config.world_id = game.GetMetadata().worldId;
         const auto id = game.SpawnGroundObject(7, host->Avatars().front().position, 0, 37);
         const auto waiting = game.TakeGroundObject(id);
-        ASSERT_TRUE(waiting);
+        if (!waiting)
+            FAIL() << "Expected a waiting item";
         SessionCredential key{};
         const SecretWiper wipe(key);
         std::string error;
@@ -365,7 +366,8 @@ protected:
         ASSERT_NO_FATAL_FAILURE(Steps(3));
         EXPECT_TRUE(reopened.WaitingDrops().empty());
         const auto drop = reopened.TakeGroundObject(id);
-        ASSERT_TRUE(drop);
+        if (!drop)
+            FAIL() << "Expected the waiting drop after reopening";
         EXPECT_EQ(drop->payload, waiting->payload);
         if (!returning) {
             ASSERT_TRUE(reopened.TakeGroundObject(carried.id));
@@ -517,7 +519,8 @@ TEST_F(SessionPackTest, SavedItemsSurviveRecoveryAndHostReplacement) {
     ASSERT_NE(ground, 0u);
     const auto flight = game.SpawnGroundObject(stone, feet, 0, 33);
     const auto item = game.TakeGroundObject(flight);
-    ASSERT_TRUE(item);
+    if (!item)
+        FAIL() << "Expected a ground item";
     ASSERT_TRUE(game.Thrown()->Launch(1, *item, {0, 4000, 1000}));
 
     const auto stop_without_saving = [&] {
@@ -1464,7 +1467,8 @@ TEST_F(SessionWorldRunnerTest, AGuestEatsWhatItPickedUp) {
             answer = guest->TakeAnswer();
             return answer.has_value();
         }));
-        ASSERT_TRUE(answer);
+        if (!answer)
+            FAIL() << "Missing answer from the host";
         ASSERT_NO_FATAL_FAILURE(Steps(120)); // the host refuses requests that follow too fast
     };
     const auto eye = host->Avatars()[1].position;
@@ -1578,7 +1582,8 @@ TEST_F(SessionWorldRunnerTest, WhatAGuestDoesHappensInBothWorldsAndIsAnswered) {
             answer = guest->TakeAnswer();
             return answer.has_value();
         }));
-        ASSERT_TRUE(answer);
+        if (!answer)
+            FAIL() << "Missing answer from the host";
         EXPECT_EQ(answer->kind, kind);
     };
     const auto ahead = [&](float distance) {
@@ -1667,7 +1672,8 @@ TEST_F(SessionWorldRunnerTest, CustodyRehostDisposesOfAnActiveVisitorsSlotOnce) 
     EXPECT_EQ(host->SessionActionState(player), nullptr);
     ASSERT_NO_FATAL_FAILURE(Steps(3));
     const auto recovered = host->Session()->TakeGroundObject(carried.id);
-    ASSERT_TRUE(recovered);
+    if (!recovered)
+        FAIL() << "Expected the carried item to return";
     EXPECT_EQ(recovered->state, carried.state);
     ASSERT_NO_FATAL_FAILURE(Steps(3));
     EXPECT_EQ(host->Session()->GetGroundObjects().find(carried.id), nullptr);
@@ -1939,7 +1945,8 @@ TEST_F(SessionWorldRunnerTest, LegacyInlineDropsCannotReplaceTheLiveGround) {
     const auto id = session.SpawnGroundObject(7, host->Avatars().front().position, 0, 0);
     ASSERT_NE(id, 0u);
     const auto item = session.TakeGroundObject(id);
-    ASSERT_TRUE(item);
+    if (!item)
+        FAIL() << "Expected a ground item";
     world::SessionRecord record;
     record.own = 1;
     Luminumbra::World::SessionRoster roster;

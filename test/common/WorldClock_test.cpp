@@ -664,17 +664,20 @@ CellState Cell(std::uint16_t charge, std::uint16_t progress = 0) {
 
 TEST(CellChargeTest, DaylightWindowsOfTheDefaultLegacyAndOddCalendars) {
     const auto standard = DaylightOf(WorldCalendar{});
-    ASSERT_TRUE(standard);
+    if (!standard)
+        FAIL() << "Missing default daylight window";
     EXPECT_EQ(standard->dawn, 27000u);
     EXPECT_EQ(standard->dusk, 135000u);
     const auto legacy = DaylightOf(WorldCalendar::Legacy());
-    ASSERT_TRUE(legacy);
+    if (!legacy)
+        FAIL() << "Missing legacy daylight window";
     EXPECT_EQ(legacy->dawn, 54000u);
     EXPECT_EQ(legacy->dusk, 162000u);
     // Rounded up: dawn is the first daylight tick, dusk the first dark one.
     const WorldCalendar odd{7, 8, 1, 3, 8};
     const auto window = DaylightOf(odd);
-    ASSERT_TRUE(window);
+    if (!window)
+        FAIL() << "Missing daylight window for the odd calendar";
     EXPECT_EQ(window->dawn, 3u);
     EXPECT_EQ(window->dusk, 5u);
     EXPECT_TRUE(IsDaylight(odd, 3));
@@ -726,7 +729,8 @@ TEST(CellChargeTest, ChargeMatchesTickByTickIncludingFractionsAndTheExactFullTic
             for (std::uint16_t progress = 0; progress < (charge == 5 ? 1 : 7); ++progress) {
                 for (std::uint64_t ticks = 0; ticks <= 60; ++ticks) {
                     const auto fast = ChargeCell(rules, Cell(charge, progress), ticks, rate);
-                    ASSERT_TRUE(fast);
+                    if (!fast)
+                        FAIL() << "Expected a valid charge result";
                     ASSERT_EQ(*fast, Slowly(rules, Cell(charge, progress), ticks, rate))
                         << "rate " << rate << " from " << charge << "/" << progress << " after "
                         << ticks;
@@ -735,10 +739,10 @@ TEST(CellChargeTest, ChargeMatchesTickByTickIncludingFractionsAndTheExactFullTic
         }
     }
     // The tick that fills a cell exactly gives zero progress; one tick short does not.
-    EXPECT_EQ(*ChargeCell(kShipped, Cell(99, 1000), 26, 3), Cell(99, 1078));
-    EXPECT_EQ(*ChargeCell(kShipped, Cell(99, 1000), 27, 3), Cell(100, 0));
-    EXPECT_EQ(*ChargeCell(kShipped, Cell(99, 1000), 80, 1), Cell(100, 0));
-    EXPECT_EQ(*ChargeCell(kShipped, Cell(99, 1000), 79, 1), Cell(99, 1079));
+    EXPECT_EQ(ChargeCell(kShipped, Cell(99, 1000), 26, 3), Cell(99, 1078));
+    EXPECT_EQ(ChargeCell(kShipped, Cell(99, 1000), 27, 3), Cell(100, 0));
+    EXPECT_EQ(ChargeCell(kShipped, Cell(99, 1000), 80, 1), Cell(100, 0));
+    EXPECT_EQ(ChargeCell(kShipped, Cell(99, 1000), 79, 1), Cell(99, 1079));
 }
 
 TEST(CellChargeTest, ChargeRefusesBrokenCellsAndNeverChargesDamagedOrFullOnes) {
@@ -748,14 +752,16 @@ TEST(CellChargeTest, ChargeRefusesBrokenCellsAndNeverChargesDamagedOrFullOnes) {
     EXPECT_FALSE(ChargeCell(kShipped, Cell(101), 10, 1));
     auto damaged = Cell(10, 5);
     damaged.damaged = 1;
-    EXPECT_EQ(*ChargeCell(kShipped, damaged, 100000, 3), damaged);
-    EXPECT_EQ(*ChargeCell(kShipped, Cell(100), 100000, 3), Cell(100));
-    EXPECT_EQ(*ChargeCell(kShipped, Cell(10, 5), 100000, 0), Cell(10, 5));
-    EXPECT_EQ(*ChargeCell(kShipped, Cell(10, 5), 0, 3), Cell(10, 5));
+    EXPECT_EQ(ChargeCell(kShipped, damaged, 100000, 3), damaged);
+    EXPECT_EQ(ChargeCell(kShipped, Cell(100), 100000, 3), Cell(100));
+    EXPECT_EQ(ChargeCell(kShipped, Cell(10, 5), 100000, 0), Cell(10, 5));
+    EXPECT_EQ(ChargeCell(kShipped, Cell(10, 5), 0, 3), Cell(10, 5));
     auto stamped = Cell(10, 5);
     stamped.last_turn_plus_one = 99;
-    EXPECT_EQ(ChargeCell(kShipped, stamped, 1080, 1)->last_turn_plus_one, 99u)
-        << "charging keeps the crank stamp";
+    const auto charged = ChargeCell(kShipped, stamped, 1080, 1);
+    if (!charged)
+        FAIL() << "Expected a charged cell";
+    EXPECT_EQ(charged->last_turn_plus_one, 99u) << "charging keeps the crank stamp";
 }
 
 TEST(CellChargeTest, SplittingAnIntervalGivesTheSameCellAsOneStep) {
@@ -778,9 +784,11 @@ TEST(CellChargeTest, SplittingAnIntervalGivesTheSameCellAsOneStep) {
                     const std::uint64_t c = b + next(reach);
                     const auto whole = ChargeAt(kShipped, calendar, source, rate, start, a, c);
                     const auto first = ChargeAt(kShipped, calendar, source, rate, start, a, b);
-                    ASSERT_TRUE(whole && first);
+                    if (!whole || !first)
+                        FAIL() << "Expected charge over the whole interval and its first part";
                     const auto second = ChargeAt(kShipped, calendar, source, rate, *first, b, c);
-                    ASSERT_TRUE(second);
+                    if (!second)
+                        FAIL() << "Expected charge over the second part";
                     ASSERT_EQ(*whole, *second) << a << " " << b << " " << c;
                     // And it matches counting the eligible ticks one by one.
                     std::uint64_t eligible = 0;
@@ -788,7 +796,7 @@ TEST(CellChargeTest, SplittingAnIntervalGivesTheSameCellAsOneStep) {
                         for (std::uint64_t t = a; t < c; ++t) {
                             eligible += source == ChargeSource::Wheel || IsDaylight(calendar, t);
                         }
-                        ASSERT_EQ(*whole, *ChargeCell(kShipped, start, eligible, rate));
+                        ASSERT_EQ(*whole, ChargeCell(kShipped, start, eligible, rate));
                     }
                 }
             }
@@ -799,7 +807,7 @@ TEST(CellChargeTest, SplittingAnIntervalGivesTheSameCellAsOneStep) {
 TEST(CellChargeTest, ChargeAtRefusesImpossibleTimesAndSurvivesTheLargestJump) {
     const auto cell = Cell(20, 600);
     const WorldCalendar calendar;
-    EXPECT_EQ(*ChargeAt(kShipped, calendar, ChargeSource::Wheel, 3, cell, 500, 500), cell);
+    EXPECT_EQ(ChargeAt(kShipped, calendar, ChargeSource::Wheel, 3, cell, 500, 500), cell);
     EXPECT_FALSE(ChargeAt(kShipped, calendar, ChargeSource::Wheel, 3, cell, 501, 500))
         << "an anchor in the future";
     EXPECT_FALSE(
@@ -809,30 +817,30 @@ TEST(CellChargeTest, ChargeAtRefusesImpossibleTimesAndSurvivesTheLargestJump) {
     const WorldCalendar broken{0, 8, 2, 3, 8};
     EXPECT_FALSE(ChargeAt(kShipped, broken, ChargeSource::Sun, 1, cell, 0, 10));
     for (const auto source : {ChargeSource::Sun, ChargeSource::Wheel}) {
-        EXPECT_EQ(*ChargeAt(kShipped, calendar, source, 3, cell, 0, WorldClock::kTickLimit),
+        EXPECT_EQ(ChargeAt(kShipped, calendar, source, 3, cell, 0, WorldClock::kTickLimit),
                   Cell(100));
-        EXPECT_EQ(*ChargeAt(kShipped,
-                            calendar,
-                            source,
-                            3,
-                            cell,
-                            WorldClock::kTickLimit,
-                            WorldClock::kTickLimit),
+        EXPECT_EQ(ChargeAt(kShipped,
+                           calendar,
+                           source,
+                           3,
+                           cell,
+                           WorldClock::kTickLimit,
+                           WorldClock::kTickLimit),
                   cell);
     }
     // A few ticks before the limit still add exactly what they should.
-    EXPECT_EQ(*ChargeAt(kShipped,
-                        calendar,
-                        ChargeSource::Wheel,
-                        3,
-                        cell,
-                        WorldClock::kTickLimit - 100,
-                        WorldClock::kTickLimit),
+    EXPECT_EQ(ChargeAt(kShipped,
+                       calendar,
+                       ChargeSource::Wheel,
+                       3,
+                       cell,
+                       WorldClock::kTickLimit - 100,
+                       WorldClock::kTickLimit),
               Cell(20, 900));
     // Sixty minutes of daylight (108000 ticks) fill an empty cell at one progress per tick.
-    EXPECT_EQ(*ChargeAt(kShipped, calendar, ChargeSource::Sun, 1, Cell(0), 27000, 27000 + 108000),
+    EXPECT_EQ(ChargeAt(kShipped, calendar, ChargeSource::Sun, 1, Cell(0), 27000, 27000 + 108000),
               Cell(100));
-    EXPECT_EQ(*ChargeAt(kShipped, calendar, ChargeSource::Sun, 1, Cell(0), 27000, 27000 + 107999),
+    EXPECT_EQ(ChargeAt(kShipped, calendar, ChargeSource::Sun, 1, Cell(0), 27000, 27000 + 107999),
               Cell(99, 1079));
 }
 
