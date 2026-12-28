@@ -3,7 +3,7 @@
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
 using namespace Diligent;
 
-GpuTimestamps::GpuTimestamps(IRenderDevice& device, IDeviceContext& context)
+GpuTimestamps::GpuTimestamps(Diligent::IRenderDevice& device, Diligent::IDeviceContext& context)
     : state_(std::make_shared<State>()) {
     state_->device = &device;
     state_->context = &context;
@@ -57,7 +57,7 @@ void GpuTimestamps::stamp(Query query) {
     }
 }
 
-bool GpuTimestamps::read(Query query, QueryDataTimestamp& data) const {
+bool GpuTimestamps::read(Query query, Diligent::QueryDataTimestamp& data) const {
     // Diligent treats reading a query that was never stamped as an error.
     auto* slot = find(query);
     return slot && slot->stamped && slot->query->GetData(&data, sizeof(data), false);

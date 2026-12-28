@@ -272,6 +272,9 @@ TickResults Registry::RestartTicks(std::uint64_t completed_tick) {
     batch.accepted = true;
     return batch;
 }
+TickResults Registry::ApplyTick(std::uint64_t tick) {
+    return ApplyTick(tick, {});
+}
 TickResults Registry::ApplyTick(std::uint64_t tick,
                                 const std::function<bool(std::uint64_t)>& active) {
     if (!m_ticksEnabled || m_callbacks != 0 || tick == 0 || tick != m_completedTick + 1) {

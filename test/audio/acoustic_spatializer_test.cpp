@@ -33,7 +33,16 @@
 
 // The debugger observes the real DLL's heap and lock calls on the calling
 // thread. A window ends before scene updates or any reporting takes place.
+// Both phases must hit the same exported breakpoint even with GCC's IPA cloning.
+#if defined(__GNUC__) && !defined(__clang__)
+extern "C" __declspec(dllexport) __attribute__((noinline, noipa)) void
+AudioProbeWindow(unsigned phase) {
+#else
 extern "C" __declspec(dllexport) __declspec(noinline) void AudioProbeWindow(unsigned phase) {
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : "+r"(phase) : : "memory");
+#endif
     static std::atomic<unsigned> observed;
     observed.store(phase, std::memory_order_relaxed);
 }

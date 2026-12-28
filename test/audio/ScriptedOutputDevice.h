@@ -58,6 +58,8 @@ public:
     }
     BackendOperationResult reconfigure_sample_rate(std::uint32_t) override {
         const std::lock_guard lock(m_script.mutex);
+        if (!m_script.present)
+            return {.refusal_reason = "No audio output device found"};
         return {.ok = true,
                 .device_id = m_script.present->id,
                 .sample_rate = m_script.present->sample_rate};

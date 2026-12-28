@@ -1324,8 +1324,8 @@ void SoundMixer::LendClip(std::size_t index, std::shared_ptr<const SoundClip> cl
     auto& held = impl.lent[index];
     if (held) // Replaced while lent: the old one may be playing.
         impl.retired.push_back({std::move(held), false, 0});
-    held = clip;
-    impl.clips.Lend(index, clip.get());
+    held = std::move(clip);
+    impl.clips.Lend(index, held.get());
 }
 
 void SoundMixer::RecallClip(std::size_t index) {

@@ -81,7 +81,7 @@ public:
 
     // An empty image that the same description would give on OpenGL. False if the
     // format, or a filter that needs levels the image lacks, has no equivalent.
-    bool create(TextureHandle handle, const TextureDesc& desc, std::uint32_t levels = 1);
+    bool create(TextureHandle handle, const Rendering::TextureDesc& desc, std::uint32_t levels = 1);
     bool create(TextureHandle handle, const LayeredImage& desc, const char* label);
     // What a compute pass writes. The levels start undefined, as on OpenGL.
     bool create(TextureHandle handle, const ImageDesc& desc, const char* label);

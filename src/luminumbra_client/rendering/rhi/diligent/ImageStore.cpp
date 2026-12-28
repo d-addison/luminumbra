@@ -70,7 +70,7 @@ std::optional<SamplerDesc> sampler_desc(const Rendering::TextureDesc& desc, std:
 }
 } // namespace
 
-TEXTURE_FORMAT vulkan_format(StorageFormat format) {
+Diligent::TEXTURE_FORMAT vulkan_format(StorageFormat format) {
     switch (format) {
         case StorageFormat::R8Unorm:
             return TEX_FORMAT_R8_UNORM;
@@ -135,7 +135,7 @@ ImageStore::ImageStore(DeviceVk& device)
     }
 }
 
-ISampler* ImageStore::sampler(Filter filter, Wrap wrap) {
+Diligent::ISampler* ImageStore::sampler(Filter filter, Wrap wrap) {
     return samplers_[static_cast<std::size_t>(filter) * 2 + static_cast<std::size_t>(wrap)];
 }
 
@@ -378,7 +378,7 @@ void ImageStore::place(std::uint32_t unit, TextureHandle handle) {
         placed_.emplace_back(unit, handle);
 }
 
-ITextureView* ImageStore::placed(std::uint32_t unit, ViewDimension dimension) const {
+Diligent::ITextureView* ImageStore::placed(std::uint32_t unit, ViewDimension dimension) const {
     const auto known =
         std::ranges::find(placed_, unit, &std::pair<std::uint32_t, TextureHandle>::first);
     const auto* image = known == placed_.end() ? nullptr : find(known->second);
@@ -426,11 +426,13 @@ bool ImageStore::clear(TextureHandle handle, float value) {
     return true;
 }
 
-void ImageStore::bind(TextureHandle handle, ITexture& texture, Filter filter, Wrap wrap) {
+void ImageStore::bind(TextureHandle handle, Diligent::ITexture& texture, Filter filter, Wrap wrap) {
     bind(handle, texture, sampler(filter, wrap));
 }
 
-void ImageStore::bind(TextureHandle handle, ITexture& texture, ISampler* sampler) {
+void ImageStore::bind(TextureHandle handle,
+                      Diligent::ITexture& texture,
+                      Diligent::ISampler* sampler) {
     // A view of its own, because the sampler belongs to the view.
     TextureViewDesc desc;
     desc.Name = "Fullscreen input";
@@ -452,10 +454,12 @@ bool ImageStore::share(TextureHandle handle, TextureHandle known) {
     return true;
 }
 
-void ImageStore::bind(TargetHandle handle, ITexture* color, ITexture* depth) {
+void ImageStore::bind(TargetHandle handle, Diligent::ITexture* color, Diligent::ITexture* depth) {
     store(targets_, Target{handle, Ref<ITexture>(color), Ref<ITexture>(depth), {}});
 }
-void ImageStore::bind(TargetHandle handle, std::span<ITexture* const> colors, ITexture* depth) {
+void ImageStore::bind(TargetHandle handle,
+                      std::span<Diligent::ITexture* const> colors,
+                      Diligent::ITexture* depth) {
     Target target{
         handle, Ref<ITexture>(colors.empty() ? nullptr : colors[0]), Ref<ITexture>(depth), {}};
     for (std::size_t i = 1; i < colors.size(); ++i)
@@ -463,7 +467,7 @@ void ImageStore::bind(TargetHandle handle, std::span<ITexture* const> colors, IT
     store(targets_, std::move(target));
 }
 
-void ImageStore::bind(DepthHandle handle, ITexture& depth) {
+void ImageStore::bind(DepthHandle handle, Diligent::ITexture& depth) {
     store(depths_, Depth{handle, Ref<ITexture>(&depth)});
 }
 
@@ -478,7 +482,7 @@ void ImageStore::erase(DepthHandle handle) {
     std::erase_if(depths_, [&](const Depth& known) { return known.handle == handle; });
 }
 
-ITextureView* ImageStore::empty(ViewDimension dimension) {
+Diligent::ITextureView* ImageStore::empty(ViewDimension dimension) {
     std::size_t index = 0;
     Diligent::TextureDesc desc;
     desc.Name = "Unbound input";

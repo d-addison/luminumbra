@@ -622,14 +622,24 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         with self.assertRaisesRegex(tus.SelectionError, "missing compile database"):
             self.select([sibling])
 
+    def test_diligent_exclusions_match_optional_backend_sources(self):
+        manifest = (ROOT / "src/luminumbra_client/sources.cmake").read_text(encoding="utf-8")
+        backend = manifest.split("set(CLIENT_RHI_VULKAN_SOURCES", 1)[1].split(")", 1)[0]
+        prefix = "src/luminumbra_client/rendering/rhi/diligent/"
+        expected = {prefix + name for name in re.findall(r"/diligent/(\w+\.cpp)", backend)}
+        self.assertIn(prefix + "LineDraw.cpp", expected)
+        self.assertEqual({path for path in tus._CONFIGURATION_ONLY_SOURCES
+                          if path.startswith(prefix)}, expected)
+
     def test_diligent_only_units_use_excluded_source_full_selection(self):
-        # The fast databases configure LUMINUMBRA_ENABLE_DILIGENT=OFF, so neither
-        # unit has a command there; a change to either must still select fully.
+        # The fast databases configure LUMINUMBRA_ENABLE_DILIGENT=OFF.
+        # Changes to these units must still select fully.
         for relative in ("src/luminumbra_client/rendering/rhi/Device.cpp",
                          "src/luminumbra_client/rendering/rhi/diligent/DeviceVk.cpp",
                          "src/luminumbra_client/rendering/rhi/diligent/FrameProfiler.cpp",
                          "src/luminumbra_client/rendering/rhi/diligent/FullscreenDevice.cpp",
                          "src/luminumbra_client/rendering/rhi/diligent/GpuTimestamps.cpp",
+                         "src/luminumbra_client/rendering/rhi/diligent/LineDraw.cpp",
                          "test/rendering/rhi_vulkan_device_test.cpp",
                          "test/rendering/rhi_vulkan_pass_test.cpp",
                          "test/rendering/rhi_vulkan_profiling_test.cpp",

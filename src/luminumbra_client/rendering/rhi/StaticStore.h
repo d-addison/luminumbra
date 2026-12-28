@@ -680,7 +680,8 @@ struct Store {
                 }
             }
             const auto images = [&](auto& entries, auto& replacements, unsigned count) {
-                for (auto& [key, entry] : entries) {
+                for (auto& item : entries) {
+                    auto& entry = item.second;
                     if (changed && !entry.used)
                         continue;
                     next.textures += count;
@@ -700,9 +701,9 @@ struct Store {
                 if (sampler.resident && next.bias == storage.residency.bias)
                     continue;
                 const auto [s, t, smaller, larger] = key;
+                const StaticSampler descriptor{s, t, smaller, larger};
                 samplers.replace(sampler, [&](auto& target) {
-                    gpu.upload_sampler(
-                        target, {s, t, smaller, larger}, static_cast<float>(next.bias));
+                    gpu.upload_sampler(target, descriptor, static_cast<float>(next.bias));
                 });
             }
         }

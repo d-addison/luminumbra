@@ -117,7 +117,7 @@ bool FullscreenDevice::create_ui_texture(TextureHandle handle,
 }
 
 // New images start transparent. OpenGL leaves them undefined.
-void FullscreenDevice::clear_image(ITexture& image) {
+void FullscreenDevice::clear_image(Diligent::ITexture& image) {
     static constexpr float transparent[] = {0, 0, 0, 0};
     Step step;
     step.outputs[0] = &image;

@@ -49,12 +49,12 @@ void replace(IDeviceContext& context,
 }
 } // namespace
 
-IBuffer* FullscreenDevice::vertex_buffer(GeometryHandle handle) const {
+Diligent::IBuffer* FullscreenDevice::vertex_buffer(GeometryHandle handle) const {
     const auto* mesh = lookup(geometry_, handle);
     return mesh && !mesh->vertices.empty() ? mesh->vertices[0].RawPtr() : nullptr;
 }
 
-IBuffer* FullscreenDevice::index_buffer(GeometryHandle handle) const {
+Diligent::IBuffer* FullscreenDevice::index_buffer(GeometryHandle handle) const {
     const auto* mesh = lookup(geometry_, handle);
     return mesh ? mesh->indices.RawPtr() : nullptr;
 }

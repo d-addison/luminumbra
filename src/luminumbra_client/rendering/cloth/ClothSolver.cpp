@@ -741,6 +741,125 @@ void Solver::prepare_contacts(std::span<const Segment> body,
     }
 }
 
+// The mask grows as points move, and subsequent points in the group use the expanded mask.
+void Solver::resolve_point_contacts(std::size_t i,
+                                    std::uint32_t& group_mask,
+                                    std::optional<float> floor,
+                                    Vec floor_motion) noexcept {
+    const auto& data = m_asset->data();
+    const float friction = data.material.friction;
+    const std::size_t capsule_count = m_contacts.size();
+    auto& x = m_x[i];
+    const float limit = data.points[i].excursion;
+    const Vec target = m_target[i];
+    for (int pass = 0; pass < kMaxPointContactPasses; ++pass) {
+        std::array<ActiveContact, kMaxActiveCapsules + 1> hits;
+        std::size_t hit_count = 0;
+        float max_depth = 0.0f;
+        for (std::uint32_t bits = group_mask; bits != 0; bits &= bits - 1) {
+            const auto j = static_cast<std::size_t>(std::countr_zero(bits));
+            const auto& c = m_contacts[j];
+            if (!PointInBox(x, c.low, c.high))
+                continue;
+            const float param = std::clamp(
+                glm::dot(x - c.current.a, c.axis) * c.inverse_length_squared, 0.0f, 1.0f);
+            const Vec center = c.current.a + c.axis * param;
+            const Vec delta = x - center;
+            const float squared = Squared(delta);
+            if (squared >= c.radius * c.radius)
+                continue;
+            const float distance = std::sqrt(squared);
+            const float depth = c.radius - distance;
+            if (depth <= kMinDepth)
+                continue;
+            const Vec normal = distance > 1e-9f ? delta / distance : Radial(c.axis);
+            const Vec motion = center - Interpolate(c.previous.a, c.previous.b, param);
+            hits[hit_count++] = {
+                static_cast<std::uint32_t>(j), center, normal, motion, c.radius, depth, false};
+            max_depth = std::max(max_depth, depth);
+        }
+        if (floor && x.y < *floor)
+            max_depth = std::max(max_depth, *floor - x.y);
+        if ((pass > 0 && max_depth <= kContactTolerance) || max_depth <= kMinDepth)
+            break;
+
+        // If pushing out of a single capsule lands inside another capsule or
+        // below the floor, promote to simultaneous resolution immediately so
+        // opposing contacts cannot ping-pong.
+        if (hit_count == 1) {
+            const auto& primary = hits[0];
+            const Vec candidate = x + primary.normal * primary.depth;
+            for (std::size_t j = 0; j < capsule_count; ++j) {
+                if (j == primary.index)
+                    continue;
+                const auto& c = m_contacts[j];
+                if (!PointInBox(candidate, c.low, c.high))
+                    continue;
+                const float param =
+                    std::clamp(glm::dot(candidate - c.current.a, c.axis) * c.inverse_length_squared,
+                               0.0f,
+                               1.0f);
+                const Vec center = c.current.a + c.axis * param;
+                const Vec delta = candidate - center;
+                const float squared = Squared(delta);
+                if (squared >= c.radius * c.radius)
+                    continue;
+                const float distance = std::sqrt(squared);
+                const Vec normal = distance > 1e-9f ? delta / distance : Radial(c.axis);
+                hits[hit_count++] = {static_cast<std::uint32_t>(j),
+                                     center,
+                                     normal,
+                                     {},
+                                     c.radius,
+                                     c.radius - distance,
+                                     false};
+            }
+            if (floor && candidate.y < *floor && hit_count < hits.size()) {
+                hits[hit_count++] = {static_cast<std::uint32_t>(capsule_count),
+                                     {candidate.x, *floor, candidate.z},
+                                     {0, 1, 0},
+                                     floor_motion,
+                                     0.0f,
+                                     *floor - candidate.y,
+                                     true};
+            }
+        }
+
+        if (hit_count == 1) {
+            const auto& h = hits[0];
+            Slide(x, m_start[i], h.normal, h.depth, h.motion, friction);
+            ClampToSkin(x, target, limit, floor);
+        } else if (hit_count >= 2) {
+            const Vec escape = MultiContactEscapeDirection(
+                std::span<const ActiveContact>(hits.data(), hit_count), x, target, floor);
+            float exit_t = 0.0f;
+            for (std::size_t k = 0; k < hit_count; ++k) {
+                if (hits[k].is_floor)
+                    continue;
+                const Vec offset = x - hits[k].center;
+                const float rem = hits[k].radius * hits[k].radius - Squared(offset);
+                if (rem > 0.0f) {
+                    const float b = glm::dot(offset, escape);
+                    exit_t = std::max(exit_t, -b + std::sqrt(std::max(0.0f, b * b + rem)));
+                }
+            }
+            if (exit_t > 0.0f) {
+                x += escape * exit_t;
+                ClampToSkin(x, target, limit, floor);
+            }
+        }
+        if (floor && x.y < *floor) {
+            Slide(x, m_start[i], {0, 1, 0}, *floor - x.y, floor_motion, friction);
+            x.y = *floor;
+            ClampToSkin(x, target, limit, floor);
+        }
+        // Extend group capsule mask if point moved into another capsule's reach.
+        for (std::size_t j = 0; j < capsule_count; ++j)
+            if (PointInBox(x, m_contacts[j].low, m_contacts[j].high))
+                group_mask |= std::uint32_t{1} << j;
+    }
+}
+
 void Solver::contacts(std::optional<float> floor, Vec floor_motion, bool swept) noexcept {
     const auto& data = m_asset->data();
     const float friction = data.material.friction;
@@ -889,129 +1008,8 @@ void Solver::contacts(std::optional<float> floor, Vec floor_motion, bool swept) 
                 for (auto i = first; i < end; ++i) {
                     if (w[i] == 0.0f)
                         continue;
-                    auto& x = m_x[i];
-                    const float limit = data.points[i].excursion;
-                    const Vec target = m_target[i];
-                    for (int pass = 0; pass < kMaxPointContactPasses; ++pass) {
-                        std::array<ActiveContact, kMaxActiveCapsules + 1> hits;
-                        std::size_t hit_count = 0;
-                        float max_depth = 0.0f;
-                        for (std::uint32_t bits = group_mask; bits != 0; bits &= bits - 1) {
-                            const auto j = static_cast<std::size_t>(std::countr_zero(bits));
-                            const auto& c = m_contacts[j];
-                            if (!PointInBox(x, c.low, c.high))
-                                continue;
-                            const float param = std::clamp(glm::dot(x - c.current.a, c.axis) *
-                                                               c.inverse_length_squared,
-                                                           0.0f,
-                                                           1.0f);
-                            const Vec center = c.current.a + c.axis * param;
-                            const Vec delta = x - center;
-                            const float squared = Squared(delta);
-                            if (squared >= c.radius * c.radius)
-                                continue;
-                            const float distance = std::sqrt(squared);
-                            const float depth = c.radius - distance;
-                            if (depth <= kMinDepth)
-                                continue;
-                            const Vec normal = distance > 1e-9f ? delta / distance : Radial(c.axis);
-                            const Vec motion =
-                                center - Interpolate(c.previous.a, c.previous.b, param);
-                            hits[hit_count++] = {static_cast<std::uint32_t>(j),
-                                                 center,
-                                                 normal,
-                                                 motion,
-                                                 c.radius,
-                                                 depth,
-                                                 false};
-                            max_depth = std::max(max_depth, depth);
-                        }
-                        if (floor && x.y < *floor)
-                            max_depth = std::max(max_depth, *floor - x.y);
-                        if ((pass > 0 && max_depth <= kContactTolerance) || max_depth <= kMinDepth)
-                            break;
-
-                        // If pushing out of a single capsule lands inside another capsule or
-                        // below the floor, promote to simultaneous resolution immediately so
-                        // opposing contacts cannot ping-pong.
-                        if (hit_count == 1) {
-                            const auto& primary = hits[0];
-                            const Vec candidate = x + primary.normal * primary.depth;
-                            for (std::size_t j = 0; j < capsule_count; ++j) {
-                                if (j == primary.index)
-                                    continue;
-                                const auto& c = m_contacts[j];
-                                if (!PointInBox(candidate, c.low, c.high))
-                                    continue;
-                                const float param =
-                                    std::clamp(glm::dot(candidate - c.current.a, c.axis) *
-                                                   c.inverse_length_squared,
-                                               0.0f,
-                                               1.0f);
-                                const Vec center = c.current.a + c.axis * param;
-                                const Vec delta = candidate - center;
-                                const float squared = Squared(delta);
-                                if (squared >= c.radius * c.radius)
-                                    continue;
-                                const float distance = std::sqrt(squared);
-                                const Vec normal =
-                                    distance > 1e-9f ? delta / distance : Radial(c.axis);
-                                hits[hit_count++] = {static_cast<std::uint32_t>(j),
-                                                     center,
-                                                     normal,
-                                                     {},
-                                                     c.radius,
-                                                     c.radius - distance,
-                                                     false};
-                            }
-                            if (floor && candidate.y < *floor && hit_count < hits.size()) {
-                                hits[hit_count++] = {static_cast<std::uint32_t>(capsule_count),
-                                                     {candidate.x, *floor, candidate.z},
-                                                     {0, 1, 0},
-                                                     floor_motion,
-                                                     0.0f,
-                                                     *floor - candidate.y,
-                                                     true};
-                            }
-                        }
-
-                        if (hit_count == 1) {
-                            const auto& h = hits[0];
-                            Slide(x, m_start[i], h.normal, h.depth, h.motion, friction);
-                            ClampToSkin(x, target, limit, floor);
-                        } else if (hit_count >= 2) {
-                            const Vec escape = MultiContactEscapeDirection(
-                                std::span<const ActiveContact>(hits.data(), hit_count),
-                                x,
-                                target,
-                                floor);
-                            float exit_t = 0.0f;
-                            for (std::size_t k = 0; k < hit_count; ++k) {
-                                if (hits[k].is_floor)
-                                    continue;
-                                const Vec offset = x - hits[k].center;
-                                const float rem = hits[k].radius * hits[k].radius - Squared(offset);
-                                if (rem > 0.0f) {
-                                    const float b = glm::dot(offset, escape);
-                                    exit_t = std::max(exit_t,
-                                                      -b + std::sqrt(std::max(0.0f, b * b + rem)));
-                                }
-                            }
-                            if (exit_t > 0.0f) {
-                                x += escape * exit_t;
-                                ClampToSkin(x, target, limit, floor);
-                            }
-                        }
-                        if (floor && x.y < *floor) {
-                            Slide(x, m_start[i], {0, 1, 0}, *floor - x.y, floor_motion, friction);
-                            x.y = *floor;
-                            ClampToSkin(x, target, limit, floor);
-                        }
-                        // Extend group capsule mask if point moved into another capsule's reach.
-                        for (std::size_t j = 0; j < capsule_count; ++j)
-                            if (PointInBox(x, m_contacts[j].low, m_contacts[j].high))
-                                group_mask |= std::uint32_t{1} << j;
-                    }
+                    resolve_point_contacts(i, group_mask, floor, floor_motion);
+                    const auto& x = m_x[i];
                     g_low = glm::min(g_low, x);
                     g_high = glm::max(g_high, x);
                 }

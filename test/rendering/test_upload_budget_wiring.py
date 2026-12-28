@@ -222,7 +222,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("TEST(FrameAttribution, LoadingWorkSubtractsNestedCollectorsExactlyOnce)", native)
 
     def test_authored_uploads_preflight_before_submitting_and_publish_last(self):
-        source = read(RENDERING / "passes/StaticDrawPass.cpp")
+        source = compact(read(RENDERING / "passes/StaticDrawPass.cpp"))
         prepare = body(source, "std::size_t prepare(")
         self.assertIn("mesh_bytes + texture_bytes <= 512ull * 1024 * 1024", prepare)
         render = body(source, "StaticDrawStats StaticDrawPass::Render(")

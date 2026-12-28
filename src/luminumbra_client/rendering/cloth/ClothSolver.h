@@ -95,6 +95,10 @@ private:
                           glm::vec3 origin,
                           float t,
                           bool first_substep) noexcept;
+    void resolve_point_contacts(std::size_t i,
+                                std::uint32_t& group_mask,
+                                std::optional<float> floor,
+                                glm::vec3 floor_motion) noexcept;
     void contacts(std::optional<float> floor, glm::vec3 floor_motion, bool swept) noexcept;
     void project(float scale, float h, bool detail) noexcept;
     bool limit_strain(bool detail) noexcept;

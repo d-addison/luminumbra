@@ -85,6 +85,7 @@ bool GameSession::ReturnBody(const body::BodyKey& key,
     if (!saved || !m_worldSystem)
         return true;
     const auto& current = *saved;
+    const auto* biped = participant ? participant->biped.get() : nullptr;
     std::string error;
     for (const auto& feet : feet_mm) {
         auto plan = current;
@@ -125,10 +126,12 @@ bool GameSession::ReturnBody(const body::BodyKey& key,
         const auto held = std::ranges::find_if(
             m_bodyCustody, [&](const auto& item) { return item.object.parent == key; });
         body::PostureRequest posture{};
+        const body::GripBinding* grip = nullptr;
         if (held != m_bodyCustody.end()) {
-            if (!participant || !participant->biped || !participant->biped->arms)
+            if (!biped || !biped->arms)
                 return false;
-            const auto& solids = participant->biped->arms->carry.solids;
+            grip = &biped->arms->carry;
+            const auto& solids = grip->solids;
             posture.carried = {solids.shapes.data(), solids.count};
             if (!body::BodyHands::Write(
                     *current.profile,
@@ -138,16 +141,10 @@ bool GameSession::ReturnBody(const body::BodyKey& key,
         }
         body::WorkBudget work;
         body::BodyPosture pose;
-        if (participant && participant->biped &&
-            body::AdvancePosture(participant->biped->stances,
-                                 {1, 1},
-                                 {},
-                                 posture,
-                                 pose,
-                                 state,
-                                 moved.shapes,
-                                 {},
-                                 work) != body::SweepFault::None)
+        if (biped &&
+            body::AdvancePosture(
+                biped->stances, {1, 1}, {}, posture, pose, state, moved.shapes, {}, work) !=
+                body::SweepFault::None)
             return false;
         moved.host_slot = entry->host_slot;
         moved.ledger = body::IntentLedger(state, entry->ledger.verb_support());
@@ -160,9 +157,8 @@ bool GameSession::ReturnBody(const body::BodyKey& key,
                 body::PathBoxOf(state, moved.shapes, kCheckMarginMm), place, *scene, work) ||
             !body::CheckBodyScene(current, group, key, scene->view(), error))
             continue;
-        if (held != m_bodyCustody.end()) {
-            const auto& grip = participant->biped->arms->carry;
-            held->object.pose = body::GripPose(grip, body::GripOffset(grip, {}), state);
+        if (grip) {
+            held->object.pose = body::GripPose(*grip, body::GripOffset(*grip, {}), state);
             held->object.velocity_mm_s = {};
         }
         *entry = std::move(moved);

@@ -25,6 +25,7 @@
 #include "world/WorldgenPreview.h"
 
 #include <RmlUi/Core/Element.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -61,6 +62,41 @@ bool ReadPreviewPreset(const std::filesystem::path& path, nlohmann::json& preset
     return Persistence::ReadSavedJson(
                path, Persistence::SavedInputLimits::kPresetBytes, preset, missing, false) &&
            !missing;
+}
+
+nlohmann::json ResolvePreviewPreset(const nlohmann::json& base,
+                                    const std::vector<WorldGenParam>& params) {
+    const bool hasKnobs = std::ranges::any_of(
+        params, [](const auto& p) { return p.type == "knob" || p.path.starts_with("knob."); });
+    return hasKnobs ? BuildKnobResolvedPreset(base, params).json
+                    : BuildCustomPreset(base, params).json;
+}
+
+void ApplyPreviewEnvironment(const ClientAppContext& app,
+                             const Rml_UIManager::PreviewState& pv,
+                             MenuSceneState& previewState,
+                             WorldgenPreview& preview) {
+    // A live capture can override the weather selected in the UI.
+    const auto& selection = app.capture.ui_preview_live && !app.capture.ui_preview_weather.empty()
+                                ? app.capture.ui_preview_weather
+                                : pv.weather;
+    using Weather = WorldgenPreview::Weather;
+    Weather weather = Weather::Clear;
+    if (selection == "rain")
+        weather = Weather::Rain;
+    else if (selection == "snow")
+        weather = Weather::Snow;
+    else if (selection == "fog")
+        weather = Weather::Fog;
+    else if (selection == "storm")
+        weather = Weather::Storm;
+    if (previewState.last_weather != selection || previewState.last_tod != pv.tod) {
+        previewState.last_weather = selection;
+        previewState.last_tod = pv.tod;
+        ++previewState.preview_revision;
+    }
+    preview.set_weather(weather);
+    preview.set_time_of_day(pv.tod);
 }
 
 MenuCameraRevision::State MenuCameraState(const Luminumbra::Rendering::Camera& camera) {
@@ -474,21 +510,7 @@ void RenderMenuScreens(ClientAppContext& app,
                             (pv.worldType + ".json");
                         nlohmann::json base;
                         if (ReadPreviewPreset(base_path, base)) {
-                            //  resolve the live diorama through
-                            // the engine KnobLayer when the form carries knobs
-                            // (knobs -> response curves + overlay overrides), so
-                            // sliding a knob regenerates the preview.
-                            bool hasKnobs = false;
-                            for (const auto& p : pv.params)
-                                if (p.type == "knob" || p.path.rfind("knob.", 0) == 0) {
-                                    hasKnobs = true;
-                                    break;
-                                }
-                            const nlohmann::json resolved =
-                                hasKnobs
-                                    ? Luminumbra::Client::BuildKnobResolvedPreset(base, pv.params)
-                                          .json
-                                    : Luminumbra::Client::BuildCustomPreset(base, pv.params).json;
+                            const auto resolved = ResolvePreviewPreset(base, pv.params);
                             const std::filesystem::path data_root =
                                 std::filesystem::path(root_path_str) / "data";
                             previewState.candidate_source_failed =
@@ -499,31 +521,7 @@ void RenderMenuScreens(ClientAppContext& app,
                     }
                 }
 
-                // Live look controls.
-                using PW = Luminumbra::Client::WorldgenPreview::Weather;
-                // Headless capture (--preview-weather) can force a weather chip so the
-                // diorama spawns precipitation even though no UI pill was clicked; falls
-                // back to the DOM-selected pill for the interactive create screen.
-                const std::string weatherSel =
-                    (app.capture.ui_preview_live && !app.capture.ui_preview_weather.empty())
-                        ? app.capture.ui_preview_weather
-                        : pv.weather;
-                PW w = PW::Clear;
-                if (weatherSel == "rain")
-                    w = PW::Rain;
-                else if (weatherSel == "snow")
-                    w = PW::Snow;
-                else if (weatherSel == "fog")
-                    w = PW::Fog;
-                else if (weatherSel == "storm")
-                    w = PW::Storm;
-                if (previewState.last_weather != weatherSel || previewState.last_tod != pv.tod) {
-                    previewState.last_weather = weatherSel;
-                    previewState.last_tod = pv.tod;
-                    ++previewState.preview_revision;
-                }
-                worldgenPreview->set_weather(w);
-                worldgenPreview->set_time_of_day(pv.tod);
+                ApplyPreviewEnvironment(app, pv, previewState, *worldgenPreview);
                 if (uiManager->ConsumeWorldCreationResetView()) {
                     worldgenPreview->reset_view();
                     ++previewState.preview_revision;

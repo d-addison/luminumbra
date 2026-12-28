@@ -173,7 +173,7 @@ bool FarVolumeVkDriver::HasError() noexcept {
 
 FarVolumeVkDriver::BufferRef FarVolumeVkDriver::make_buffer(const char* name,
                                                             std::uint64_t bytes,
-                                                            BIND_FLAGS use,
+                                                            Diligent::BIND_FLAGS use,
                                                             const void* data) {
     BufferDesc desc;
     desc.Name = name;
@@ -189,11 +189,11 @@ FarVolumeVkDriver::BufferRef FarVolumeVkDriver::make_buffer(const char* name,
 }
 
 // One draw reads the same buffer as vertices and as storage, so it must be ready for both.
-void FarVolumeVkDriver::upload(IBuffer& buffer,
+void FarVolumeVkDriver::upload(Diligent::IBuffer& buffer,
                                std::uint64_t offset,
                                std::uint64_t bytes,
                                const void* data,
-                               RESOURCE_STATE next) {
+                               Diligent::RESOURCE_STATE next) {
     auto& context = device_.context();
     context.UpdateBuffer(&buffer, offset, bytes, data, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
     const StateTransitionDesc ready(

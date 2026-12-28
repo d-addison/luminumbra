@@ -13,8 +13,10 @@ namespace {
 constexpr const char* canvas_name = "u_canvas";
 } // namespace
 
-std::unique_ptr<Window>
-Window::open(DeviceVk& device, const NativeWindow& native, Extent extent, std::string& error) {
+std::unique_ptr<Window> Window::open(DeviceVk& device,
+                                     const Diligent::NativeWindow& native,
+                                     Extent extent,
+                                     std::string& error) {
     if (!extent.width || !extent.height) {
         error = "the window has no size yet";
         return nullptr;
@@ -105,7 +107,7 @@ bool Window::resize(Extent extent) {
     return true;
 }
 
-ITexture* Window::compose() {
+Diligent::ITexture* Window::compose() {
     auto* view =
         minimized_ || !device_.loss().empty() ? nullptr : chain_->GetCurrentBackBufferRTV();
     if (!view)

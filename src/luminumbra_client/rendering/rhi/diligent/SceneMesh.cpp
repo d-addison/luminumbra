@@ -89,7 +89,7 @@ bool FullscreenDevice::keep_scene_mesh(GeometryHandle handle, const SceneMesh& m
 }
 
 bool FullscreenDevice::keep_plants(GeometryHandle handle,
-                                   IBuffer& vertices,
+                                   Diligent::IBuffer& vertices,
                                    std::uint32_t vertex_count,
                                    std::span<const std::uint32_t> indices) {
     if (!vertex_count || indices.empty() ||

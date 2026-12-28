@@ -266,10 +266,8 @@ std::vector<std::string> DeviceVk::recorded(std::size_t skip) {
     return {log.lines.begin() + static_cast<std::ptrdiff_t>(skip), log.lines.end()};
 }
 
-RefCntAutoPtr<ITexture> DeviceVk::create_target(const char* name,
-                                                std::uint32_t width,
-                                                std::uint32_t height,
-                                                TEXTURE_FORMAT format) {
+Diligent::RefCntAutoPtr<Diligent::ITexture> DeviceVk::create_target(
+    const char* name, std::uint32_t width, std::uint32_t height, Diligent::TEXTURE_FORMAT format) {
     TextureDesc desc;
     desc.Name = name;
     desc.Type = RESOURCE_DIM_TEX_2D;
@@ -282,7 +280,7 @@ RefCntAutoPtr<ITexture> DeviceVk::create_target(const char* name,
     return texture;
 }
 
-std::vector<std::byte> DeviceVk::read(ITexture& texture,
+std::vector<std::byte> DeviceVk::read(Diligent::ITexture& texture,
                                       std::size_t texel_bytes,
                                       std::uint32_t level,
                                       std::uint32_t layer) {
@@ -338,7 +336,7 @@ std::vector<std::byte> DeviceVk::read(ITexture& texture,
     return pixels;
 }
 
-std::vector<std::byte> DeviceVk::read(IBuffer& buffer) {
+std::vector<std::byte> DeviceVk::read(Diligent::IBuffer& buffer) {
     if (!loss_.empty())
         return {};
     BufferDesc desc;

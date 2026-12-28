@@ -78,7 +78,9 @@ bool FullscreenDevice::plan_water_items(const WaterDraw& draw,
     return true;
 }
 
-bool FullscreenDevice::plan_water(const WaterDraw& draw, ITexture* visibility, Steps& steps) {
+bool FullscreenDevice::plan_water(const WaterDraw& draw,
+                                  Diligent::ITexture* visibility,
+                                  Steps& steps) {
     auto* program = lookup(programs_, draw.program);
     if (!program || draw.textures.size() != 7)
         return refuse("the water program or its images are not registered");

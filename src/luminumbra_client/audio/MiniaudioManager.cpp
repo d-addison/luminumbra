@@ -1246,7 +1246,9 @@ bool MiniaudioManager::ScheduleThunder(const Systems::StrikeEvent& strike,
     }
     const auto now = ma_engine_get_time_in_pcm_frames(m_engine.get());
     const auto rate = ma_engine_get_sample_rate(m_engine.get());
-    const auto cue = *PlanThunder(strike, ground_y, listener);
+    const auto cue = PlanThunder(strike, ground_y, listener);
+    if (!cue)
+        return false;
     // A strike and its echoes share a recording, independent of unrelated mixer RNG draws.
     const auto index = (strike.strike_tick ^ strike.storm_salt) % def->files.size();
     const auto path = m_rootPath + def->files[static_cast<std::size_t>(index)];
@@ -1284,7 +1286,7 @@ bool MiniaudioManager::ScheduleThunder(const Systems::StrikeEvent& strike,
             m_thunderSounds.push_back(std::move(voice));
         }
     };
-    for (const auto& arrival : Audio::ArrivalsOf(cue))
+    for (const auto& arrival : Audio::ArrivalsOf(*cue))
         schedule(arrival.delay_seconds, arrival.volume_multiplier, arrival.low_pass_hz);
     return true;
 }

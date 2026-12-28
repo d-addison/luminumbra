@@ -242,13 +242,13 @@ bool FullscreenDevice::create_texture(TextureHandle handle,
 }
 
 void FullscreenDevice::bind_texture(TextureHandle handle,
-                                    ITexture& texture,
+                                    Diligent::ITexture& texture,
                                     Filter filter,
                                     Wrap wrap) {
     images_.bind(handle, texture, filter, wrap);
 }
 
-void FullscreenDevice::bind_target(TargetHandle handle, ITexture& texture) {
+void FullscreenDevice::bind_target(TargetHandle handle, Diligent::ITexture& texture) {
     images_.bind(handle, &texture, nullptr);
 }
 
@@ -275,11 +275,11 @@ bool FullscreenDevice::bind_target(TargetHandle handle,
     return true;
 }
 
-void FullscreenDevice::bind_window(ITexture& texture) {
+void FullscreenDevice::bind_window(Diligent::ITexture& texture) {
     window_.color = Ref<ITexture>(&texture);
     window_.depth.Release();
 }
-bool FullscreenDevice::bind_window(ITexture& texture, bool with_depth) {
+bool FullscreenDevice::bind_window(Diligent::ITexture& texture, bool with_depth) {
     bind_window(texture);
     if (!with_depth)
         return true;
@@ -304,7 +304,7 @@ void FullscreenDevice::bind_empty_target(TargetHandle handle) {
     images_.bind(handle, nullptr, nullptr);
 }
 
-ITexture* FullscreenDevice::texture(TextureHandle handle) const {
+Diligent::ITexture* FullscreenDevice::texture(TextureHandle handle) const {
     const auto* image = images_.find(handle);
     return image ? image->texture.RawPtr() : nullptr;
 }
@@ -485,7 +485,7 @@ void FullscreenDevice::assign(Program& program, std::string_view name, const Uni
         write(program.values, *field, value);
 }
 
-IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
+Diligent::IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
     for (auto& known : program.pipelines)
         if (known.key == key)
             return known.state;
@@ -656,7 +656,7 @@ bool FullscreenDevice::empty_views(const Program& program, Views& views) {
 void FullscreenDevice::give(const Program& program,
                             Views& views,
                             std::string_view name,
-                            ITextureView* view) {
+                            Diligent::ITextureView* view) {
     if (const auto* sampler = program.source.sampler(name))
         views[static_cast<std::size_t>(sampler - program.source.samplers.data())] = view;
 }
@@ -691,10 +691,10 @@ bool FullscreenDevice::resolve_masks(const TransparencyMasks& masks,
     return true;
 }
 
-IBuffer* FullscreenDevice::own(Step& step,
-                               std::span<const std::byte> bytes,
-                               BIND_FLAGS use,
-                               const char* label) {
+Diligent::IBuffer* FullscreenDevice::own(Step& step,
+                                         std::span<const std::byte> bytes,
+                                         Diligent::BIND_FLAGS use,
+                                         const char* label) {
     BufferDesc desc;
     desc.Name = label;
     desc.Size = bytes.size();
@@ -942,9 +942,9 @@ bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, 
     return true;
 }
 
-bool FullscreenDevice::copy_image(ITexture* from,
+bool FullscreenDevice::copy_image(Diligent::ITexture* from,
                                   Extent from_extent,
-                                  ITexture* to,
+                                  Diligent::ITexture* to,
                                   Extent to_extent,
                                   Filter filter,
                                   const float* clear,
@@ -986,7 +986,10 @@ bool FullscreenDevice::copy_image(ITexture* from,
 }
 
 // Vulkan copies depth only between equal formats, and Diligent only whole images.
-bool FullscreenDevice::copy_depth_image(ITexture* from, ITexture* to, Extent extent, Steps& steps) {
+bool FullscreenDevice::copy_depth_image(Diligent::ITexture* from,
+                                        Diligent::ITexture* to,
+                                        Extent extent,
+                                        Steps& steps) {
     if (!from || !to || from == to)
         return refuse("the depth images of the copy are not registered");
     const auto& desc = from->GetDesc();

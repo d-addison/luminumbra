@@ -38,11 +38,11 @@ create(DeviceVk& device, const ShaderCreateInfo& info, const char* name, std::st
 }
 } // namespace
 
-RefCntAutoPtr<IShader> compile_glsl(DeviceVk& device,
-                                    SHADER_TYPE type,
-                                    const char* name,
-                                    const std::string& source,
-                                    std::string& error) {
+Diligent::RefCntAutoPtr<Diligent::IShader> compile_glsl(DeviceVk& device,
+                                                        Diligent::SHADER_TYPE type,
+                                                        const char* name,
+                                                        const std::string& source,
+                                                        std::string& error) {
     ShaderCreateInfo info;
     info.Desc.Name = name;
     info.Desc.ShaderType = type;

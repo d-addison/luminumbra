@@ -1654,14 +1654,14 @@ bool ValidatePlantMember(std::string_view manifest, const std::string& name, Byt
     Require(kit.glbDigests.at(name) == Sha256(bytes), "GLB digest mismatch " + name);
     std::optional<bool> grows;
     for (const auto& item : kit.parts) {
-        const auto& growth = item.second.plantGrowth;
-        if (!growth) {
+        if (!item.second.plantGrowth) {
             continue;
         }
-        for (const auto& stage : growth->stages) {
+        const auto& growth = *item.second.plantGrowth;
+        for (const auto& stage : growth.stages) {
             if (std::ranges::find(stage.lodGlbs, name) != stage.lodGlbs.end()) {
-                (void)ReadPlant(bytes, name, *growth);
-                grows = growth->grows;
+                (void)ReadPlant(bytes, name, growth);
+                grows = growth.grows;
             }
         }
     }

@@ -69,8 +69,11 @@ struct AtlasImages final : BakedAtlas::Images {
 };
 } // namespace
 
-bool FullscreenDevice::atlas_steps(
-    const AtlasBake& bake, ITexture* albedo, ITexture* normal, ITexture* depth, Steps& steps) {
+bool FullscreenDevice::atlas_steps(const AtlasBake& bake,
+                                   Diligent::ITexture* albedo,
+                                   Diligent::ITexture* normal,
+                                   Diligent::ITexture* depth,
+                                   Steps& steps) {
     // The first step clears the whole atlas and keeps what the others share.
     Step first;
     const auto side = static_cast<std::uint32_t>(bake.grid * bake.tile);

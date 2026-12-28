@@ -372,7 +372,8 @@ void LoadStructures(const KitBrowser& browser,
             Require(Encloses(*model, *piece),
                     "structure part " + id + " does not cover the stone of " + name);
             const auto& prop = kit.manifest.parts.at(id).prop;
-            Require(prop && !prop->materialId.empty(), "missing structure material " + id);
+            if (!prop || prop->materialId.empty())
+                throw std::invalid_argument("missing structure material " + id);
             WorldKitContent::Structure structure{std::move(model), prop->materialId};
             Require(result.structures.emplace(std::pair(type, name), std::move(structure)).second,
                     "another installed kit already supplies " + type + " " + name);

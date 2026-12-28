@@ -41,9 +41,9 @@ struct TraceEvents {
         }
     }
 
-    void apply_storyline_stamps(std::span<const Props::StorylineTraceStamp> stamps,
+    void apply_storyline_stamps(std::span<const Props::StorylineTraceStamp> storyline_stamps,
                                 std::uint64_t tick = 0) {
-        for (const auto& entry : stamps) {
+        for (const auto& entry : storyline_stamps) {
             const glm::vec3 at(static_cast<float>(entry.position[0]) * 0.001f,
                                static_cast<float>(entry.position[1]) * 0.001f,
                                static_cast<float>(entry.position[2]) * 0.001f);

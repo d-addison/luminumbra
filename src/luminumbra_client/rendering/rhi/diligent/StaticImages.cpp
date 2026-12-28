@@ -18,7 +18,7 @@ TEXTURE_ADDRESS_MODE address(std::uint32_t wrap) {
 
 } // namespace
 
-SamplerDesc static_sampler(const StaticSampler& source, float bias) {
+Diligent::SamplerDesc static_sampler(const StaticSampler& source, float bias) {
     const auto linear_if = [](bool linear) {
         return linear ? FILTER_TYPE_LINEAR : FILTER_TYPE_POINT;
     };
@@ -42,8 +42,8 @@ SamplerDesc static_sampler(const StaticSampler& source, float bias) {
     return desc;
 }
 
-RefCntAutoPtr<ITexture>
-static_image(IRenderDevice& device, const StaticTexture& source, unsigned first) {
+Diligent::RefCntAutoPtr<Diligent::ITexture>
+static_image(Diligent::IRenderDevice& device, const StaticTexture& source, unsigned first) {
     const auto& top = source.mips[first];
     Diligent::TextureDesc desc;
     desc.Name = "Static scene image";

@@ -131,8 +131,9 @@ public:
     // Opt in before sealing. Validated changes target the next consecutive tick.
     // ApplyTick returns final results in admission order, including availability refusals.
     bool SealForTicks(std::uint64_t completed_tick = 0);
+    [[nodiscard]] TickResults ApplyTick(std::uint64_t tick);
     [[nodiscard]] TickResults ApplyTick(std::uint64_t tick,
-                                        const std::function<bool(std::uint64_t)>& active = {});
+                                        const std::function<bool(std::uint64_t)>& active);
     std::size_t PendingCount() const;
     std::uint64_t CompletedTick() const;
     // True while a command or availability callback runs.

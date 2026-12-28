@@ -80,6 +80,8 @@ public:
     }
     // Only when settled.
     [[nodiscard]] const luminumbra::ai::ScentField& field() const {
+        if (!m_field)
+            throw std::bad_optional_access();
         return *m_field;
     }
     [[nodiscard]] const AntGround& ground() const {
