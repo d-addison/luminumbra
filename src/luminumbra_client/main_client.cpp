@@ -2729,9 +2729,10 @@ int main(int argc, char* argv[]) {
     if (tour_mode) {
 #if !defined(LUMINUMBRA_PACKAGED_RUNTIME)
         return 2;
-#endif
+#else
         if (!scenario_config.hidden_window || !scenario_config.audio_playback_enabled())
             return 2;
+#endif
     }
     Luminumbra::Client::ListeningTour tour;
     std::unique_ptr<Luminumbra::Client::IAudioManager> audioManager;

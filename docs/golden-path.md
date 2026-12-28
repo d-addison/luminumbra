@@ -1,16 +1,16 @@
 # Golden path
 
 Run `python3 -m tools.golden_path` from the repository root with Python 3.10 or newer.
-The [steps](../tools/golden_path/paths/base.json) apply to every project. Choose
+The base steps (`tools/golden_path/paths/base.json`) apply to every project. Choose
 `hand-item`, `clothing`, `character`, `plant`, `animal`, `landscape`, `model`, `texture`,
 `animation` or `sound`. A variation overrides steps by ID and gives reasons for omissions.
-The [path schema](../tools/golden_path/path.schema.json) describes the source files.
-The [record schema](../tools/golden_path/record.schema.json) describes the journal.
+The path schema (`tools/golden_path/path.schema.json`) describes the source files.
+The record schema (`tools/golden_path/record.schema.json`) describes the journal.
 
 ## Example from reference to acceptance
 
 For a new reed, begin with the existing game data. For an item already in
-[records](../tools/golden_path/records), go directly to `next`.
+`tools/golden_path/records`, go directly to `next`.
 
 ```sh
 python3 -m tools.golden_path start reed plant
@@ -108,7 +108,7 @@ as `--base` makes a weaker survey; review reads the recorded base.
    ```
 
 CI derives required items directly from `data/common/items/items.json` (every item
-outside the frozen [legacy list](../tools/golden_path/legacy.json) needs a complete
+outside the frozen legacy list (`tools/golden_path/legacy.json`) needs a complete
 `hand-item` record bound to the catalogue), checks inline `final` markers,
 `tools/golden_path/final.json` mappings, and new entries added to game catalogues
 since the comparison base. Removing a marker is an error unless the asset is also
@@ -118,7 +118,7 @@ runs trusted base enforcement against the candidate tree.
 
 ## Nodes, tracks and sizes of job (version 2 paths)
 
-Every size of job is a graph of nodes. The [base](../tools/golden_path/paths/base.json) now
+Every size of job is a graph of nodes. The base path (`tools/golden_path/paths/base.json`) now
 also has `size`, `profile`, `contracts`, `sketches`, `blockout`, `surfaces`, `bake`, `rig`,
 `simulate`, `light`, `lod`, `export`, `standin`, `wire`, `playtest` and `save`. An optional node carries a
 condition; a path which leaves one out stores the reason. `python3 -m tools.golden_path status` and `next ITEM` name the nodes which are

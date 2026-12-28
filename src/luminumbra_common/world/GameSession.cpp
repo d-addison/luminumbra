@@ -7031,7 +7031,7 @@ void GameSession::LatchRegionFault(std::uint64_t tick, std::string_view message)
     if (m_regionFault)
         return; // first fault wins
     // Even the fault text may be too large to allocate. Close tick admission first.
-    m_regionFault.emplace();
+    m_regionFault = RegionSchedulerFault{};
     m_regionFault->tick = tick;
     m_simulationClock.reset(tick);
     if (m_foliageStep) {
@@ -8391,8 +8391,7 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
                                              std::uint64_t despawn_after,
                                              std::uint32_t payload,
                                              std::optional<Containers::ItemState> state) {
-    return SpawnGroundObjectWithFlags(
-        type, x_mm, y_mm, z_mm, despawn_after, payload, 0, std::move(state));
+    return SpawnGroundObjectWithFlags(type, x_mm, y_mm, z_mm, despawn_after, payload, 0, state);
 }
 
 std::uint64_t GameSession::SpawnPlacedGroundObject(std::uint32_t type,

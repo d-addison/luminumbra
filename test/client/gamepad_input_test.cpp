@@ -877,7 +877,11 @@ TEST(GamepadTools, EveryPlayActionIsReachedWithTheControllerAlone) {
                 break;
         }
         const auto button = defaults.Get(action);
-        ASSERT_TRUE(button.has_value());
+        if (!button) {
+            ADD_FAILURE() << "missing default gamepad binding";
+            continue;
+        }
+        const auto pad_button = *button;
         Rig rig;
         SelectTool(rig, ToolOf(action));
         PadModeContext context;
@@ -894,7 +898,7 @@ TEST(GamepadTools, EveryPlayActionIsReachedWithTheControllerAlone) {
             Set(rig, *modifier, true);
             rig.Poll();
         }
-        Set(rig, *button, true);
+        Set(rig, pad_button, true);
         const auto down = rig.Poll();
         if (camera) {
             EXPECT_TRUE(Quiet(down));
@@ -909,7 +913,7 @@ TEST(GamepadTools, EveryPlayActionIsReachedWithTheControllerAlone) {
         } else if (action != InputAction::Pack && action != InputAction::NextTool) {
             EXPECT_TRUE(Pressed(down, action));
         }
-        Set(rig, *button, false);
+        Set(rig, pad_button, false);
         const auto release = rig.Poll();
         if (action == InputAction::Pack || action == InputAction::NextTool) {
             EXPECT_TRUE(Pressed(release, action));

@@ -1,7 +1,7 @@
 # Particle system files
 
-Use the [JSON Schema](schemas/particle-system.v1.schema.json) and the
-[texture-free spray example](schemas/particle-system.v1.example.json) to author a presentation
+Use the JSON Schema (`docs/schemas/particle-system.v1.schema.json`) and the
+texture-free spray example (`docs/schemas/particle-system.v1.example.json`) to author a presentation
 effect. The format library and command-line tool have no renderer or game dependency. Loading an
 effect does not simulate particles, change world state, play audio or send network messages.
 

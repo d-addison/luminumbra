@@ -104,6 +104,8 @@ protected:
         EXPECT_TRUE(harness.Shutdown());
     }
 
+    void StartStormForSoak(bool master);
+    void RunReloadSoakCycle(bool master, std::size_t base_nodes);
     void ReloadAndCancelSoak(bool master);
 
     void PullBlocks(int count) {
@@ -536,85 +538,90 @@ TEST_F(HeadlessAudioTest, FailedReloadClosesTheStreamAndCanRecover) {
     EXPECT_NEAR(Amplitude(block, 0, 400), 0.5, 0.0001);
 }
 
-void HeadlessAudioTest::ReloadAndCancelSoak(bool master) {
-    constexpr int cycles = 32;
-    const auto base_nodes = master ? 7u : 6u;
+void HeadlessAudioTest::StartStormForSoak(bool master) {
+    auto& manager = harness.Manager();
+    const auto before = harness.Resources();
+    // No reflecting surfaces here. One strike queues one delayed, filtered voice.
+    const Luminumbra::Systems::StrikeEvent strike{.world_x = 343.0f, .magnitude = 1.0f};
+    ASSERT_TRUE(manager.ScheduleThunder(strike, 0.0f, glm::vec3(0.0f), 0.0));
+    ASSERT_EQ(harness.Resources().voices, before.voices + 1);
+    ASSERT_EQ(harness.Resources().nodes, before.nodes + 2);
+    Audio::SoundHandle wind_handle{};
+    if (master) {
+        auto* mixer = manager.Sounds();
+        ASSERT_NE(mixer, nullptr);
+        const auto wind = mixer->Library().Find("wind");
+        if (!wind)
+            FAIL() << "Missing wind event";
+        wind_handle = mixer->Sustain(1, {.event = *wind});
+        ASSERT_TRUE(wind_handle);
+    }
+    ASSERT_EQ(harness.Pull(block), kFrames);
+    ASSERT_EQ(harness.Resources().voices, before.voices + (master ? 2u : 1u));
+    ASSERT_EQ(harness.Resources().nodes, before.nodes + 2);
+    if (master) {
+        // Spatial wind publishes its scene on the first update and takes a render slot
+        // on the second; require the live handle in Rendered() before reload or shutdown.
+        ASSERT_EQ(harness.Pull(block), kFrames);
+        const auto* mixer = manager.Sounds();
+        ASSERT_NE(mixer, nullptr);
+        ASSERT_TRUE(std::ranges::any_of(
+            mixer->Rendered(), [&](const auto& voice) { return voice.handle == wind_handle; }));
+        ASSERT_EQ(harness.Resources().voices, before.voices + 2u);
+        ASSERT_EQ(harness.Resources().nodes, before.nodes + 2);
+    }
+}
+
+void HeadlessAudioTest::RunReloadSoakCycle(bool master, std::size_t base_nodes) {
     const auto load = [&] {
         return master ? harness.LoadWithMaster(manifest) : harness.Load(manifest);
     };
     auto& manager = harness.Manager();
-    const auto start_storm = [&] {
-        const auto before = harness.Resources();
-        // No reflecting surfaces here. One strike queues one delayed, filtered voice.
-        const Luminumbra::Systems::StrikeEvent strike{.world_x = 343.0f, .magnitude = 1.0f};
-        ASSERT_TRUE(manager.ScheduleThunder(strike, 0.0f, glm::vec3(0.0f), 0.0));
-        ASSERT_EQ(harness.Resources().voices, before.voices + 1);
-        ASSERT_EQ(harness.Resources().nodes, before.nodes + 2);
-        Audio::SoundHandle wind_handle{};
-        if (master) {
-            auto* mixer = manager.Sounds();
-            ASSERT_NE(mixer, nullptr);
-            const auto wind = mixer->Library().Find("wind");
-            if (!wind)
-                FAIL() << "Missing wind event";
-            wind_handle = mixer->Sustain(1, {.event = *wind});
-            ASSERT_TRUE(wind_handle);
-        }
-        ASSERT_EQ(harness.Pull(block), kFrames);
-        ASSERT_EQ(harness.Resources().voices, before.voices + (master ? 2u : 1u));
-        ASSERT_EQ(harness.Resources().nodes, before.nodes + 2);
-        if (master) {
-            // Spatial wind publishes its scene on the first update and takes a render slot
-            // on the second; require the live handle in Rendered() before reload or shutdown.
-            ASSERT_EQ(harness.Pull(block), kFrames);
-            const auto* mixer = manager.Sounds();
-            ASSERT_NE(mixer, nullptr);
-            ASSERT_TRUE(std::ranges::any_of(
-                mixer->Rendered(), [&](const auto& voice) { return voice.handle == wind_handle; }));
-            ASSERT_EQ(harness.Resources().voices, before.voices + 2u);
-            ASSERT_EQ(harness.Resources().nodes, before.nodes + 2);
-        }
-    };
+    ASSERT_TRUE(load());
+    manager.SetEnvironment({});
+    manager.SetGlobalReverb(0.5f, 0.5f, 1.2f);
+    manager.PlayMusic("track");
+    ASSERT_TRUE(manager.PlayOneShot2D("tone", BusId::Ambient));
+    AudioEventHandle handle{};
+    ASSERT_TRUE(manager.PlayEvent("spatial", handle));
+    ASSERT_EQ(harness.Resources().voices, 3u);
+    ASSERT_EQ(harness.Resources().nodes, base_nodes + 4);
+    ASSERT_EQ(harness.Resources().spatial_sources, 1u);
+    ASSERT_NO_FATAL_FAILURE(PullBlocks(2));
+    ASSERT_TRUE(manager.StopEvent(handle));
+    EXPECT_FALSE(manager.StopEvent(handle));
+    EXPECT_EQ(harness.Resources().voices, 2u);
+    EXPECT_EQ(harness.Resources().nodes, base_nodes + 2);
+    ASSERT_NO_FATAL_FAILURE(StartStormForSoak(master));
+
+    // Replace a running graph with a pending room tail and an open music stream.
+    ASSERT_TRUE(load());
+    EXPECT_EQ(harness.Resources().voices, 0u);
+    EXPECT_EQ(harness.Resources().nodes, base_nodes);
+    EXPECT_EQ(harness.Resources().files, 0u);
+    manager.PlayMusic("track");
+    ASSERT_EQ(harness.Resources().files, 1u);
+    ASSERT_EQ(harness.Pull(block), kFrames);
+    if (master) {
+        const auto lookahead = std::span(block).first<2 * Audio::TruePeakLimiter::kLatencyFrames>();
+        EXPECT_TRUE(std::ranges::all_of(lookahead, [](float x) { return x == 0.0f; }));
+    }
+    ASSERT_EQ(harness.Pull(block), kFrames);
+    EXPECT_NEAR(Amplitude(block, 0, 400), 0.5, 0.0001);
+    ASSERT_TRUE(manager.PlayEvent("spatial", handle));
+    ASSERT_TRUE(manager.PlayOneShot2D("tone", BusId::Events));
+    ASSERT_NO_FATAL_FAILURE(StartStormForSoak(master));
+    ASSERT_TRUE(harness.Shutdown());
+    CheckStopped();
+    EXPECT_TRUE(harness.Shutdown());
+}
+
+void HeadlessAudioTest::ReloadAndCancelSoak(bool master) {
+    constexpr int cycles = 32;
+    const auto base_nodes = master ? 7u : 6u;
     for (int cycle = 0; cycle < cycles; ++cycle) {
         SCOPED_TRACE(cycle);
-        ASSERT_TRUE(load());
-        manager.SetEnvironment({});
-        manager.SetGlobalReverb(0.5f, 0.5f, 1.2f);
-        manager.PlayMusic("track");
-        ASSERT_TRUE(manager.PlayOneShot2D("tone", BusId::Ambient));
-        AudioEventHandle handle{};
-        ASSERT_TRUE(manager.PlayEvent("spatial", handle));
-        ASSERT_EQ(harness.Resources().voices, 3u);
-        ASSERT_EQ(harness.Resources().nodes, base_nodes + 4);
-        ASSERT_EQ(harness.Resources().spatial_sources, 1u);
-        ASSERT_NO_FATAL_FAILURE(PullBlocks(2));
-        ASSERT_TRUE(manager.StopEvent(handle));
-        EXPECT_FALSE(manager.StopEvent(handle));
-        EXPECT_EQ(harness.Resources().voices, 2u);
-        EXPECT_EQ(harness.Resources().nodes, base_nodes + 2);
-        ASSERT_NO_FATAL_FAILURE(start_storm());
-
-        // Replace a running graph with a pending room tail and an open music stream.
-        ASSERT_TRUE(load());
-        EXPECT_EQ(harness.Resources().voices, 0u);
-        EXPECT_EQ(harness.Resources().nodes, base_nodes);
-        EXPECT_EQ(harness.Resources().files, 0u);
-        manager.PlayMusic("track");
-        ASSERT_EQ(harness.Resources().files, 1u);
-        ASSERT_EQ(harness.Pull(block), kFrames);
-        if (master) {
-            const auto lookahead =
-                std::span(block).first<2 * Audio::TruePeakLimiter::kLatencyFrames>();
-            EXPECT_TRUE(std::ranges::all_of(lookahead, [](float x) { return x == 0.0f; }));
-        }
-        ASSERT_EQ(harness.Pull(block), kFrames);
-        EXPECT_NEAR(Amplitude(block, 0, 400), 0.5, 0.0001);
-        ASSERT_TRUE(manager.PlayEvent("spatial", handle));
-        ASSERT_TRUE(manager.PlayOneShot2D("tone", BusId::Events));
-        ASSERT_NO_FATAL_FAILURE(start_storm());
-        ASSERT_TRUE(harness.Shutdown());
-        CheckStopped();
-        EXPECT_TRUE(harness.Shutdown());
+        ASSERT_NO_FATAL_FAILURE(RunReloadSoakCycle(master, base_nodes));
     }
 }
 

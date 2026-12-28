@@ -506,7 +506,7 @@ TEST_F(CharacterActions, ReadersSeeCompleteGenerationsAndFailedReloadLeavesOldFi
     std::atomic<bool> valid{true};
     std::atomic<unsigned> pictures{0};
     std::atomic<bool> sawReplacement{false};
-    std::jthread reader([&](std::stop_token stop) {
+    std::jthread reader([&](const std::stop_token& stop) {
         Player player;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline) {
@@ -666,8 +666,11 @@ TEST_F(CharacterActions, NamedSimultaneousContactsAndTranslatingParts) {
     EXPECT_EQ(frame.events[1].marker.name, "haft");
     EXPECT_FLOAT_EQ(frame.pivotDegrees[0], 10);
     EXPECT_FLOAT_EQ(frame.pivotMetres[3], 0.01f);
-    ASSERT_TRUE(frame.clip->tip.has_value());
-    EXPECT_EQ(frame.clip->tip->pivot, 3);
+    const auto& tip = frame.clip->tip;
+    if (!tip) {
+        FAIL() << "Expected a tip on the button pivot";
+    }
+    EXPECT_EQ(tip->pivot, 3);
     player.input.stop = App::ActionStop::Cancel;
     player.Step(*loaded, 0.51f, 0);
     EXPECT_FLOAT_EQ(frame.pivotMetres[3], 0.01f);

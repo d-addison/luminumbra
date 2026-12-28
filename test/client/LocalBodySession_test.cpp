@@ -1954,6 +1954,65 @@ TEST(PlayerStandInsTest, ResidentsUseSeparateSkinsAndWalkBetweenCommittedPoses) 
     EXPECT_TRUE(scene.view<SkinnedMeshComponent>().empty());
 }
 
+namespace {
+void VerifyWornGearMeshBudget(const Luminumbra::Rendering::StaticDrawSnapshot& drawn) {
+    ASSERT_EQ(drawn.draws.size(), 1u + client::App::GearDraws::kMaxDraws);
+    EXPECT_EQ(drawn.draws.front().key.instance_id, "ground_2");
+    std::size_t triangles = 0;
+    for (std::size_t i = 1; i < drawn.draws.size(); ++i) {
+        const auto& draw = drawn.draws[i];
+        EXPECT_EQ(draw.key.instance_id, "worn_2");
+        ASSERT_TRUE(draw.mesh);
+        triangles += draw.mesh->indices.size() / 3;
+        EXPECT_GT(glm::determinant(glm::make_mat3(draw.normal.data())), 0.0);
+        EXPECT_NO_THROW(Luminumbra::Rendering::Rhi::StaticScenes::validate_mesh(*draw.mesh));
+        EXPECT_NO_THROW(Luminumbra::Rendering::Rhi::StaticScenes::validate_draw(draw));
+        EXPECT_FALSE(draw.shadow_only);
+        EXPECT_TRUE(draw.cast_shadow);
+    }
+    EXPECT_GT(triangles, 0u);
+    EXPECT_LE(triangles, client::App::GearDraws::kMaxTriangles);
+}
+
+void VerifyWornGearClearanceAndCasters(Camera& camera,
+                                       const Luminumbra::Rendering::StaticDrawSnapshot& drawn,
+                                       const client::App::HeldDraws::Draws& resting,
+                                       const auto& show) {
+    camera.Position = glm::vec3(glm::make_vec3(drawn.draws[1].model.data() + 12));
+    const auto close = show();
+    ASSERT_TRUE(close);
+    EXPECT_TRUE(std::ranges::none_of(close->draws, [](const auto& draw) {
+        return !draw.shadow_only && draw.key.node_id == "pouch";
+    })) << "pouch hides from the near eye";
+    const auto closePouch = std::ranges::find_if(
+        close->draws, [](const auto& draw) { return draw.key.node_id == "pouch"; });
+    ASSERT_NE(closePouch, close->draws.end());
+    EXPECT_TRUE(closePouch->shadow_only);
+    EXPECT_TRUE(closePouch->cast_shadow) << "near-eye clearance keeps the cast shadow";
+    camera.Position = glm::vec3(glm::make_vec3(drawn.draws[3].model.data() + 12));
+    const auto beside = show();
+    ASSERT_TRUE(beside);
+    EXPECT_EQ(beside, close) << "camera clearance flips shadow_only without rebuilding the list";
+    const auto visibleCount = static_cast<std::size_t>(
+        std::ranges::count_if(beside->draws, [](const auto& draw) { return !draw.shadow_only; }));
+    ASSERT_EQ(visibleCount, 2u) << "the log and its straps leave the eye view together";
+    const auto besidePouch = std::ranges::find_if(beside->draws, [](const auto& draw) {
+        return !draw.shadow_only && draw.key.node_id == "pouch";
+    });
+    ASSERT_NE(besidePouch, beside->draws.end());
+    const auto casters =
+        Luminumbra::Rendering::SelectStaticCasters(*beside, camera.Position, {40.0f, 32, 32});
+    std::size_t casterInstances = 0;
+    for (const auto& group : casters)
+        casterInstances += group.models.size();
+    EXPECT_EQ(casterInstances, beside->draws.size()) << "all worn parts still cast shadows";
+    camera.Position = {2.0f + static_cast<float>(client::App::GearDraws::kRange), 0.0f, 0.0f};
+    EXPECT_NE(show(), resting);
+    camera.Position.x += 0.01f;
+    EXPECT_EQ(show(), resting);
+}
+} // namespace
+
 TEST(WornGearTest, AFullStandInPackIsBoundedAndLeavesTheGroundAlone) {
     using client::App::GearDraws;
     constexpr body::BodyKey other{body::BodyKind::Avatar, 2, 1};
@@ -1996,22 +2055,7 @@ TEST(WornGearTest, AFullStandInPackIsBoundedAndLeavesTheGroundAlone) {
     ASSERT_TRUE(packs.Set(other.id, full));
     const auto drawn = show();
     ASSERT_TRUE(drawn);
-    ASSERT_EQ(drawn->draws.size(), 1u + GearDraws::kMaxDraws);
-    EXPECT_EQ(drawn->draws.front().key.instance_id, "ground_2");
-    std::size_t triangles = 0;
-    for (std::size_t i = 1; i < drawn->draws.size(); ++i) {
-        const auto& draw = drawn->draws[i];
-        EXPECT_EQ(draw.key.instance_id, "worn_2");
-        ASSERT_TRUE(draw.mesh);
-        triangles += draw.mesh->indices.size() / 3;
-        EXPECT_GT(glm::determinant(glm::make_mat3(draw.normal.data())), 0.0);
-        EXPECT_NO_THROW(Luminumbra::Rendering::Rhi::StaticScenes::validate_mesh(*draw.mesh));
-        EXPECT_NO_THROW(Luminumbra::Rendering::Rhi::StaticScenes::validate_draw(draw));
-        EXPECT_FALSE(draw.shadow_only);
-        EXPECT_TRUE(draw.cast_shadow);
-    }
-    EXPECT_GT(triangles, 0u);
-    EXPECT_LE(triangles, GearDraws::kMaxTriangles);
+    ASSERT_NO_FATAL_FAILURE(VerifyWornGearMeshBudget(*drawn));
     EXPECT_EQ(show(), drawn);
     EXPECT_EQ(ground.Snapshot(&lying), resting);
     EXPECT_EQ(packs.Of(other.id), full);
@@ -2046,38 +2090,7 @@ TEST(WornGearTest, AFullStandInPackIsBoundedAndLeavesTheGroundAlone) {
     EXPECT_EQ(both->draws.back().key.node_id, "pouch");
     second.slots[0] = {};
     ASSERT_TRUE(packs.Set(neighbour.id, second));
-    camera.Position = glm::vec3(glm::make_vec3(drawn->draws[1].model.data() + 12));
-    const auto close = show();
-    ASSERT_TRUE(close);
-    EXPECT_TRUE(std::ranges::none_of(close->draws, [](const auto& draw) {
-        return !draw.shadow_only && draw.key.node_id == "pouch";
-    })) << "pouch hides from the near eye";
-    const auto closePouch = std::ranges::find_if(
-        close->draws, [](const auto& draw) { return draw.key.node_id == "pouch"; });
-    ASSERT_NE(closePouch, close->draws.end());
-    EXPECT_TRUE(closePouch->shadow_only);
-    EXPECT_TRUE(closePouch->cast_shadow) << "near-eye clearance keeps the cast shadow";
-    camera.Position = glm::vec3(glm::make_vec3(drawn->draws[3].model.data() + 12));
-    const auto beside = show();
-    ASSERT_TRUE(beside);
-    EXPECT_EQ(beside, close) << "camera clearance flips shadow_only without rebuilding the list";
-    const auto visibleCount = static_cast<std::size_t>(
-        std::ranges::count_if(beside->draws, [](const auto& draw) { return !draw.shadow_only; }));
-    ASSERT_EQ(visibleCount, 2u) << "the log and its straps leave the eye view together";
-    const auto besidePouch = std::ranges::find_if(beside->draws, [](const auto& draw) {
-        return !draw.shadow_only && draw.key.node_id == "pouch";
-    });
-    ASSERT_NE(besidePouch, beside->draws.end());
-    const auto casters =
-        Luminumbra::Rendering::SelectStaticCasters(*beside, camera.Position, {40.0f, 32, 32});
-    std::size_t casterInstances = 0;
-    for (const auto& group : casters)
-        casterInstances += group.models.size();
-    EXPECT_EQ(casterInstances, beside->draws.size()) << "all worn parts still cast shadows";
-    camera.Position = {2.0f + static_cast<float>(GearDraws::kRange), 0.0f, 0.0f};
-    EXPECT_NE(show(), resting);
-    camera.Position.x += 0.01f;
-    EXPECT_EQ(show(), resting);
+    ASSERT_NO_FATAL_FAILURE(VerifyWornGearClearanceAndCasters(camera, *drawn, resting, show));
     camera.Position = glm::vec3(0.0f);
     EXPECT_NE(show(), resting);
     ASSERT_TRUE(roster.Remove(other));

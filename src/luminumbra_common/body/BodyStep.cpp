@@ -281,52 +281,104 @@ PathBox SweptBoxOf(const SweepBody& body, std::int64_t margin_mm) {
     return box;
 }
 
-// One attempt of the step. Module faults that need the modules put back and the
-// step run again are appended to `late` and the attempt ends there; the caller
-// puts the modules back and runs it again with those bodies in `forced`. With
-// `may_restart` false they refuse the step instead.
-static BodyStepResult RunStep(BodyRegistry& registry,
-                              std::uint64_t tick,
-                              const StepHooks& hooks,
-                              std::span<const Forced> forced,
-                              std::vector<Forced>& late,
-                              bool may_restart,
-                              bool may_retry_contacts) {
-    BodyStepResult result;
-    result.tick = tick;
-    if (registry.empty()) {
-        return result;
-    }
+namespace {
 
-    const auto visit = [&](StepStage stage, const BodyKey& key) {
-        result.visits.push_back({stage, key});
-    };
-    const auto refuse = [&](RefusalReason reason, SweepFault fault, const BodyKey& key) {
-        result.status = StepStatus::Refused;
-        result.reason = reason;
-        result.fault = fault;
-        result.faulted = key;
-        result.published.clear();
-        for (BodyOutcome& outcome : result.outcomes) {
-            if (outcome.disposition == BodyDisposition::Published) {
-                outcome.disposition = BodyDisposition::Refused;
-            }
-        }
-        return result;
-    };
+// Scratch for one attempt. Each phase works on the same bodies in key order.
+// A false return stops the attempt, either with a refusal in result or with
+// the complete list of faults for this phase in late.
+struct StepAttempt {
+    BodyStepResult& result;
+    std::vector<BodyEntry>& entries;
+    const StepHooks& hooks;
+    std::vector<Forced>& late;
+    bool may_restart;
 
-    const std::vector<std::size_t> order = registry.SortedIndices();
-    std::vector<BodyEntry>& entries = registry.entries();
-    std::vector<Work> work;
-    result.outcomes.reserve(order.size());
-
-    // ---- Read --------------------------------------------------------------
+    std::vector<Work> work{};
     const LegalityFn wait = [](const LegalityQuery&) {
         return LegalityVerdict::Wait();
     };
     const LegalityFn default_start = [](const LegalityQuery&) {
         return LegalityVerdict::Start();
     };
+
+    std::vector<SweepBody> bodies{};
+    // frozen[i] != 0: body i's path is fixed. Pairs of two fixed bodies are not
+    // resolved, and a fixed body is never re-integrated.
+    std::vector<std::uint8_t> frozen{};
+    bool any_isolated = false;
+    std::vector<PairContact> contacts{};
+    bool recheck = false;
+
+    void Visit(StepStage stage, const BodyKey& key) {
+        result.visits.push_back({stage, key});
+    }
+    bool Refuse(RefusalReason reason, SweepFault fault, const BodyKey& key);
+    bool Restart(const Work& item, Forcing how, SweepFault fault, RefusalReason cause);
+
+    void Read(const std::vector<std::size_t>& order, std::span<const Forced> forced);
+    bool Decide();
+    void Propose();
+    void SweepWorld();
+    bool ResolvePairs();
+    bool ApplyPosture();
+    bool SamplePoses();
+    bool RunContacts(bool may_retry_contacts);
+    bool Settle();
+    void RecordOutcomes();
+    void StageImpulses();
+    void Publish();
+
+    SweepFault Integrate(Work& item, BodyState& state) const;
+    void Isolate(Work& item,
+                 SweepFault fault,
+                 Isolation how,
+                 RefusalReason cause = RefusalReason::Sweep);
+    void Stop(Work& item, SweepFault fault);
+    void Refresh(std::size_t i);
+    bool Proven(std::size_t i) const;
+    bool Verify();
+    bool HoldFaultedPairs(const PairResolution& pairs, SweepFault fault);
+    std::uint64_t PoseOf(const Work& item, const BodyState& state, PoseBoundary boundary) const;
+    Work& Participant(const BodyKey& key);
+};
+
+bool StepAttempt::Refuse(RefusalReason reason, SweepFault fault, const BodyKey& key) {
+    result.status = StepStatus::Refused;
+    result.reason = reason;
+    result.fault = fault;
+    result.faulted = key;
+    result.published.clear();
+    for (BodyOutcome& outcome : result.outcomes) {
+        if (outcome.disposition == BodyDisposition::Published) {
+            outcome.disposition = BodyDisposition::Refused;
+        }
+    }
+    return false;
+}
+
+// A fault that needs the step run again. False: refuse instead (no
+// checkpoint, the restarts ran out, or the body could not be held).
+bool StepAttempt::Restart(const Work& item, Forcing how, SweepFault fault, RefusalReason cause) {
+    if (!may_restart)
+        return false;
+    if (how == Forcing::Hold) {
+        auto held_resolved = entries[item.index].ledger.Resolve(wait);
+        if (hooks.defer_hands && !hooks.defer_hands(item.begin, held_resolved))
+            return false;
+        const BodyState held = HeldStateOf(item.begin, held_resolved.next);
+        std::vector<std::uint8_t> bytes;
+        if (!EncodeState(held, bytes).ok() || (hooks.settle && !hooks.settle(item.key, held)))
+            return false;
+    }
+    if (item.cause != RefusalReason::None)
+        late.push_back({item.key, how, item.fault, item.cause});
+    else
+        late.push_back({item.key, how, fault, cause});
+    return true;
+}
+
+void StepAttempt::Read(const std::vector<std::size_t>& order, std::span<const Forced> forced) {
+    const auto tick = result.tick;
     for (const std::size_t index : order) {
         BodyEntry& entry = entries[index];
         const BodyKey key = entry.ledger.state().key;
@@ -386,39 +438,17 @@ static BodyStepResult RunStep(BodyRegistry& registry,
         for (std::size_t axis = 0; axis < 3; ++axis) {
             item.impulse[axis] = static_cast<std::int32_t>(sum[axis]);
         }
-        visit(StepStage::Read, key);
+        Visit(StepStage::Read, key);
     }
-    if (work.empty()) {
-        return result;
-    }
-    // A fault that needs the step run again. False: refuse instead (no
-    // checkpoint, the restarts ran out, or the body could not be held).
-    const auto restart = [&](const Work& item, Forcing how, SweepFault fault, RefusalReason cause) {
-        if (!may_restart)
-            return false;
-        if (how == Forcing::Hold) {
-            auto held_resolved = entries[item.index].ledger.Resolve(wait);
-            if (hooks.defer_hands && !hooks.defer_hands(item.begin, held_resolved))
-                return false;
-            const BodyState held = HeldStateOf(item.begin, held_resolved.next);
-            std::vector<std::uint8_t> bytes;
-            if (!EncodeState(held, bytes).ok() || (hooks.settle && !hooks.settle(item.key, held)))
-                return false;
-        }
-        if (item.cause != RefusalReason::None)
-            late.push_back({item.key, how, item.fault, item.cause});
-        else
-            late.push_back({item.key, how, fault, cause});
-        return true;
-    };
+}
 
-    // ---- Decide ------------------------------------------------------------
+bool StepAttempt::Decide() {
     for (Work& item : work) {
         if ((item.forced_hold || item.forced_no_attachments) && hooks.defer_hands &&
             !hooks.defer_hands(item.begin, item.resolved))
-            return refuse(RefusalReason::Encode, SweepFault::None, item.key);
+            return Refuse(RefusalReason::Encode, SweepFault::None, item.key);
         const DecideInput input{item.key, item.begin, item.resolved, item.forced_no_attachments};
-        visit(StepStage::Decide, item.key);
+        Visit(StepStage::Decide, item.key);
         item.proposed = item.resolved.next;
         if (item.forced_hold) {
             // No decision: no turn, no motion, no cost; keep nominal mass for
@@ -432,117 +462,116 @@ static BodyStepResult RunStep(BodyRegistry& registry,
         } else if (hooks.decide_modules) {
             const auto fault = hooks.decide_modules(input, item.proposed, item.decision);
             if (fault != SweepFault::None &&
-                !restart(item, Forcing::Hold, fault, RefusalReason::Sweep))
-                return refuse(RefusalReason::Sweep, fault, item.key);
+                !Restart(item, Forcing::Hold, fault, RefusalReason::Sweep))
+                return Refuse(RefusalReason::Sweep, fault, item.key);
         } else {
             item.decision = hooks.decide ? hooks.decide(input) : DefaultDecision(input);
         }
     }
-    if (!late.empty())
-        return result; // every body's decide fault is found before the step starts over
+    return late.empty(); // every body's decide fault is found before the step starts over
+}
 
-    // ---- Propose -----------------------------------------------------------
+void StepAttempt::Propose() {
     for (Work& item : work) {
         item.proposed.pitch = item.decision.pitch;
         for (std::size_t axis = 0; axis < 3; ++axis) {
             item.proposed.velocity_mm_s[axis] = SaturateI32(
                 static_cast<std::int64_t>(item.decision.velocity_mm_s[axis]) + item.impulse[axis]);
         }
-        visit(StepStage::Propose, item.key);
+        Visit(StepStage::Propose, item.key);
     }
+}
 
-    // ---- Sweep -------------------------------------------------------------
-    // Freeze the world-constrained proposals of the whole group before
-    // resolving any pair. This includes gravity, remainders, support carry
-    // and walls that shorten a neighbour's available travel.
-    const auto integrate = [&](Work& item, BodyState& state) {
-        const BodyEntry& entry = entries[item.index];
-        MotionRequest request;
-        request.delta_yaw = item.decision.delta_yaw;
-        if (item.decision.has_wish &&
-            item.decision.velocity_mm_s[0] == item.decision.wish_basis_mm_s[0] &&
-            item.decision.velocity_mm_s[2] == item.decision.wish_basis_mm_s[1]) {
-            // Knocks are not the controller's wish: they stay free to slide.
-            request.limit_slide = true;
-            for (std::size_t i = 0; i < 2; ++i)
-                request.wish_mm_s[i] = SaturateI32(
-                    static_cast<std::int64_t>(item.decision.wish_mm_s[i]) + item.impulse[2 * i]);
-        }
-        MotionResult motion;
-        auto profile = entry.profile;
-        if (item.decision.suspend_gravity)
-            profile.gravity_per_tick_mm_s = 0;
-        const auto fault = IntegrateAndConstrain(
-            state, item.travel(entry), request, *item.candidates, profile, item.budget, motion);
-        item.contacts = std::move(motion.contacts);
-        return fault;
-    };
-    const auto path = [](const Work& item, SweepBody& body) {
-        for (std::size_t axis = 0; axis < 3; ++axis) {
-            const auto d = item.trial.position_mm[axis] - item.begin.position_mm[axis];
-            if (d < kInt32Min || d > kInt32Max)
-                return false;
-            body.delta_mm[axis] = static_cast<std::int32_t>(d);
-        }
-        body.delta_yaw = YawDifference(item.begin.yaw, item.trial.yaw);
-        return true;
-    };
-    std::vector<SweepBody> bodies;
-    if (work.size() > 1)
+SweepFault StepAttempt::Integrate(Work& item, BodyState& state) const {
+    const BodyEntry& entry = entries[item.index];
+    MotionRequest request;
+    request.delta_yaw = item.decision.delta_yaw;
+    if (item.decision.has_wish &&
+        item.decision.velocity_mm_s[0] == item.decision.wish_basis_mm_s[0] &&
+        item.decision.velocity_mm_s[2] == item.decision.wish_basis_mm_s[1]) {
+        // Knocks are not the controller's wish: they stay free to slide.
+        request.limit_slide = true;
+        for (std::size_t i = 0; i < 2; ++i)
+            request.wish_mm_s[i] = SaturateI32(
+                static_cast<std::int64_t>(item.decision.wish_mm_s[i]) + item.impulse[2 * i]);
+    }
+    MotionResult motion;
+    auto profile = entry.profile;
+    if (item.decision.suspend_gravity)
+        profile.gravity_per_tick_mm_s = 0;
+    const auto fault = IntegrateAndConstrain(
+        state, item.travel(entry), request, *item.candidates, profile, item.budget, motion);
+    item.contacts = std::move(motion.contacts);
+    return fault;
+}
+
+bool UpdatePath(const Work& item, SweepBody& body) {
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const auto d = item.trial.position_mm[axis] - item.begin.position_mm[axis];
+        if (d < kInt32Min || d > kInt32Max)
+            return false;
+        body.delta_mm[axis] = static_cast<std::int32_t>(d);
+    }
+    body.delta_yaw = YawDifference(item.begin.yaw, item.trial.yaw);
+    return true;
+}
+
+// A fault that belongs to one body ends only that body's tick. The body
+// keeps the pose it stopped at (Stopped), or goes back to its start pose
+// with no velocity (Held). The caller proves the pose before anything is
+// published; see `Verify`.
+void StepAttempt::Isolate(Work& item, SweepFault fault, Isolation how, RefusalReason cause) {
+    item.RecordFault(fault, cause);
+    item.pinned = true;
+    any_isolated = true;
+    if (how == Isolation::Stopped) {
+        item.isolation = Isolation::Stopped;
+        return;
+    }
+    item.isolation = how;
+    item.trial = item.proposed;
+    item.trial.position_mm = item.begin.position_mm;
+    item.trial.yaw = item.begin.yaw;
+    item.trial.velocity_mm_s = {};
+    item.trial.position_residual = item.begin.position_residual;
+    item.trial.support = item.begin.support;
+    item.contacts.clear();
+}
+
+// After a fault in the integration. A body that did not move, or whose
+// fault says nothing was swept, is held.
+void StepAttempt::Stop(Work& item, SweepFault fault) {
+    const bool swept =
+        item.trial.position_mm != item.begin.position_mm || item.trial.yaw != item.begin.yaw;
+    const bool arithmetic =
+        fault == SweepFault::ArithmeticOverflow || fault == SweepFault::OutOfRange;
+    Isolate(item, fault, swept && !arithmetic ? Isolation::Stopped : Isolation::Held);
+}
+
+// Publishes the body's (possibly shortened) path to its neighbours.
+void StepAttempt::Refresh(std::size_t i) {
+    if (!frozen.empty())
+        frozen[i] = work[i].pinned ? 1 : 0;
+    if (bodies.empty())
+        return;
+    if (!UpdatePath(work[i], bodies[i])) {
+        Isolate(work[i], SweepFault::ArithmeticOverflow, Isolation::Held);
+        frozen[i] = 1;
+        (void)UpdatePath(work[i], bodies[i]); // the start pose: a zero path
+    }
+}
+
+// Freeze the world-constrained proposals of the whole group before
+// resolving any pair. This includes gravity, remainders, support carry
+// and walls that shorten a neighbour's available travel.
+void StepAttempt::SweepWorld() {
+    if (work.size() > 1) {
         bodies.reserve(work.size());
-    // frozen[i] != 0: body i's path is fixed. Pairs of two fixed bodies are not
-    // resolved, and a fixed body is never re-integrated.
-    std::vector<std::uint8_t> frozen(work.size() > 1 ? work.size() : 0, 0);
-    bool any_isolated = false;
-
-    // A fault that belongs to one body ends only that body's tick. The body
-    // keeps the pose it stopped at (Stopped), or goes back to its start pose
-    // with no velocity (Held). The caller proves the pose before anything is
-    // published; see `verify`.
-    const auto isolate = [&](Work& item,
-                             SweepFault fault,
-                             Isolation how,
-                             RefusalReason cause = RefusalReason::Sweep) {
-        item.RecordFault(fault, cause);
-        item.pinned = true;
-        any_isolated = true;
-        if (how == Isolation::Stopped) {
-            item.isolation = Isolation::Stopped;
-            return;
-        }
-        item.isolation = how;
-        item.trial = item.proposed;
-        item.trial.position_mm = item.begin.position_mm;
-        item.trial.yaw = item.begin.yaw;
-        item.trial.velocity_mm_s = {};
-        item.trial.position_residual = item.begin.position_residual;
-        item.trial.support = item.begin.support;
-        item.contacts.clear();
-    };
-    // After a fault in the integration. A body that did not move, or whose
-    // fault says nothing was swept, is held.
-    const auto stop = [&](Work& item, SweepFault fault) {
-        const bool swept =
-            item.trial.position_mm != item.begin.position_mm || item.trial.yaw != item.begin.yaw;
-        const bool arithmetic =
-            fault == SweepFault::ArithmeticOverflow || fault == SweepFault::OutOfRange;
-        isolate(item, fault, swept && !arithmetic ? Isolation::Stopped : Isolation::Held);
-    };
-    // Publishes the body's (possibly shortened) path to its neighbours.
-    const auto refresh = [&](std::size_t i) {
-        if (!frozen.empty())
-            frozen[i] = work[i].pinned ? 1 : 0;
-        if (bodies.empty())
-            return;
-        if (!path(work[i], bodies[i])) {
-            isolate(work[i], SweepFault::ArithmeticOverflow, Isolation::Held);
-            frozen[i] = 1;
-            (void)path(work[i], bodies[i]); // the start pose: a zero path
-        }
-    };
+        frozen.resize(work.size(), 0);
+    }
     for (std::size_t i = 0; i < work.size(); ++i) {
         Work& item = work[i];
-        visit(StepStage::Sweep, item.key);
+        Visit(StepStage::Sweep, item.key);
         item.candidates = std::make_unique<CandidateSet>();
         item.trial = item.proposed;
         bool usable = true;
@@ -551,7 +580,7 @@ static BodyStepResult RunStep(BodyRegistry& registry,
                 hooks.candidates(item.key, item.proposed, *item.candidates, item.budget);
             if (fault != SweepFault::None) {
                 // No proof is possible without the candidates: hold, mark.
-                isolate(item, fault, Isolation::Unproven);
+                Isolate(item, fault, Isolation::Unproven);
                 usable = false;
             }
         }
@@ -559,9 +588,9 @@ static BodyStepResult RunStep(BodyRegistry& registry,
             FinalizeCandidates(*item.candidates);
             if (item.forced_hold) {
                 // A module fault of an earlier attempt: it does not move.
-                isolate(item, item.fault, Isolation::Held);
-            } else if (const auto fault = integrate(item, item.trial); fault != SweepFault::None) {
-                stop(item, fault);
+                Isolate(item, item.fault, Isolation::Held);
+            } else if (const auto fault = Integrate(item, item.trial); fault != SweepFault::None) {
+                Stop(item, fault);
             }
         }
         if (work.size() == 1)
@@ -574,151 +603,158 @@ static BodyStepResult RunStep(BodyRegistry& registry,
         if (body.shapes.count > kSweepShapeBudget)
             body.shapes = {};
         body.start = {item.begin.position_mm, item.begin.yaw};
-        refresh(i);
+        Refresh(i);
     }
-    // Freeze both directions before advancing either body. A constrained
-    // path can create a new impact behind a stopped neighbour. Update just
-    // those candidates, keeping earlier blockers and the original proposals.
-    const auto add = [&](Work& item, const SweepBody& peer) {
-        item.has_peer = true;
-        bool found = false;
-        auto& set = *item.candidates;
-        for (auto& c : std::span(set.items).first(set.count)) {
-            if (c.kind == CandidateKind::BodyShape && c.target.body == peer.key) {
-                c.delta_mm = peer.delta_mm;
-                c.delta_yaw = peer.delta_yaw;
-                found = true;
-            }
+}
+
+// Freeze both directions before advancing either body. A constrained
+// path can create a new impact behind a stopped neighbour. Update just
+// those candidates, keeping earlier blockers and the original proposals.
+SweepFault AddPeer(Work& item, const SweepBody& peer) {
+    item.has_peer = true;
+    bool found = false;
+    auto& set = *item.candidates;
+    for (auto& c : std::span(set.items).first(set.count)) {
+        if (c.kind == CandidateKind::BodyShape && c.target.body == peer.key) {
+            c.delta_mm = peer.delta_mm;
+            c.delta_yaw = peer.delta_yaw;
+            found = true;
         }
-        if (found)
-            return SweepFault::None;
-        return BodyCandidates(peer.key,
-                              peer.shapes,
-                              peer.start.position_mm,
-                              peer.start.yaw,
-                              peer.delta_mm,
-                              peer.delta_yaw,
-                              set,
-                              item.budget);
-    };
-    // The end pose of an isolated body is free against the world and against
-    // every neighbour at the end of ITS path. A pose certified at the last
-    // window inside the tick says nothing about the end of the tick, so this
-    // asks the narrow phase for the distance at the end.
-    const auto proven = [&](std::size_t i) {
-        const Work& item = work[i];
-        if (item.candidates->fault != SweepFault::None)
+    }
+    if (found)
+        return SweepFault::None;
+    return BodyCandidates(peer.key,
+                          peer.shapes,
+                          peer.start.position_mm,
+                          peer.start.yaw,
+                          peer.delta_mm,
+                          peer.delta_yaw,
+                          set,
+                          item.budget);
+}
+
+// The end pose of an isolated body is free against the world and against
+// every neighbour at the end of ITS path. A pose certified at the last
+// window inside the tick says nothing about the end of the tick, so this
+// asks the narrow phase for the distance at the end.
+bool StepAttempt::Proven(std::size_t i) const {
+    const Work& item = work[i];
+    if (item.candidates->fault != SweepFault::None)
+        return false;
+    auto proof = std::make_unique<CandidateSet>();
+    for (const SweepCandidate& c : item.candidates->view()) {
+        const bool peer =
+            c.kind == CandidateKind::BodyShape &&
+            std::ranges::any_of(bodies, [&](const SweepBody& b) { return b.key == c.target.body; });
+        if (!peer)
+            proof->items[proof->count++] = c;
+    }
+    WorkBudget scratch;
+    for (std::size_t j = 0; j < bodies.size(); ++j) {
+        if (j == i)
+            continue;
+        const SweepBody& peer = bodies[j];
+        if (BodyCandidates(peer.key,
+                           peer.shapes,
+                           peer.start.position_mm,
+                           peer.start.yaw,
+                           peer.delta_mm,
+                           peer.delta_yaw,
+                           *proof,
+                           scratch) != SweepFault::None)
             return false;
-        auto proof = std::make_unique<CandidateSet>();
-        for (const SweepCandidate& c : item.candidates->view()) {
-            const bool peer = c.kind == CandidateKind::BodyShape &&
-                              std::ranges::any_of(bodies, [&](const SweepBody& b) {
-                                  return b.key == c.target.body;
-                              });
-            if (!peer)
-                proof->items[proof->count++] = c;
-        }
-        WorkBudget scratch;
-        for (std::size_t j = 0; j < bodies.size(); ++j) {
-            if (j == i)
+    }
+    FinalizeCandidates(*proof);
+    SweepFault fault = SweepFault::None;
+    const std::int64_t gap = Separation(item.travel(entries[item.index]),
+                                        {item.trial.position_mm, item.trial.yaw},
+                                        proof->view(),
+                                        kToiOne,
+                                        fault);
+    return fault == SweepFault::None && gap >= -kDistanceSlackMm;
+}
+
+// Proves every isolated body's end pose. A body whose swept pose cannot be
+// proven falls back to its start pose, and then to a marked, unproven start
+// pose. Falling back shortens a path, so it repeats until nothing changes:
+// each body changes at most twice. Returns true when a path changed.
+bool StepAttempt::Verify() {
+    bool any_changed = false;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (std::size_t i = 0; i < work.size(); ++i) {
+            Work& item = work[i];
+            if (!item.pinned || item.isolation == Isolation::Unproven ||
+                item.isolation == Isolation::Rolled)
                 continue;
-            const SweepBody& peer = bodies[j];
-            if (BodyCandidates(peer.key,
-                               peer.shapes,
-                               peer.start.position_mm,
-                               peer.start.yaw,
-                               peer.delta_mm,
-                               peer.delta_yaw,
-                               *proof,
-                               scratch) != SweepFault::None)
-                return false;
-        }
-        FinalizeCandidates(*proof);
-        SweepFault fault = SweepFault::None;
-        const std::int64_t gap = Separation(item.travel(entries[item.index]),
-                                            {item.trial.position_mm, item.trial.yaw},
-                                            proof->view(),
-                                            kToiOne,
-                                            fault);
-        return fault == SweepFault::None && gap >= -kDistanceSlackMm;
-    };
-    // Proves every isolated body's end pose. A body whose swept pose cannot be
-    // proven falls back to its start pose, and then to a marked, unproven start
-    // pose. Falling back shortens a path, so it repeats until nothing changes:
-    // each body changes at most twice. Returns true when a path changed.
-    const auto verify = [&] {
-        bool any_changed = false;
-        for (bool changed = true; changed;) {
-            changed = false;
-            for (std::size_t i = 0; i < work.size(); ++i) {
-                Work& item = work[i];
-                if (!item.pinned || item.isolation == Isolation::Unproven ||
-                    item.isolation == Isolation::Rolled)
+            if (Proven(i))
+                continue;
+            if (item.isolation == Isolation::Stopped) {
+                Isolate(item, item.fault, Isolation::Held);
+                Refresh(i);
+                changed = any_changed = true;
+                if (Proven(i))
                     continue;
-                if (proven(i))
-                    continue;
-                if (item.isolation == Isolation::Stopped) {
-                    isolate(item, item.fault, Isolation::Held);
-                    refresh(i);
-                    changed = any_changed = true;
-                    if (proven(i))
-                        continue;
-                }
-                item.isolation = Isolation::Unproven;
             }
+            item.isolation = Isolation::Unproven;
         }
-        return any_changed;
-    };
+    }
+    return any_changed;
+}
+
+// The fault names the bodies it belongs to. Holding them fixes
+// their paths, so the next resolution cannot fault on them.
+bool StepAttempt::HoldFaultedPairs(const PairResolution& pairs, SweepFault fault) {
+    bool pinned_now = false;
+    for (const std::size_t i : pairs.faulted) {
+        if (work[i].pinned)
+            continue;
+        Isolate(work[i], fault, Isolation::Held, RefusalReason::Pairs);
+        Refresh(i);
+        pinned_now = true;
+    }
+    if (!pinned_now) {
+        // Every body it names is fixed already, so the fault is in
+        // a pair that cannot be resolved against it. Hold the
+        // bodies that can still change and touch what it names; with
+        // none named, all of them.
+        const auto reach = [&](std::size_t idx) {
+            constexpr std::int64_t margin = kContactGapMm + kDistanceSlackMm + 2;
+            return SweptBoxOf(bodies[idx], margin);
+        };
+        const auto touch = [](const PathBox& a, const PathBox& b) {
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                if (a.max_mm[axis] < b.min_mm[axis] || b.max_mm[axis] < a.min_mm[axis])
+                    return false;
+            return true;
+        };
+        for (std::size_t i = 0; i < work.size(); ++i) {
+            if (work[i].pinned)
+                continue;
+            bool nearby = pairs.faulted.empty();
+            const auto mine = reach(i);
+            for (const std::size_t k : pairs.faulted)
+                if (!nearby && k < bodies.size())
+                    nearby = touch(mine, reach(k));
+            if (!nearby)
+                continue;
+            Isolate(work[i], fault, Isolation::Held, RefusalReason::Pairs);
+            Refresh(i);
+            pinned_now = true;
+        }
+    }
+    return pinned_now;
+}
+
+bool StepAttempt::ResolvePairs() {
     WorkBudget pair_budget;
-    std::vector<PairContact> contacts;
-    bool recheck = false;
     for (;;) {
         while (bodies.size() > 1) {
             PairResolution pairs;
             if (const auto f = ResolveBodyPairs(bodies, pair_budget, pairs, recheck, frozen);
                 f != SweepFault::None) {
-                // The fault names the bodies it belongs to. Holding them fixes
-                // their paths, so the next resolution cannot fault on them.
-                bool pinned_now = false;
-                for (const std::size_t i : pairs.faulted) {
-                    if (work[i].pinned)
-                        continue;
-                    isolate(work[i], f, Isolation::Held, RefusalReason::Pairs);
-                    refresh(i);
-                    pinned_now = true;
-                }
-                if (!pinned_now) {
-                    // Every body it names is fixed already, so the fault is in
-                    // a pair that cannot be resolved against it. Hold the
-                    // bodies that can still change and touch what it names; with
-                    // none named, all of them.
-                    const auto reach = [&](std::size_t idx) {
-                        constexpr std::int64_t margin = kContactGapMm + kDistanceSlackMm + 2;
-                        return SweptBoxOf(bodies[idx], margin);
-                    };
-                    const auto touch = [](const PathBox& a, const PathBox& b) {
-                        for (std::size_t axis = 0; axis < 3; ++axis)
-                            if (a.max_mm[axis] < b.min_mm[axis] || b.max_mm[axis] < a.min_mm[axis])
-                                return false;
-                        return true;
-                    };
-                    for (std::size_t i = 0; i < work.size(); ++i) {
-                        if (work[i].pinned)
-                            continue;
-                        bool nearby = pairs.faulted.empty();
-                        const auto mine = reach(i);
-                        for (const std::size_t k : pairs.faulted)
-                            if (!nearby && k < bodies.size())
-                                nearby = touch(mine, reach(k));
-                        if (!nearby)
-                            continue;
-                        isolate(work[i], f, Isolation::Held, RefusalReason::Pairs);
-                        refresh(i);
-                        pinned_now = true;
-                    }
-                }
-                if (!pinned_now)
-                    return refuse(RefusalReason::Pairs, f, BodyKey{});
+                if (!HoldFaultedPairs(pairs, f))
+                    return Refuse(RefusalReason::Pairs, f, BodyKey{});
                 continue;
             }
             if (pairs.neighbours.empty())
@@ -734,9 +770,9 @@ static BodyStepResult RunStep(BodyRegistry& registry,
                 for (const auto& [self, other] : {std::pair{a, b}, std::pair{b, a}}) {
                     if (work[self].pinned)
                         continue; // a fixed path does not move again
-                    if (const auto f = add(work[self], bodies[other]); f != SweepFault::None) {
-                        isolate(work[self], f, Isolation::Held, RefusalReason::Pairs);
-                        refresh(self);
+                    if (const auto f = AddPeer(work[self], bodies[other]); f != SweepFault::None) {
+                        Isolate(work[self], f, Isolation::Held, RefusalReason::Pairs);
+                        Refresh(self);
                     }
                 }
             }
@@ -753,11 +789,11 @@ static BodyStepResult RunStep(BodyRegistry& registry,
                 integrated = true;
                 FinalizeCandidates(*item.candidates);
                 item.trial = item.proposed;
-                if (const auto f = integrate(item, item.trial); f != SweepFault::None)
-                    stop(item, f);
+                if (const auto f = Integrate(item, item.trial); f != SweepFault::None)
+                    Stop(item, f);
                 const auto delta = bodies[i].delta_mm;
                 const auto yaw = bodies[i].delta_yaw;
-                refresh(i);
+                Refresh(i);
                 changed |= bodies[i].delta_mm != delta || bodies[i].delta_yaw != yaw;
             }
             // An isolated pair has no third path to interrupt. All rechecks
@@ -766,10 +802,14 @@ static BodyStepResult RunStep(BodyRegistry& registry,
                 break;
             recheck = true;
         }
-        if (!any_isolated || !verify())
+        if (!any_isolated || !Verify())
             break;
         recheck = true; // a path shortened after the pair phase: neighbours look again
     }
+    return true;
+}
+
+bool StepAttempt::ApplyPosture() {
     for (Work& item : work) {
         item.proposed = std::move(item.trial);
         const bool kept =
@@ -781,14 +821,14 @@ static BodyStepResult RunStep(BodyRegistry& registry,
                 // checkpoint so even peers sweep against the original shapes.
                 // Without one (or past the restart cap) the body is held in
                 // place below: a motion fault never refuses the step.
-                if (!restart(item, Forcing::Hold, item.fault, item.cause))
-                    return refuse(item.cause, item.fault, item.key);
+                if (!Restart(item, Forcing::Hold, item.fault, item.cause))
+                    return Refuse(item.cause, item.fault, item.key);
                 continue;
             }
             if (!item.forced_hold) {
                 item.resolved = entries[item.index].ledger.Resolve(wait);
                 if (hooks.defer_hands && !hooks.defer_hands(item.begin, item.resolved))
-                    return refuse(RefusalReason::Encode, SweepFault::None, item.key);
+                    return Refuse(RefusalReason::Encode, SweepFault::None, item.key);
                 item.proposed = HeldStateOf(item.begin, item.resolved.next);
                 item.decision.stamina_cost = 0;
                 item.impulse = {};
@@ -808,8 +848,8 @@ static BodyStepResult RunStep(BodyRegistry& registry,
                 hooks.posture(input, item.proposed, item.end_shapes, *item.candidates, item.budget);
             if (pose_fault != SweepFault::None) {
                 if (hooks.decide_modules && may_restart) {
-                    if (!restart(item, Forcing::Hold, pose_fault, RefusalReason::Sweep))
-                        return refuse(RefusalReason::Sweep, pose_fault, item.key);
+                    if (!Restart(item, Forcing::Hold, pose_fault, RefusalReason::Sweep))
+                        return Refuse(RefusalReason::Sweep, pose_fault, item.key);
                     continue;
                 }
                 // The change is dropped; the swept pose and the earlier shapes stay.
@@ -823,17 +863,19 @@ static BodyStepResult RunStep(BodyRegistry& registry,
         }
     }
 
-    if (!late.empty())
-        return result;
+    return late.empty();
+}
 
-    // ---- Pose at both boundaries ------------------------------------------
-    const auto pose_of = [&](const Work& item, const BodyState& state, PoseBoundary boundary) {
-        return hooks.pose ? hooks.pose(item.key, state, boundary)
-                          : DefaultPoseDigest(item.key, state, boundary);
-    };
+std::uint64_t
+StepAttempt::PoseOf(const Work& item, const BodyState& state, PoseBoundary boundary) const {
+    return hooks.pose ? hooks.pose(item.key, state, boundary)
+                      : DefaultPoseDigest(item.key, state, boundary);
+}
+
+bool StepAttempt::SamplePoses() {
     for (Work& item : work) {
-        item.pose_begin = pose_of(item, item.begin, PoseBoundary::Begin);
-        visit(StepStage::PoseBegin, item.key);
+        item.pose_begin = PoseOf(item, item.begin, PoseBoundary::Begin);
+        Visit(StepStage::PoseBegin, item.key);
     }
     for (Work& item : work) {
         if (hooks.attachments) {
@@ -849,27 +891,28 @@ static BodyStepResult RunStep(BodyRegistry& registry,
             } else {
                 const auto fault = hooks.attachments(item.proposed, item.end_shapes);
                 if (fault != SweepFault::None &&
-                    !restart(item, Forcing::DropAttachments, fault, RefusalReason::Sweep))
-                    return refuse(RefusalReason::Sweep, fault, item.key);
+                    !Restart(item, Forcing::DropAttachments, fault, RefusalReason::Sweep))
+                    return Refuse(RefusalReason::Sweep, fault, item.key);
             }
         }
-        item.pose_end = pose_of(item, item.proposed, PoseBoundary::End);
-        visit(StepStage::PoseEnd, item.key);
+        item.pose_end = PoseOf(item, item.proposed, PoseBoundary::End);
+        Visit(StepStage::PoseEnd, item.key);
     }
-    if (!late.empty())
-        return result; // every body's attachment fault is found before it starts over
+    return late.empty(); // every body's attachment fault is found before it starts over
+}
 
-    // ---- Contacts ----------------------------------------------------------
-    const auto participant = [&](const BodyKey& key) -> Work& {
-        return *std::lower_bound(
-            work.begin(), work.end(), key, [](const Work& item, const BodyKey& other) {
-                return CompareKeys(item.key, other) < 0;
-            });
-    };
+Work& StepAttempt::Participant(const BodyKey& key) {
+    return *std::lower_bound(
+        work.begin(), work.end(), key, [](const Work& item, const BodyKey& other) {
+            return CompareKeys(item.key, other) < 0;
+        });
+}
+
+bool StepAttempt::RunContacts(bool may_retry_contacts) {
     // The proposal cast also sees targets behind an earlier blocker. Only
     // queue impulses for shape pairs reached during constrained motion.
     const auto reached = [&](BodyKey key, std::uint8_t shape, BodyKey peer, std::uint8_t other) {
-        return std::ranges::any_of(participant(key).contacts, [&](const SweepHit& hit) {
+        return std::ranges::any_of(Participant(key).contacts, [&](const SweepHit& hit) {
             return hit.shape == shape && hit.target.kind == CandidateKind::BodyShape &&
                    hit.target.body == peer && hit.target.shape == other;
         });
@@ -881,76 +924,76 @@ static BodyStepResult RunStep(BodyRegistry& registry,
         const auto b = pair.hit.target.shape;
         return !reached(pair.first, a, pair.second, b) && !reached(pair.second, b, pair.first, a);
     });
-    {
-        if (hooks.contacts) {
-            // What a pass may touch, as it was before the pass: the roster's own
-            // scratch here, the modules' members through the checkpoint.
-            struct Scratch {
-                BodyState end;
-                std::uint16_t cost = 0;
-                std::vector<BodyImpulse> pending;
-            };
-            std::vector<Scratch> before;
-            std::vector<std::function<void()>> modules;
-            bool contacts_checkpointed = false;
-            if (may_retry_contacts && hooks.checkpoint) {
-                contacts_checkpointed = true;
-                before.reserve(work.size());
-                modules.reserve(work.size());
-                for (const Work& item : work) {
-                    before.push_back({item.proposed, item.decision.stamina_cost, item.pending});
-                    auto saved = hooks.checkpoint(item.key);
-                    if (!saved.complete)
-                        contacts_checkpointed = false;
-                    modules.push_back(std::move(saved.restore));
-                }
-            }
-            std::vector<ContactBody> roster;
-            roster.reserve(work.size());
-            // One pass per attacker at most: a pass that faults drops the
-            // attacker it names, and the next one starts from the same snapshot.
-            for (std::size_t pass = 0;; ++pass) {
-                roster.clear();
-                for (auto& item : work)
-                    roster.push_back({item.begin,
-                                      item.proposed,
-                                      item.decision.stamina_cost,
-                                      item.pending,
-                                      item.dropped});
-                BodyKey owner;
-                const auto fault = hooks.contacts(roster, owner);
-                if (fault == SweepFault::None)
-                    break;
-                const auto at = std::lower_bound(
-                    work.begin(), work.end(), owner, [](const Work& item, const BodyKey& other) {
-                        return CompareKeys(item.key, other) < 0;
-                    });
-                if (!contacts_checkpointed || at == work.end() || at->key != owner || at->dropped ||
-                    pass >= work.size())
-                    return refuse(RefusalReason::Pairs, fault, owner);
-                for (std::size_t i = 0; i < work.size(); ++i) {
-                    work[i].proposed = before[i].end;
-                    work[i].decision.stamina_cost = before[i].cost;
-                    work[i].pending = before[i].pending;
-                    if (modules[i])
-                        modules[i]();
-                }
-                at->dropped = true;
-                at->RecordFault(fault, RefusalReason::Pairs);
-                if (at->isolation == Isolation::None)
-                    at->isolation = Isolation::Rolled;
-                any_isolated = true;
-                ++result.contact_passes;
+    if (hooks.contacts) {
+        // What a pass may touch, as it was before the pass: the roster's own
+        // scratch here, the modules' members through the checkpoint.
+        struct Scratch {
+            BodyState end;
+            std::uint16_t cost = 0;
+            std::vector<BodyImpulse> pending;
+        };
+        std::vector<Scratch> before;
+        std::vector<std::function<void()>> modules;
+        bool contacts_checkpointed = false;
+        if (may_retry_contacts && hooks.checkpoint) {
+            contacts_checkpointed = true;
+            before.reserve(work.size());
+            modules.reserve(work.size());
+            for (const Work& item : work) {
+                before.push_back({item.proposed, item.decision.stamina_cost, item.pending});
+                auto saved = hooks.checkpoint(item.key);
+                if (!saved.complete)
+                    contacts_checkpointed = false;
+                modules.push_back(std::move(saved.restore));
             }
         }
-        for (const Work& item : work) {
-            visit(StepStage::Contacts, item.key);
+        std::vector<ContactBody> roster;
+        roster.reserve(work.size());
+        // One pass per attacker at most: a pass that faults drops the
+        // attacker it names, and the next one starts from the same snapshot.
+        for (std::size_t pass = 0;; ++pass) {
+            roster.clear();
+            for (auto& item : work)
+                roster.push_back({item.begin,
+                                  item.proposed,
+                                  item.decision.stamina_cost,
+                                  item.pending,
+                                  item.dropped});
+            BodyKey owner;
+            const auto fault = hooks.contacts(roster, owner);
+            if (fault == SweepFault::None)
+                break;
+            const auto at = std::lower_bound(
+                work.begin(), work.end(), owner, [](const Work& item, const BodyKey& other) {
+                    return CompareKeys(item.key, other) < 0;
+                });
+            if (!contacts_checkpointed || at == work.end() || at->key != owner || at->dropped ||
+                pass >= work.size())
+                return Refuse(RefusalReason::Pairs, fault, owner);
+            for (std::size_t i = 0; i < work.size(); ++i) {
+                work[i].proposed = before[i].end;
+                work[i].decision.stamina_cost = before[i].cost;
+                work[i].pending = before[i].pending;
+                if (modules[i])
+                    modules[i]();
+            }
+            at->dropped = true;
+            at->RecordFault(fault, RefusalReason::Pairs);
+            if (at->isolation == Isolation::None)
+                at->isolation = Isolation::Rolled;
+            any_isolated = true;
+            ++result.contact_passes;
         }
     }
+    for (const Work& item : work) {
+        Visit(StepStage::Contacts, item.key);
+    }
+    return true;
+}
 
-    // ---- Settle ------------------------------------------------------------
+bool StepAttempt::Settle() {
     for (Work& item : work) {
-        visit(StepStage::Settle, item.key);
+        Visit(StepStage::Settle, item.key);
         BodyState& state = item.proposed;
         const auto& ledger = entries[item.index].ledger;
         if (hooks.valid_deferred &&
@@ -966,26 +1009,27 @@ static BodyStepResult RunStep(BodyRegistry& registry,
         std::vector<std::uint8_t> bytes;
         // A body that did not begin the tick unencodable can start it again held.
         const auto fail = [&](RefusalReason reason) {
-            return !item.forced_hold && restart(item, Forcing::Hold, SweepFault::None, reason);
+            return !item.forced_hold && Restart(item, Forcing::Hold, SweepFault::None, reason);
         };
         if (!EncodeState(state, bytes).ok()) {
             if (fail(RefusalReason::Encode))
                 continue;
-            return refuse(RefusalReason::Encode, SweepFault::None, item.key);
+            return Refuse(RefusalReason::Encode, SweepFault::None, item.key);
         }
         // A refused hand transfer refreshes this digest at publication.
         item.state_hash = HashBytes(bytes);
         if (hooks.settle && !hooks.settle(item.key, state)) {
             if (fail(RefusalReason::Settle))
                 continue;
-            return refuse(RefusalReason::Settle, SweepFault::None, item.key);
+            return Refuse(RefusalReason::Settle, SweepFault::None, item.key);
         }
     }
-    if (!late.empty())
-        return result; // every body's refused state is found before the step starts over
+    return late.empty(); // every body's refused state is found before the step starts over
+}
 
-    // A refusal above leaves no marks. Every isolated body is named in the
-    // outcomes and counted, so the fault is visible to hosts and diagnostics.
+// A refusal above leaves no marks. Every isolated body is named in the
+// outcomes and counted, so the fault is visible to hosts and diagnostics.
+void StepAttempt::RecordOutcomes() {
     if (any_isolated) {
         std::size_t next = 0;
         for (const Work& item : work) {
@@ -1005,11 +1049,14 @@ static BodyStepResult RunStep(BodyRegistry& registry,
             ++result.isolated;
         }
     }
+}
 
-    // Stage pair impulses from the settled proposals before changing any ledger.
+// Stage pair impulses from the settled proposals before changing any ledger.
+void StepAttempt::StageImpulses() {
+    const auto tick = result.tick;
     for (const PairContact& contact : contacts) {
-        Work& first = participant(contact.first);
-        Work& second = participant(contact.second);
+        Work& first = Participant(contact.first);
+        Work& second = Participant(contact.second);
         BodyImpulse onto_first;
         onto_first.tick = tick;
         onto_first.source = contact.second;
@@ -1037,14 +1084,17 @@ static BodyStepResult RunStep(BodyRegistry& registry,
             second.pending.push_back(onto_second);
         }
     }
+}
 
-    // ---- Publish: nothing above mutated the registry --------------------------
+// Nothing above mutated the registry.
+void StepAttempt::Publish() {
+    const auto tick = result.tick;
     result.published.reserve(work.size());
     for (Work& item : work) {
         BodyEntry& entry = entries[item.index];
         if (hooks.commit_attachments && hooks.commit_attachments(item.proposed, item.end_shapes)) {
             item.state_hash = StateHashOf(item.proposed);
-            item.pose_end = pose_of(item, item.proposed, PoseBoundary::End);
+            item.pose_end = PoseOf(item, item.proposed, PoseBoundary::End);
         }
         item.resolved.next = item.proposed;
         (void)entry.ledger.Commit(std::move(item.resolved));
@@ -1073,11 +1123,57 @@ static BodyStepResult RunStep(BodyRegistry& registry,
                 pub.pair_contacts.push_back(contact);
             }
         }
-        visit(StepStage::Publish, item.key);
+        Visit(StepStage::Publish, item.key);
         result.published.push_back(std::move(pub));
     }
+}
+
+// One attempt of the step. Module faults that need the modules put back and the
+// step run again are appended to `late` and the attempt ends there; the caller
+// puts the modules back and runs it again with those bodies in `forced`. With
+// `may_restart` false they refuse the step instead.
+BodyStepResult RunStep(BodyRegistry& registry,
+                       std::uint64_t tick,
+                       const StepHooks& hooks,
+                       std::span<const Forced> forced,
+                       std::vector<Forced>& late,
+                       bool may_restart,
+                       bool may_retry_contacts) {
+    BodyStepResult result;
+    result.tick = tick;
+    if (registry.empty()) {
+        return result;
+    }
+
+    const std::vector<std::size_t> order = registry.SortedIndices();
+    std::vector<BodyEntry>& entries = registry.entries();
+    result.outcomes.reserve(order.size());
+    StepAttempt attempt{result, entries, hooks, late, may_restart};
+    attempt.Read(order, forced);
+    if (attempt.work.empty())
+        return result;
+    if (!attempt.Decide())
+        return result;
+    attempt.Propose();
+    attempt.SweepWorld();
+    if (!attempt.ResolvePairs())
+        return result;
+    if (!attempt.ApplyPosture())
+        return result;
+    if (!attempt.SamplePoses())
+        return result;
+    if (!attempt.RunContacts(may_retry_contacts))
+        return result;
+    if (!attempt.Settle())
+        return result;
+
+    attempt.RecordOutcomes();
+    attempt.StageImpulses();
+    attempt.Publish();
     return result;
 }
+
+} // namespace
 
 BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const StepHooks& hooks) {
     // Without a checkpoint a module fault refuses the step, as it always did.

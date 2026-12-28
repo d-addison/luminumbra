@@ -2564,6 +2564,17 @@ protected:
                                    std::int64_t x = 0) {
         return producer.compose_frozen(*world, Request(x), policy, limits, pool, output);
     }
+
+    void PumpPreparedTile(Producer& session,
+                          const World::FarVolumeRequest& request,
+                          bool limited,
+                          World::FarFrozenFrameWork& spent,
+                          std::vector<std::uint64_t>& identities);
+    void RunPreparedTiles(const Systems::TerrainGenParams& params,
+                          unsigned workers,
+                          bool limited,
+                          World::FarFrozenFrameWork& spent,
+                          std::vector<std::uint64_t>& identities);
 };
 
 TEST_F(FarWorldFrozenComposeTest,
@@ -2685,6 +2696,97 @@ TEST_F(FarWorldFrozenComposeTest, ColdRowsPreserveScalarTileFingerprintsAcrossPu
     }
 }
 
+void FarWorldFrozenComposeTest::PumpPreparedTile(Producer& session,
+                                                 const World::FarVolumeRequest& request,
+                                                 bool limited,
+                                                 World::FarFrozenFrameWork& spent,
+                                                 std::vector<std::uint64_t>& identities) {
+    World::FarFrozenCaptureWork work({100'000, 2'000'000, 200'000});
+    auto bounded = limits;
+    bounded.work = &work;
+    World::FarFrozenFrameWork frame;
+    bounded.frame_work = limited ? &frame : nullptr;
+    ASSERT_TRUE(session.start_frozen(world, request, policy, bounded, pool).ok());
+    std::uint64_t pumps = 0;
+    std::shared_ptr<const World::FarFrozenObservation> image;
+    while (session.frozen_active()) {
+        // Neither is a multiple of the 64 samples of a batch.
+        frame = {100, 700};
+        const auto step = session.pump_frozen(limited ? 100'000 : 257, image);
+        ASSERT_TRUE(step.result.ok()) << int(step.result.capture);
+        ASSERT_LE(step.records, step.work);
+        if (limited) {
+            ASSERT_GT(step.work, 0u);
+            ASSERT_LE(step.work - step.records, 100u);
+            ASSERT_LE(step.records, 700u);
+        }
+        spent.full += step.work - step.records;
+        spent.records += step.records;
+        ++pumps;
+    }
+    ASSERT_TRUE(image);
+    EXPECT_EQ(work.counts().density, 131u * 131u * 11u);
+    identities.push_back(image->content_identity());
+    // Nor does a tile take another frame because workers help with it.
+    if (!limited)
+        identities.push_back(pumps);
+}
+
+void FarWorldFrozenComposeTest::RunPreparedTiles(const Systems::TerrainGenParams& params,
+                                                 unsigned workers,
+                                                 bool limited,
+                                                 World::FarFrozenFrameWork& spent,
+                                                 std::vector<std::uint64_t>& identities) {
+    SCOPED_TRACE(workers);
+    spent = {0, 0};
+    JobSystem jobs;
+    if (workers)
+        jobs.startup(workers);
+    world = std::make_shared<Systems::SHIELD_WorldSystem>(
+        workers ? &jobs : nullptr, nullptr, params, 1337);
+    policy.pristine_identity =
+        World::WorldFarVolumeIdentity(*world, policy.caves, policy.numeric, 4);
+    const auto memory = std::make_shared<World::FarVolumeMemoryPool>(std::uint64_t{128} << 20);
+    Producer session({512, 4u * 1024u * 1024u, 300'000, memory});
+    std::string error;
+    ASSERT_TRUE(session.admit_saved_source(root, reads, error)) << error;
+    ASSERT_TRUE(session.configure_capture({reads, 4, SourceCaptureClock()}));
+    const auto brick = std::int64_t(World::kFarTierTable[1].brick_edge_meters);
+    std::vector<World::FarVolumeRequest> requests;
+    std::vector<Save::AuthorityWindow> windows;
+    for (const std::int64_t x : {-1, 0, 1, 2, 3, 4}) {
+        requests.push_back({{2, x, 0}, {-brick, brick}, policy.pristine_identity});
+        ASSERT_TRUE(Producer::source_window(requests.back().key, windows.emplace_back()));
+    }
+    ASSERT_TRUE(session.request_capture(windows));
+    for (int i = 0; i < 16 && !session.capture_status().latest_ready; ++i)
+        session.pump_capture();
+    ASSERT_TRUE(session.capture_status().latest_ready);
+    const auto columns = session.retain_coverage_columns(world);
+    ASSERT_TRUE(columns);
+    for (const auto& request : requests) {
+        ASSERT_TRUE(session.start_coverage(world, {request.key, {}}, policy, limits).ok());
+        World::FarVolumeRequest discovered;
+        while (session.frozen_active())
+            ASSERT_TRUE(session.pump_coverage(4096, discovered).result.ok());
+    }
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        session.prepare_frozen(world, std::span(requests).subspan(i), policy, limits);
+        // At most kBlocks tiles, however many follow.
+        EXPECT_LE(memory->used(), std::uint64_t{64} << 20);
+        if (workers && i == 0) {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (world->far_density_jobs().slabs_sampled() == 0 &&
+                   std::chrono::steady_clock::now() < end)
+                std::this_thread::yield();
+        }
+        ASSERT_NO_FATAL_FAILURE(PumpPreparedTile(session, requests[i], limited, spent, identities));
+    }
+    EXPECT_EQ(world->far_density_jobs().slabs_sampled() > 0, workers > 0);
+    // Let go of the world while its job system still runs.
+    world.reset();
+}
+
 TEST_F(FarWorldFrozenComposeTest, PreparedTilesKeepTheirFingerprintsAndCounts) {
     auto params = Luminumbra::Test::SyntheticTerrainParams();
     params.caves_enabled = true;
@@ -2692,107 +2794,27 @@ TEST_F(FarWorldFrozenComposeTest, PreparedTilesKeepTheirFingerprintsAndCounts) {
     policy.pristine_identity = 0;
     // Work done by the captures of one run, copied and hashed records apart.
     World::FarFrozenFrameWork spent;
-    bool limited = false;
-    const auto run = [&](unsigned workers, std::vector<std::uint64_t>& identities) {
-        SCOPED_TRACE(workers);
-        spent = {0, 0};
-        JobSystem jobs;
-        if (workers)
-            jobs.startup(workers);
-        world = std::make_shared<Systems::SHIELD_WorldSystem>(
-            workers ? &jobs : nullptr, nullptr, params, 1337);
-        policy.pristine_identity =
-            World::WorldFarVolumeIdentity(*world, policy.caves, policy.numeric, 4);
-        const auto memory = std::make_shared<World::FarVolumeMemoryPool>(std::uint64_t{128} << 20);
-        Producer session({512, 4u * 1024u * 1024u, 300'000, memory});
-        std::string error;
-        ASSERT_TRUE(session.admit_saved_source(root, reads, error)) << error;
-        ASSERT_TRUE(session.configure_capture({reads, 4, SourceCaptureClock()}));
-        const auto brick = std::int64_t(World::kFarTierTable[1].brick_edge_meters);
-        std::vector<World::FarVolumeRequest> requests;
-        std::vector<Save::AuthorityWindow> windows;
-        for (const std::int64_t x : {-1, 0, 1, 2, 3, 4}) {
-            requests.push_back({{2, x, 0}, {-brick, brick}, policy.pristine_identity});
-            ASSERT_TRUE(Producer::source_window(requests.back().key, windows.emplace_back()));
-        }
-        ASSERT_TRUE(session.request_capture(windows));
-        for (int i = 0; i < 16 && !session.capture_status().latest_ready; ++i)
-            session.pump_capture();
-        ASSERT_TRUE(session.capture_status().latest_ready);
-        const auto columns = session.retain_coverage_columns(world);
-        ASSERT_TRUE(columns);
-        for (const auto& request : requests) {
-            ASSERT_TRUE(session.start_coverage(world, {request.key, {}}, policy, limits).ok());
-            World::FarVolumeRequest discovered;
-            while (session.frozen_active())
-                ASSERT_TRUE(session.pump_coverage(4096, discovered).result.ok());
-        }
-        for (std::size_t i = 0; i < requests.size(); ++i) {
-            session.prepare_frozen(world, std::span(requests).subspan(i), policy, limits);
-            // At most kBlocks tiles, however many follow.
-            EXPECT_LE(memory->used(), std::uint64_t{64} << 20);
-            if (workers && i == 0) {
-                const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-                while (world->far_density_jobs().slabs_sampled() == 0 &&
-                       std::chrono::steady_clock::now() < end)
-                    std::this_thread::yield();
-            }
-            World::FarFrozenCaptureWork work({100'000, 2'000'000, 200'000});
-            auto bounded = limits;
-            bounded.work = &work;
-            World::FarFrozenFrameWork frame;
-            bounded.frame_work = limited ? &frame : nullptr;
-            ASSERT_TRUE(session.start_frozen(world, requests[i], policy, bounded, pool).ok());
-            std::uint64_t pumps = 0;
-            std::shared_ptr<const World::FarFrozenObservation> image;
-            while (session.frozen_active()) {
-                // Neither is a multiple of the 64 samples of a batch.
-                frame = {100, 700};
-                const auto step = session.pump_frozen(limited ? 100'000 : 257, image);
-                ASSERT_TRUE(step.result.ok()) << int(step.result.capture);
-                ASSERT_LE(step.records, step.work);
-                if (limited) {
-                    ASSERT_GT(step.work, 0u);
-                    ASSERT_LE(step.work - step.records, 100u);
-                    ASSERT_LE(step.records, 700u);
-                }
-                spent.full += step.work - step.records;
-                spent.records += step.records;
-                ++pumps;
-            }
-            ASSERT_TRUE(image);
-            EXPECT_EQ(work.counts().density, 131u * 131u * 11u);
-            identities.push_back(image->content_identity());
-            // Nor does a tile take another frame because workers help with it.
-            if (!limited)
-                identities.push_back(pumps);
-        }
-        EXPECT_EQ(world->far_density_jobs().slabs_sampled() > 0, workers > 0);
-        // Let go of the world while its job system still runs.
-        world.reset();
-    };
     ASSERT_TRUE(Save{}.save_world(WorldStreamingState{}, root));
     reads.members = 512;
     std::vector<std::uint64_t> alone;
-    ASSERT_NO_FATAL_FAILURE(run(0, alone));
+    ASSERT_NO_FATAL_FAILURE(RunPreparedTiles(params, 0, false, spent, alone));
     ASSERT_EQ(alone.size(), 12u);
     for (const unsigned workers : {1u, 2u, 4u, 8u}) {
         std::vector<std::uint64_t> aided;
-        ASSERT_NO_FATAL_FAILURE(run(workers, aided));
+        ASSERT_NO_FATAL_FAILURE(RunPreparedTiles(params, workers, false, spent, aided));
         EXPECT_EQ(aided, alone) << workers;
     }
     // The limits of one frame hold for whoever samples, and a copied sample counts
     // as a record instead of as sampling.
-    limited = true;
     std::vector<std::uint64_t> slow;
-    ASSERT_NO_FATAL_FAILURE(run(0, slow));
+    ASSERT_NO_FATAL_FAILURE(RunPreparedTiles(params, 0, true, spent, slow));
     ASSERT_EQ(slow.size(), 6u);
     for (std::size_t i = 0; i < slow.size(); ++i)
         EXPECT_EQ(slow[i], alone[2 * i]);
     const auto sampled = spent;
     for (const unsigned workers : {1u, 4u}) {
         std::vector<std::uint64_t> aided;
-        ASSERT_NO_FATAL_FAILURE(run(workers, aided));
+        ASSERT_NO_FATAL_FAILURE(RunPreparedTiles(params, workers, true, spent, aided));
         EXPECT_EQ(aided, slow) << workers;
         EXPECT_GT(spent.records, sampled.records) << workers;
         EXPECT_EQ(spent.full + spent.records, sampled.full + sampled.records) << workers;

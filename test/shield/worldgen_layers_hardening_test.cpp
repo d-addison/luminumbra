@@ -1095,13 +1095,53 @@ TEST(WorldgenHardening, RiverInfluenceIsStableAndBounded) {
     }
 }
 
+namespace {
+void VerifyColumnSampleReuse(SHIELD_WorldSystem& world,
+                             int step,
+                             float x,
+                             float z,
+                             std::size_t& compared,
+                             std::size_t& valid_columns) {
+    const auto bits = [](float value) {
+        return std::bit_cast<std::uint32_t>(value);
+    };
+    const float old_height = world.GetTerrainHeightAtCoarse(x, z, step);
+    SHIELD_WorldSystem::ColumnHeights column;
+    const float new_height = world.GetTerrainHeightAtCoarse(x, z, step, column);
+    ASSERT_EQ(bits(old_height), bits(new_height));
+    if (column.valid)
+        ++valid_columns;
+    // The surface vertex, and points well above and below it (air, water, caves).
+    for (const float dy : {-0.1f, -9.0f, 6.0f, -40.0f}) {
+        const Vec3 pos(x, old_height + dy - 0.25f, z);
+        const WorldGenLayerSample a = world.SampleWorldGenLayers(pos);
+        const WorldGenLayerSample b = world.SampleWorldGenLayers(pos, column);
+        ASSERT_EQ(bits(a.world_pos.x), bits(b.world_pos.x));
+        ASSERT_EQ(bits(a.world_pos.y), bits(b.world_pos.y));
+        ASSERT_EQ(bits(a.world_pos.z), bits(b.world_pos.z));
+        ASSERT_EQ(bits(a.base_noise), bits(b.base_noise));
+        ASSERT_EQ(bits(a.base_height), bits(b.base_height));
+        ASSERT_EQ(bits(a.island_noise), bits(b.island_noise));
+        ASSERT_EQ(bits(a.island_mask), bits(b.island_mask));
+        ASSERT_EQ(bits(a.final_height), bits(b.final_height));
+        ASSERT_EQ(bits(a.terrain_density), bits(b.terrain_density));
+        ASSERT_EQ(bits(a.cave_noise), bits(b.cave_noise));
+        ASSERT_EQ(bits(a.cave_value), bits(b.cave_value));
+        ASSERT_EQ(bits(a.cave_density), bits(b.cave_density));
+        ASSERT_EQ(bits(a.final_density), bits(b.final_density));
+        ASSERT_EQ(a.island_applied, b.island_applied);
+        ASSERT_EQ(a.caves_applied, b.caves_applied);
+        ASSERT_EQ(a.solid, b.solid);
+        ASSERT_EQ(a.material, b.material);
+        ++compared;
+    }
+}
+} // namespace
+
 // The coarse mesher takes a vertex height with GetTerrainHeightAtCoarse and then the vertex
 // material from the layer sample of the same column. Handing the first call's shaped-height fields
 // to the second (instead of evaluating the column again) must change no bit of either result.
 TEST(WorldgenHardening, ColumnHeightsHandedToTheLayerSampleChangeNoBit) {
-    const auto bits = [](float value) {
-        return std::bit_cast<std::uint32_t>(value);
-    };
     std::size_t compared = 0;
     std::size_t valid_columns = 0;
     for (const bool caves : {false, true}) {
@@ -1116,39 +1156,8 @@ TEST(WorldgenHardening, ColumnHeightsHandedToTheLayerSampleChangeNoBit) {
                     for (const float x :
                          {-97.0f, -64.0f, -32.0f, -1.0f, 0.0f, 31.0f, 32.0f, 160.0f}) {
                         for (const float z : {-96.0f, -33.0f, 0.0f, 32.0f, 64.0f, 191.0f}) {
-                            const float old_height = world.GetTerrainHeightAtCoarse(x, z, step);
-                            SHIELD_WorldSystem::ColumnHeights column;
-                            const float new_height =
-                                world.GetTerrainHeightAtCoarse(x, z, step, column);
-                            ASSERT_EQ(bits(old_height), bits(new_height));
-                            if (column.valid)
-                                ++valid_columns;
-                            // The surface vertex, and points well above and below it (air, water,
-                            // caves).
-                            for (const float dy : {-0.1f, -9.0f, 6.0f, -40.0f}) {
-                                const Vec3 pos(x, old_height + dy - 0.25f, z);
-                                const WorldGenLayerSample a = world.SampleWorldGenLayers(pos);
-                                const WorldGenLayerSample b =
-                                    world.SampleWorldGenLayers(pos, column);
-                                ASSERT_EQ(bits(a.world_pos.x), bits(b.world_pos.x));
-                                ASSERT_EQ(bits(a.world_pos.y), bits(b.world_pos.y));
-                                ASSERT_EQ(bits(a.world_pos.z), bits(b.world_pos.z));
-                                ASSERT_EQ(bits(a.base_noise), bits(b.base_noise));
-                                ASSERT_EQ(bits(a.base_height), bits(b.base_height));
-                                ASSERT_EQ(bits(a.island_noise), bits(b.island_noise));
-                                ASSERT_EQ(bits(a.island_mask), bits(b.island_mask));
-                                ASSERT_EQ(bits(a.final_height), bits(b.final_height));
-                                ASSERT_EQ(bits(a.terrain_density), bits(b.terrain_density));
-                                ASSERT_EQ(bits(a.cave_noise), bits(b.cave_noise));
-                                ASSERT_EQ(bits(a.cave_value), bits(b.cave_value));
-                                ASSERT_EQ(bits(a.cave_density), bits(b.cave_density));
-                                ASSERT_EQ(bits(a.final_density), bits(b.final_density));
-                                ASSERT_EQ(a.island_applied, b.island_applied);
-                                ASSERT_EQ(a.caves_applied, b.caves_applied);
-                                ASSERT_EQ(a.solid, b.solid);
-                                ASSERT_EQ(a.material, b.material);
-                                ++compared;
-                            }
+                            ASSERT_NO_FATAL_FAILURE(VerifyColumnSampleReuse(
+                                world, step, x, z, compared, valid_columns));
                         }
                     }
                 }

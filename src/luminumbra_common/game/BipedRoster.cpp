@@ -295,10 +295,16 @@ std::function<void()> BipedRoster::Checkpoint(Seat& seat) {
     // Everything one body's modules keep outside its BodyState: the ground
     // actions, the fighter and the combat report, and the shapes the registry
     // holds for it. Restored in place so object lifetimes never end.
+    if (!seat.actions)
+        return {};
+    const auto& ground = *seat.actions;
+    std::function<void()> fighter;
+    if (seat.fighter)
+        fighter = m_combat.Checkpoint(*seat.fighter);
     return [&seat,
-            actions = seat.actions->Save(),
+            actions = ground.Save(),
             shapes = seat.entry->shapes,
-            fighter = seat.fighter ? m_combat.Checkpoint(*seat.fighter) : std::function<void()>{}] {
+            fighter = std::move(fighter)] {
         seat.actions->Restore(actions);
         seat.entry->shapes = shapes;
         if (fighter)
@@ -325,6 +331,10 @@ void BipedRoster::Bind(body::StepHooks& hooks, bool host_validates_transfers) {
         }
         const bool covered = !shared || host.complete;
         body::StepCheckpoint saved(Checkpoint(*seat));
+        if (!saved.complete) {
+            host.complete = false;
+            return host;
+        }
         if (host.restore) {
             saved.restore = [local = std::move(saved.restore), restore = std::move(host.restore)] {
                 local();
