@@ -947,7 +947,7 @@ TEST_F(ContainerTest, SerialClaimsRefuseDuplicatesUnallocatedSerialsAndFutureTur
 
 TEST_F(ContainerTest, TheClientMirrorNeverShowsOneSerialInTwoContainers) {
     const C::ItemState cell{.cell = {.serial = 7, .charge = 5}};
-    const auto record = [&](std::uint64_t id, std::uint32_t revision, C::ItemStack first) {
+    const auto record = [&](std::uint64_t id, std::uint32_t revision, const C::ItemStack& first) {
         C::ContainerReplState state;
         state.id = id;
         state.definition_id = chest.definition_id;

@@ -11157,27 +11157,156 @@ bool ValidateTraceFieldMember(const std::filesystem::path& save_dir,
 }
 
 namespace {
+struct WorldLoadHeader {
+    bool has_generation = false;
+    bool requires_index = false;
+};
 
-// Keep the decoded ids, repair budgets and legacy water sources shared across all
-// regions. The caller verifies the digests before migrating any of the sources.
-struct RegionLoad {
-    bool indexed;
-    const std::unordered_set<ChunkID>* retain_chunks;
-    bool regional_water;
-    std::vector<IVec3>* authoritative_inventory;
-    std::size_t* decoded_chunk_count;
-    bool catalog_only;
-    FarEditInventory* far_edits;
+std::string ReadWorldLoadHeader(const std::filesystem::path& save_dir,
+                                const std::stop_token& stop,
+                                WorldLoadHeader& header) {
+    const auto metadata_path = save_dir / "world_info.json";
+    nlohmann::json metadata;
+    bool metadata_missing = false;
+    SavedJsonFailure json_failure = SavedJsonFailure::None;
+    if (!ReadSavedJson(metadata_path,
+                       SavedInputLimits::kMetadataBytes,
+                       metadata,
+                       metadata_missing,
+                       true,
+                       &json_failure,
+                       stop) ||
+        (!metadata_missing && !AdmitMetadata(metadata))) {
+        if (json_failure == SavedJsonFailure::Cancelled)
+            return "Saved-world validation cancelled.";
+        if (json_failure == SavedJsonFailure::Malformed)
+            return "corrupt world metadata: invalid JSON";
+        if (json_failure == SavedJsonFailure::Unreadable)
+            return "corrupt world metadata: unreadable or non-regular input";
+        return "Saved-input admission refused: unreadable or oversized world metadata.";
+    }
+    if (stop.stop_requested())
+        return "Saved-world validation cancelled.";
+    if (!metadata_missing) {
+        const auto metadata_error = CheckMetadataValue(metadata);
+        if (!metadata_error.empty())
+            return metadata_error;
+    }
+    nlohmann::json manifest;
+    bool manifest_missing = false;
+    std::string manifest_bytes;
+    if (!ReadSavedJson(WorldSaveService::world_manifest_path(save_dir),
+                       SavedInputLimits::kManifestBytes,
+                       manifest,
+                       manifest_missing,
+                       false,
+                       &json_failure,
+                       stop,
+                       FormatGate{}.stable() ? &manifest_bytes : nullptr)) {
+        if (json_failure == SavedJsonFailure::Cancelled)
+            return "Saved-world validation cancelled.";
+        if (json_failure == SavedJsonFailure::Limit)
+            return "Saved-input admission refused: world manifest compatibility limit.";
+        return "corrupt or unreadable world manifest";
+    }
+    if (!manifest_missing) {
+        const auto manifest_error = CheckManifestValue(manifest, manifest_bytes);
+        if (!manifest_error.empty())
+            return manifest_error;
+    }
+    header.has_generation = !metadata_missing || !manifest_missing;
+    header.requires_index =
+        (!metadata_missing &&
+         (metadata.at("container_version") == WorldSaveService::kIndexedMetadataVersion ||
+          metadata.contains("snapshotFormat"))) ||
+        (!manifest_missing && manifest.at("schema") == kIndexedWorldManifestSchema);
+    return {};
+}
+} // namespace
 
-    std::map<std::string, MemberDigest> region_digests{};
-    std::set<ChunkID> decoded_ids{};
-    std::vector<std::shared_ptr<Chunk>> legacy_water{};
-
-    bool Read(WorldStreamingState& state,
-              std::vector<std::filesystem::path>& region_files,
-              std::vector<std::string>& errors,
-              const std::stop_token& stop,
-              const auto& reject) {
+bool WorldSaveService::load_world_impl(WorldStreamingState& state,
+                                       const std::filesystem::path& save_dir,
+                                       std::vector<std::string>& errors,
+                                       const std::stop_token& stop,
+                                       const std::unordered_set<ChunkID>* retain_chunks,
+                                       bool regional_water,
+                                       std::vector<IVec3>* authoritative_inventory,
+                                       std::size_t* decoded_chunk_count,
+                                       bool catalog_only,
+                                       bool* payloads_verified,
+                                       luminumbra::ai::CreatureSnapshot* creatures,
+                                       SimulationPendingState* pending,
+                                       FarEditInventory* far_edits) const {
+    std::shared_ptr<SessionRoster> roster;
+    const detail::SnapshotReadOwnership ownership;
+    const SavedJsonReadScope json_reads;
+    DecodeCounter().fetch_add(1, std::memory_order_acq_rel);
+    ++SaveWork().world_decodes;
+    LUMIN_PROFILE_ZONE_N("File world load");
+    // Staging lives outside the strict region inventory. Each published file
+    // uses its file lock; the snapshot gate excludes partial indexed publication only.
+    state.clear();
+    if (payloads_verified)
+        *payloads_verified = false;
+    if (decoded_chunk_count)
+        *decoded_chunk_count = 0;
+    if (authoritative_inventory)
+        authoritative_inventory->clear();
+    const auto reject = [&state, &errors, authoritative_inventory, decoded_chunk_count](
+                            const std::string& message) {
+        state.clear();
+        if (decoded_chunk_count)
+            *decoded_chunk_count = 0;
+        if (authoritative_inventory)
+            authoritative_inventory->clear();
+        if (!message.empty())
+            errors.push_back(message);
+        return false;
+    };
+    try {
+        if (stop.stop_requested())
+            return reject("Saved-world validation cancelled.");
+        WorldLoadHeader header;
+        if (const auto error = ReadWorldLoadHeader(save_dir, stop, header); !error.empty())
+            return reject(error);
+        SnapshotIndex snapshot_index;
+        if (!read_snapshot_index(save_dir, snapshot_index, &errors, stop))
+            return reject("inconsistent snapshot: corrupt snapshot index");
+        if (!World::ValidateFarOverlayDirectory(save_dir, &errors, &snapshot_index, stop))
+            return reject("");
+        const bool indexed = snapshot_index.generation != 0;
+        if (!indexed && header.requires_index)
+            return reject("inconsistent snapshot: index missing");
+        auto inventory = ReadWorldPersistenceInventory(save_dir, stop, header.has_generation);
+        if (!inventory.directories_present)
+            return false;
+        auto& region_files = inventory.region_files;
+        SimulationPendingState staged_pending;
+        MemberDigest pending_digest;
+        if (const auto refused = AdmitPendingMember(save_dir,
+                                                    snapshot_index,
+                                                    indexed,
+                                                    pending != nullptr,
+                                                    staged_pending,
+                                                    pending_digest,
+                                                    stop);
+            !refused.empty())
+            return reject(refused);
+        if (!inventory.present) {
+            // An index-only region directory is still an indexed snapshot: verify it before
+            // reporting a clean miss, or tampered metadata/energy would go unnoticed.
+            if (indexed) {
+                const std::string mismatch =
+                    VerifySnapshotIndex(save_dir, snapshot_index, {}, pending_digest, stop);
+                if (stop.stop_requested())
+                    return reject("Saved-world validation cancelled.");
+                if (!mismatch.empty())
+                    return reject("inconsistent snapshot: " + mismatch);
+            }
+            return false;
+        }
+        std::map<std::string, MemberDigest> region_digests;
+        std::set<ChunkID> decoded_ids;
         constexpr std::size_t kMaxStagedRepairBytes = std::size_t{256} * 1024 * 1024;
         std::size_t staged_repair_bytes = 0;
         const bool promote_legacy_water = !indexed && authoritative_inventory != nullptr;
@@ -11186,6 +11315,7 @@ struct RegionLoad {
         // retains at most 4096 actual water sources plus their destinations.
         constexpr std::size_t kMaxLegacyWaterRecords = 4096;
         std::size_t legacy_bytes = 0;
+        std::vector<std::shared_ptr<Chunk>> legacy_water;
         std::sort(region_files.begin(), region_files.end());
         for (const auto& path : region_files) {
             if (stop.stop_requested())
@@ -11214,8 +11344,7 @@ struct RegionLoad {
                     // Complete validation must still admit cold payloads outside the retain set.
                     if (catalog_only && indexed && !retain) {
                         int chunk_rx = 0, chunk_rz = 0;
-                        WorldSaveService::region_coords_for_chunk(
-                            Chunk::decode_id(record.id), chunk_rx, chunk_rz);
+                        region_coords_for_chunk(Chunk::decode_id(record.id), chunk_rx, chunk_rz);
                         // O(1) work/storage per header (at most 65535 per admitted region).
                         // An id maps to exactly one region; ReadRegionFile rejects duplicate
                         // ids within it. Requiring that region also excludes duplicates across
@@ -11279,7 +11408,7 @@ struct RegionLoad {
                     if ((indexed || authoritative_inventory) && !facts.lattice_ok)
                         return reject("corrupt world chunk SDF lattice");
                     int chunk_rx = 0, chunk_rz = 0;
-                    WorldSaveService::region_coords_for_chunk(facts.coords, chunk_rx, chunk_rz);
+                    region_coords_for_chunk(facts.coords, chunk_rx, chunk_rz);
                     if (chunk_rx != rx || chunk_rz != rz || !decoded_ids.insert(record.id).second)
                         return reject("corrupt chunk region identity or duplicate id: " +
                                       Filesystem::GenericUtf8PathString(path));
@@ -11348,151 +11477,6 @@ struct RegionLoad {
                 }
             }
         }
-        return true;
-    }
-};
-
-} // namespace
-
-bool WorldSaveService::load_world_impl(WorldStreamingState& state,
-                                       const std::filesystem::path& save_dir,
-                                       std::vector<std::string>& errors,
-                                       const std::stop_token& stop,
-                                       const std::unordered_set<ChunkID>* retain_chunks,
-                                       bool regional_water,
-                                       std::vector<IVec3>* authoritative_inventory,
-                                       std::size_t* decoded_chunk_count,
-                                       bool catalog_only,
-                                       bool* payloads_verified,
-                                       luminumbra::ai::CreatureSnapshot* creatures,
-                                       SimulationPendingState* pending,
-                                       FarEditInventory* far_edits) const {
-    std::shared_ptr<SessionRoster> roster;
-    const detail::SnapshotReadOwnership ownership;
-    const SavedJsonReadScope json_reads;
-    DecodeCounter().fetch_add(1, std::memory_order_acq_rel);
-    ++SaveWork().world_decodes;
-    LUMIN_PROFILE_ZONE_N("File world load");
-    // Staging lives outside the strict region inventory. Each published file
-    // uses its file lock; the snapshot gate excludes partial indexed publication only.
-    state.clear();
-    if (payloads_verified)
-        *payloads_verified = false;
-    if (decoded_chunk_count)
-        *decoded_chunk_count = 0;
-    if (authoritative_inventory)
-        authoritative_inventory->clear();
-    const auto reject = [&state, &errors, authoritative_inventory, decoded_chunk_count](
-                            const std::string& message) {
-        state.clear();
-        if (decoded_chunk_count)
-            *decoded_chunk_count = 0;
-        if (authoritative_inventory)
-            authoritative_inventory->clear();
-        if (!message.empty())
-            errors.push_back(message);
-        return false;
-    };
-    try {
-        if (stop.stop_requested())
-            return reject("Saved-world validation cancelled.");
-        const auto metadata_path = save_dir / "world_info.json";
-        nlohmann::json metadata;
-        bool metadata_missing = false;
-        SavedJsonFailure json_failure = SavedJsonFailure::None;
-        if (!ReadSavedJson(metadata_path,
-                           SavedInputLimits::kMetadataBytes,
-                           metadata,
-                           metadata_missing,
-                           true,
-                           &json_failure,
-                           stop) ||
-            (!metadata_missing && !AdmitMetadata(metadata)))
-            return reject(
-                json_failure == SavedJsonFailure::Cancelled ? "Saved-world validation cancelled."
-                : json_failure == SavedJsonFailure::Malformed ||
-                        json_failure == SavedJsonFailure::Unreadable
-                    ? (json_failure == SavedJsonFailure::Malformed
-                           ? "corrupt world metadata: invalid JSON"
-                           : "corrupt world metadata: unreadable or non-regular input")
-                    : "Saved-input admission refused: unreadable or oversized world metadata.");
-        if (stop.stop_requested())
-            return reject("Saved-world validation cancelled.");
-        if (!metadata_missing) {
-            const auto metadata_error = CheckMetadataValue(metadata);
-            if (!metadata_error.empty())
-                return reject(metadata_error);
-        }
-        nlohmann::json manifest;
-        bool manifest_missing = false;
-        std::string manifest_bytes;
-        if (!ReadSavedJson(world_manifest_path(save_dir),
-                           SavedInputLimits::kManifestBytes,
-                           manifest,
-                           manifest_missing,
-                           false,
-                           &json_failure,
-                           stop,
-                           FormatGate{}.stable() ? &manifest_bytes : nullptr))
-            return reject(json_failure == SavedJsonFailure::Cancelled
-                              ? "Saved-world validation cancelled."
-                          : json_failure == SavedJsonFailure::Limit
-                              ? "Saved-input admission refused: world manifest compatibility limit."
-                              : "corrupt or unreadable world manifest");
-        if (!manifest_missing) {
-            const auto manifest_error = CheckManifestValue(manifest, manifest_bytes);
-            if (!manifest_error.empty())
-                return reject(manifest_error);
-        }
-        SnapshotIndex snapshot_index;
-        if (!read_snapshot_index(save_dir, snapshot_index, &errors, stop))
-            return reject("inconsistent snapshot: corrupt snapshot index");
-        if (!World::ValidateFarOverlayDirectory(save_dir, &errors, &snapshot_index, stop))
-            return reject("");
-        const bool indexed = snapshot_index.generation != 0;
-        const bool requires_index =
-            (!metadata_missing && (metadata.at("container_version") == kIndexedMetadataVersion ||
-                                   metadata.contains("snapshotFormat"))) ||
-            (!manifest_missing && manifest.at("schema") == kIndexedWorldManifestSchema);
-        if (!indexed && requires_index)
-            return reject("inconsistent snapshot: index missing");
-        auto inventory =
-            ReadWorldPersistenceInventory(save_dir, stop, !metadata_missing || !manifest_missing);
-        if (!inventory.directories_present)
-            return false;
-        SimulationPendingState staged_pending;
-        MemberDigest pending_digest;
-        if (const auto refused = AdmitPendingMember(save_dir,
-                                                    snapshot_index,
-                                                    indexed,
-                                                    pending != nullptr,
-                                                    staged_pending,
-                                                    pending_digest,
-                                                    stop);
-            !refused.empty())
-            return reject(refused);
-        if (!inventory.present) {
-            // An index-only region directory is still an indexed snapshot: verify it before
-            // reporting a clean miss, or tampered metadata/energy would go unnoticed.
-            if (indexed) {
-                const std::string mismatch =
-                    VerifySnapshotIndex(save_dir, snapshot_index, {}, pending_digest, stop);
-                if (stop.stop_requested())
-                    return reject("Saved-world validation cancelled.");
-                if (!mismatch.empty())
-                    return reject("inconsistent snapshot: " + mismatch);
-            }
-            return false;
-        }
-        RegionLoad regions{indexed,
-                           retain_chunks,
-                           regional_water,
-                           authoritative_inventory,
-                           decoded_chunk_count,
-                           catalog_only,
-                           far_edits};
-        if (!regions.Read(state, inventory.region_files, errors, stop, reject))
-            return false;
         {
             const std::shared_lock pair(ClockPairPublicationMutex());
             world::ActiveRegionLedger ledger;
@@ -11572,8 +11556,8 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
         if (stop.stop_requested())
             return reject("Saved-world validation cancelled.");
         if (indexed) {
-            const std::string mismatch = VerifySnapshotIndex(
-                save_dir, snapshot_index, regions.region_digests, pending_digest, stop);
+            const std::string mismatch =
+                VerifySnapshotIndex(save_dir, snapshot_index, region_digests, pending_digest, stop);
             if (stop.stop_requested())
                 return reject("Saved-world validation cancelled.");
             if (!mismatch.empty())
@@ -11585,7 +11569,6 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
             return reject("Saved-world validation cancelled.");
         // Stable packed-id order also makes the selected fallback independent
         // of container order. Admission covers every source before any publication.
-        auto& legacy_water = regions.legacy_water;
         if (!legacy_water.empty()) {
             std::sort(
                 legacy_water.begin(), legacy_water.end(), [](const auto& lhs, const auto& rhs) {

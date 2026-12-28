@@ -111,6 +111,10 @@ TEST(PlayerBodyContinuation, HeldItemKeepsSerialAndCellCharge) {
     ASSERT_TRUE(DecodeContinuation(std::span(plain.bytes).first(plain.size), version, restored));
     EXPECT_EQ(restored, input);
 
+    if (!input.held || !input.held->retained) {
+        FAIL() << "missing held retained state";
+        return;
+    }
     auto& state = input.held->retained->state;
     state.condition = 80;
     state.tool_serial = 0x0102030405060708ULL;
@@ -125,6 +129,10 @@ TEST(PlayerBodyContinuation, HeldItemKeepsSerialAndCellCharge) {
     ASSERT_EQ(marked.size, plain.size + kExtension);
     ASSERT_TRUE(DecodeContinuation(std::span(marked.bytes).first(marked.size), version, restored));
     EXPECT_EQ(restored, input);
+    if (!restored.held || !restored.held->retained) {
+        FAIL() << "missing restored held retained state";
+        return;
+    }
     EXPECT_EQ(restored.held->retained->state.cell.charge, 0x2122);
 
     // The extension is announced only by the held flag; a plain held item (flag 1) and a body

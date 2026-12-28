@@ -208,6 +208,42 @@ protected:
     }
 };
 
+void CheckResetGhosting(const Motion::Fixture& fixture,
+                        const Motion::Reference& reference,
+                        const Motion::LumaSequence& resolved,
+                        const nlohmann::json& limits) {
+    using namespace Motion;
+    // The caller checks the reset frame against the clean image. Post-reset frames run
+    // the production TaauPass (with sharpenLuma on stationary pixels and bilinear upsampling
+    // on render-scale changes), so bound error against the shader's own clamp envelope while
+    // requiring zero ghosting trails at native scale and zero error on unaffected fixtures.
+    const auto frames = MeasureGhostingFrames(reference, resolved);
+    if (!frames)
+        FAIL() << "Could not measure ghosting for " << fixture.name;
+    const auto& bound = limits.at(
+        std::string(fixture.name) == "world_change" ? "camera_cut" : std::string(fixture.name));
+    const bool upscaled = fixture.reset == HistoryReset::RenderScaleChange;
+    const bool sharpens_stationary =
+        fixture.reset == HistoryReset::Teleport || fixture.reset == HistoryReset::WorldSwap;
+    const GhostingMetrics allowed{.trail_px = upscaled ? 4 : bound.at("trail_px").get<int>(),
+                                  .max_error = upscaled ? 8
+                                               : sharpens_stationary
+                                                   ? std::max(bound.at("max_error").get<int>(), 6)
+                                                   : bound.at("max_error").get<int>()};
+    int over = 0;
+    std::string summary;
+    for (std::size_t i = 0; i < frames->size(); ++i) {
+        const auto& metrics = (*frames)[i];
+        const bool ok = metrics.within(allowed);
+        over += ok ? 0 : 1;
+        if (!ok) {
+            summary += " f" + std::to_string(i) + "(err=" + std::to_string(metrics.max_error) +
+                       ",trail=" + std::to_string(metrics.trail_px) + ")";
+        }
+    }
+    EXPECT_LE(over, 1) << "more than one frame is over the committed ghosting limit:" << summary;
+}
+
 // Real TAAU on the analytical fixtures. The reference and GPU readback stay
 // separate so the reviewer can remeasure every pixel after moving the bundle.
 TEST_F(GlassMotion, HiddenResetSequences) {
@@ -246,6 +282,8 @@ TEST_F(GlassMotion, HiddenResetSequences) {
             .at("fixtures");
     for (const auto fixture : cases) {
         SCOPED_TRACE(std::string(fixture.name));
+        if (!fixture.reset)
+            FAIL() << "Expected a history reset for " << fixture.name;
         const auto script = fixture.reset == HistoryReset::WorldSwap ? MakeWorldChangeScript()
                                                                      : MakeScript(fixture);
         const auto reference = Rasterize(script);
@@ -345,35 +383,7 @@ TEST_F(GlassMotion, HiddenResetSequences) {
                 ASSERT_TRUE(SavePlane(*root, prefix + "-resolved", w, h, resolved[i]));
             }
         }
-        // The reset frame itself is exact (checked above against clean). Post-reset frames run
-        // the production TaauPass (with sharpenLuma on stationary pixels and bilinear upsampling
-        // on render-scale changes), so bound error against the shader's own clamp envelope while
-        // requiring zero ghosting trails at native scale and zero error on unaffected fixtures.
-        const auto frames = MeasureGhostingFrames(reference, resolved);
-        ASSERT_TRUE(frames);
-        const auto& bound = limits.at(
-            std::string(fixture.name) == "world_change" ? "camera_cut" : std::string(fixture.name));
-        const bool upscaled = fixture.reset == HistoryReset::RenderScaleChange;
-        const bool sharpens_stationary =
-            fixture.reset == HistoryReset::Teleport || fixture.reset == HistoryReset::WorldSwap;
-        const GhostingMetrics allowed{
-            .trail_px = upscaled ? 4 : bound.at("trail_px").get<int>(),
-            .max_error = upscaled              ? 8
-                         : sharpens_stationary ? std::max(bound.at("max_error").get<int>(), 6)
-                                               : bound.at("max_error").get<int>()};
-        int over = 0;
-        std::string summary;
-        for (std::size_t i = 0; i < frames->size(); ++i) {
-            const auto& metrics = (*frames)[i];
-            const bool ok = metrics.within(allowed);
-            over += ok ? 0 : 1;
-            if (!ok) {
-                summary += " f" + std::to_string(i) + "(err=" + std::to_string(metrics.max_error) +
-                           ",trail=" + std::to_string(metrics.trail_px) + ")";
-            }
-        }
-        EXPECT_LE(over, 1) << "more than one frame is over the committed ghosting limit:"
-                           << summary;
+        ASSERT_NO_FATAL_FAILURE(CheckResetGhosting(fixture, reference, resolved, limits));
     }
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);

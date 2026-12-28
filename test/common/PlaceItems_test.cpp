@@ -334,7 +334,8 @@ TEST_F(PlaceItemsTest, APlacedItemThatAHandHadAgesOutLikeAnyDroppedOne) {
     // Both ways out of a hand: dropped on the ground and let go on a surface.
     auto first = session->TakeGroundObject(handled[0]);
     auto second = session->TakeGroundObject(handled[1]);
-    ASSERT_TRUE(first.has_value() && second.has_value());
+    if (!first || !second)
+        FAIL() << "Both placed items must be picked up before returning them";
     first->x_mm = 2000;
     first->z_mm = 1000;
     first->y_mm = 0;

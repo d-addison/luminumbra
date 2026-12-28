@@ -20,8 +20,15 @@ AllocationState& Allocations() noexcept {
     return state;
 }
 
-std::atomic<std::size_t> g_process_scope_depth{0};
-std::atomic<std::size_t> g_process_allocation_calls{0};
+std::atomic<std::size_t>& ProcessScopeDepth() noexcept {
+    static std::atomic<std::size_t> depth{0};
+    return depth;
+}
+
+std::atomic<std::size_t>& ProcessAllocationCalls() noexcept {
+    static std::atomic<std::size_t> calls{0};
+    return calls;
+}
 
 void FreeAligned(void* storage) noexcept {
 #if defined(_WIN32)
@@ -126,8 +133,8 @@ void RecordAllocation() noexcept {
     auto& state = Allocations();
     if (state.enabled)
         ++state.calls;
-    if (g_process_scope_depth.load(std::memory_order_relaxed) != 0)
-        g_process_allocation_calls.fetch_add(1, std::memory_order_relaxed);
+    if (ProcessScopeDepth().load(std::memory_order_relaxed) != 0)
+        ProcessAllocationCalls().fetch_add(1, std::memory_order_relaxed);
 }
 
 AllocationScope::AllocationScope() {
@@ -143,15 +150,15 @@ std::size_t AllocationScope::calls() const {
 }
 
 ProcessAllocationScope::ProcessAllocationScope() {
-    g_process_scope_depth.fetch_add(1, std::memory_order_acq_rel);
-    m_start = g_process_allocation_calls.load(std::memory_order_acquire);
+    ProcessScopeDepth().fetch_add(1, std::memory_order_acq_rel);
+    m_start = ProcessAllocationCalls().load(std::memory_order_acquire);
 }
 
 ProcessAllocationScope::~ProcessAllocationScope() {
-    g_process_scope_depth.fetch_sub(1, std::memory_order_acq_rel);
+    ProcessScopeDepth().fetch_sub(1, std::memory_order_acq_rel);
 }
 
 std::size_t ProcessAllocationScope::calls() const noexcept {
-    return g_process_allocation_calls.load(std::memory_order_acquire) - m_start;
+    return ProcessAllocationCalls().load(std::memory_order_acquire) - m_start;
 }
 } // namespace Luminumbra::TestSupport

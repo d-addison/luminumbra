@@ -102,6 +102,15 @@ protected:
         }
     }
 
+    void AdvanceSerialWater(GameSession& serial);
+    static void
+    AdvanceWaterPeer(GameSession& peer, Luminumbra::JobSystem& pool, bool require_worker);
+    void CheckWaterContinuation(GameSession& serial,
+                                GameSession& host,
+                                GameSession& loaded,
+                                GameSession& guest,
+                                Luminumbra::JobSystem& guest_jobs);
+
     static std::string Hash(GameSession& game) {
         const auto result = game.CaptureAuthorityHashes({}, P::AuthorityCaptureParts::Composite);
         if (!result.capture.has_value())
@@ -460,7 +469,7 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterWorkersFollowFundedInteriors) {
         for (std::size_t index = 0; index < 3; ++index) {
             auto chunk = Support::SchedulerChunk(index, 16);
             below_crests.push_back(chunk->get_id());
-            ASSERT_TRUE(below->GetWorldSystem()->adopt_streamed_chunk(std::move(chunk)));
+            ASSERT_TRUE(below->GetWorldSystem()->adopt_streamed_chunk(chunk));
         }
         std::sort(below_crests.begin(), below_crests.end());
         below->GetWorldSystem()->debug_set_waterfall_crest_columns(below_crests);
@@ -502,6 +511,65 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterWorkersFollowFundedInteriors) {
     }
 }
 
+void RuntimeCheckpointTest::AdvanceSerialWater(GameSession& serial) {
+    // A tick entered on another pool's worker must use the serial interior loop.
+    // Both worlds retain the ordinary weather and wind wiring and live I/O pools.
+    std::uint32_t advanced = 0;
+    jobs.wait(jobs.dispatch_batch({[&] {
+        advanced = serial.TickSimulation(serial.GetSimulationClock().fixed_dt());
+    }}));
+    ASSERT_EQ(advanced, 1u);
+    ASSERT_FALSE(serial.GetRegionSchedulerFault());
+    ASSERT_EQ(serial.GetWaterSystem()->regional_worker_cells(), 0u);
+}
+
+void RuntimeCheckpointTest::AdvanceWaterPeer(GameSession& peer,
+                                             Luminumbra::JobSystem& pool,
+                                             bool require_worker) {
+    if (!require_worker) {
+        Advance(peer);
+        return;
+    }
+    ASSERT_TRUE(peer.GetFieldPages().has_ambient());
+    ASSERT_TRUE(peer.CanSampleRegionalWeatherInParallel());
+    ASSERT_NO_FATAL_FAILURE(WaitForPoolIdle(pool));
+    const WaterWorkerGate gate(peer);
+    ASSERT_NO_FATAL_FAILURE(Advance(peer));
+    EXPECT_EQ(peer.GetWaterSystem()->regional_work().visits.size(), 7u);
+    EXPECT_TRUE(gate.Checked());
+    EXPECT_TRUE(gate.Claimed());
+}
+
+void RuntimeCheckpointTest::CheckWaterContinuation(GameSession& serial,
+                                                   GameSession& host,
+                                                   GameSession& loaded,
+                                                   GameSession& guest,
+                                                   Luminumbra::JobSystem& guest_jobs) {
+    std::size_t loaded_cells = 0, joined_cells = 0;
+    for (int step = 0; step < 6; ++step) {
+        SCOPED_TRACE(step);
+        ASSERT_NO_FATAL_FAILURE(AdvanceSerialWater(serial));
+        const auto& work = serial.GetWaterSystem()->regional_work();
+        ASSERT_GT(work.water_cells, 0u);
+        EXPECT_LE(work.total_cells, 4096u);
+        const auto ledger = serial.GetActiveRegionLedger().encode();
+        const auto chunks = serial.ComputeChunkStateHash();
+        const auto authority = Hash(serial);
+        for (auto* peer : {&host, &loaded, &guest}) {
+            ASSERT_NO_FATAL_FAILURE(AdvanceWaterPeer(
+                *peer, peer == &host ? jobs : guest_jobs, step == 0 && peer != &host));
+            EXPECT_EQ(peer->GetWaterSystem()->regional_work(), work);
+            EXPECT_EQ(peer->GetActiveRegionLedger().encode(), ledger);
+            EXPECT_EQ(peer->ComputeChunkStateHash(), chunks);
+            EXPECT_EQ(Hash(*peer), authority);
+        }
+        loaded_cells += loaded.GetWaterSystem()->regional_worker_cells();
+        joined_cells += guest.GetWaterSystem()->regional_worker_cells();
+    }
+    EXPECT_GT(loaded_cells, 0u);
+    EXPECT_GT(joined_cells, 0u);
+}
+
 TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
     Luminumbra::JobSystem guest_jobs;
     guest_jobs.startup(4);
@@ -522,37 +590,11 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
     };
     set_crest(*host);
     set_crest(*serial);
-    // A tick entered on another pool's worker must use the serial interior loop.
-    // Both worlds retain the ordinary weather and wind wiring and live I/O pools.
-    const auto advance_serial = [&] {
-        std::uint32_t advanced = 0;
-        jobs.wait(jobs.dispatch_batch({[&] {
-            advanced = serial->TickSimulation(serial->GetSimulationClock().fixed_dt());
-        }}));
-        ASSERT_EQ(advanced, 1u);
-        ASSERT_FALSE(serial->GetRegionSchedulerFault());
-        ASSERT_EQ(serial->GetWaterSystem()->regional_worker_cells(), 0u);
-    };
-    const auto advance_peer =
-        [](GameSession& peer, Luminumbra::JobSystem& pool, bool require_worker) {
-            if (!require_worker) {
-                Advance(peer);
-                return;
-            }
-            ASSERT_TRUE(peer.GetFieldPages().has_ambient());
-            ASSERT_TRUE(peer.CanSampleRegionalWeatherInParallel());
-            ASSERT_NO_FATAL_FAILURE(WaitForPoolIdle(pool));
-            const WaterWorkerGate gate(peer);
-            ASSERT_NO_FATAL_FAILURE(Advance(peer));
-            EXPECT_EQ(peer.GetWaterSystem()->regional_work().visits.size(), 7u);
-            EXPECT_TRUE(gate.Checked());
-            EXPECT_TRUE(gate.Claimed());
-        };
     std::size_t host_cells = 0;
     for (int step = 0; step < 4; ++step) {
-        ASSERT_NO_FATAL_FAILURE(advance_serial());
+        ASSERT_NO_FATAL_FAILURE(AdvanceSerialWater(*serial));
         // The first tick installs the regional weather binding.
-        ASSERT_NO_FATAL_FAILURE(advance_peer(*host, jobs, step == 1));
+        ASSERT_NO_FATAL_FAILURE(AdvanceWaterPeer(*host, jobs, step == 1));
         ASSERT_TRUE(host->GetFieldPages().has_ambient());
         host_cells += host->GetWaterSystem()->regional_worker_cells();
         EXPECT_EQ(host->GetWaterSystem()->regional_work(),
@@ -612,29 +654,7 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
     set_crest(guest);
     ASSERT_EQ(Hash(guest), Hash(*host));
     ASSERT_EQ(Hash(*loaded), Hash(*host));
-    std::size_t loaded_cells = 0, joined_cells = 0;
-    for (int step = 0; step < 6; ++step) {
-        SCOPED_TRACE(step);
-        ASSERT_NO_FATAL_FAILURE(advance_serial());
-        const auto& work = serial->GetWaterSystem()->regional_work();
-        ASSERT_GT(work.water_cells, 0u);
-        EXPECT_LE(work.total_cells, 4096u);
-        const auto ledger = serial->GetActiveRegionLedger().encode();
-        const auto chunks = serial->ComputeChunkStateHash();
-        const auto authority = Hash(*serial);
-        for (auto* peer : {host.get(), loaded.get(), &guest}) {
-            ASSERT_NO_FATAL_FAILURE(advance_peer(
-                *peer, peer == host.get() ? jobs : guest_jobs, step == 0 && peer != host.get()));
-            EXPECT_EQ(peer->GetWaterSystem()->regional_work(), work);
-            EXPECT_EQ(peer->GetActiveRegionLedger().encode(), ledger);
-            EXPECT_EQ(peer->ComputeChunkStateHash(), chunks);
-            EXPECT_EQ(Hash(*peer), authority);
-        }
-        loaded_cells += loaded->GetWaterSystem()->regional_worker_cells();
-        joined_cells += guest.GetWaterSystem()->regional_worker_cells();
-    }
-    EXPECT_GT(loaded_cells, 0u);
-    EXPECT_GT(joined_cells, 0u);
+    ASSERT_NO_FATAL_FAILURE(CheckWaterContinuation(*serial, *host, *loaded, guest, guest_jobs));
 }
 
 TEST_F(RuntimeCheckpointTest, PopulatedWetContinuation) {

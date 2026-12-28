@@ -841,8 +841,10 @@ TEST_F(PlayerChoicesTest, SavedToolChordWorksInEitherReleaseOrder) {
     config_.user().pad_binds["NextTool"] = "RightBumper+X";
     pad_.SetBindings(ResolvePadBindings(config_));
     const auto chord = PadBindingOf(pad_.Bindings(), InputAction::NextTool);
-    ASSERT_TRUE(chord);
-    ASSERT_TRUE(chord->modifier);
+    if (!chord || !chord->modifier)
+        FAIL() << "Expected the saved NextTool chord with a modifier";
+    const auto modifier = *chord->modifier;
+    const auto button = chord->button;
     EXPECT_EQ(bridge_.GetPadBinding("NextTool"), PadBindingLabel(chord));
     EXPECT_TRUE(bridge_.GetKeybindStatus().empty());
     PadFrame({});
@@ -850,13 +852,13 @@ TEST_F(PlayerChoicesTest, SavedToolChordWorksInEitherReleaseOrder) {
     PadFrame({});
     EXPECT_EQ(pad_.Tool(), Client::Input::PadTool::Hands);
     for (const auto action : {InputAction::FarmPlant, InputAction::TerrainDig}) {
-        PadFrame({*chord->modifier});
-        EXPECT_FALSE(PadFrame({*chord->modifier, chord->button}).pressed.any());
+        PadFrame({modifier});
+        EXPECT_FALSE(PadFrame({modifier, button}).pressed.any());
         if (action == InputAction::FarmPlant) {
-            EXPECT_FALSE(PadFrame({chord->button}).held.any());
+            EXPECT_FALSE(PadFrame({button}).held.any());
             EXPECT_TRUE(PadFrame({}).pressed.test(At(InputAction::NextTool)));
         } else {
-            EXPECT_TRUE(PadFrame({*chord->modifier}).pressed.test(At(InputAction::NextTool)));
+            EXPECT_TRUE(PadFrame({modifier}).pressed.test(At(InputAction::NextTool)));
             EXPECT_FALSE(PadFrame({}).pressed.any());
         }
         EXPECT_EQ(pad_.Tool(), Client::Input::ToolOf(action));
@@ -1544,7 +1546,8 @@ TEST(PlayerChoicesRules, AnUnsafeSavedBumperDoesNotDisplaceCyclingOrUnrelatedSwa
     EXPECT_EQ(pad.Get(InputAction::Jump), GamepadButton::A);
     EXPECT_EQ(pad.Get(InputAction::ToggleFreeCamera), GamepadButton::DpadUp);
     const auto next = PadBindingOf(pad, InputAction::NextTool);
-    ASSERT_TRUE(next);
+    if (!next)
+        FAIL() << "Expected a NextTool binding after rejecting the unsafe bumper assignment";
     EXPECT_FALSE(next->modifier);
     EXPECT_EQ(next->button, GamepadButton::RightBumper);
     EXPECT_EQ(pad.Get(InputAction::InteractOther), GamepadButton::DpadUp);

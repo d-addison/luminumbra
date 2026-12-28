@@ -978,7 +978,8 @@ TEST(KitBrowser, WaitingDropsLeaveRoomForGroundItemsAndSettleAsFound) {
     KitBrowser browser;
     Load(browser);
     const auto cup = browser.Part("salvage-v1", "tin_cup", browser.Kits().at("salvage-v1").pin);
-    ASSERT_TRUE(cup && cup->draws);
+    if (!cup || !cup->draws)
+        FAIL() << "Expected tin_cup draw data";
     ASSERT_FALSE(cup->draws->draws.empty());
     Client::App::HeldDraws items([&](std::uint32_t) { return cup; });
     Client::App::KitGroundDraws placed;
