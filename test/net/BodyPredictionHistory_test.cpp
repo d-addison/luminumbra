@@ -475,6 +475,37 @@ TEST(BodyPredictionHistory, ControlChange) {
     EXPECT_EQ(next->owner(), State(group));
 }
 
+TEST(BodyPredictionHistory, SessionChange) {
+    net::BodyPrediction prediction(Group(), kOwner, kProfileEpoch, Static);
+    ASSERT_EQ(prediction.RecordInput(Input(1)), Status::Predicted);
+    ASSERT_EQ(prediction.RecordInput(Input(2, 1)), Status::Predicted);
+    // Input recorded while suspended is normally replayed. Not across a reconnect.
+    prediction.Suspend(Status::MissingProxy);
+    ASSERT_EQ(prediction.RecordInput(Input(3)), Status::Suspended);
+    EXPECT_FALSE(prediction.BeginSession(4));
+    EXPECT_FALSE(prediction.BeginSession(3));
+    EXPECT_EQ(prediction.buffered(), 1u);
+    ASSERT_TRUE(prediction.BeginSession(5));
+    EXPECT_TRUE(prediction.suspended());
+    EXPECT_EQ(prediction.buffered(), 0u);
+    EXPECT_EQ(prediction.owner().session_epoch, 5u);
+    EXPECT_EQ(prediction.RecordInput(Input(4)), Status::Invalid) << "old epoch";
+
+    auto world = Group();
+    for (std::uint64_t tick = 1; tick <= 6; ++tick)
+        Step(world, Input(tick));
+    const auto stale = Correction(world);
+    EXPECT_EQ(prediction.Reconcile(6, stale, true).status, Status::Invalid);
+    auto& ledger = world.Find(kOwner)->ledger;
+    auto state = ledger.state();
+    state.session_epoch = 5;
+    ledger = body::IntentLedger(state);
+    EXPECT_EQ(prediction.Reconcile(6, Correction(world), true).status, Status::Baseline);
+    auto input = Input(7);
+    input.session_epoch = 5;
+    EXPECT_EQ(prediction.RecordInput(input), Status::Predicted);
+}
+
 TEST(BodyPredictionHistory, Remotes) {
     // A frontier gap defers the start to the next live tick. The same edge
     // must never present a second provisional event there.

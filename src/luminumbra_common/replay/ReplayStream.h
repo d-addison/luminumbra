@@ -43,6 +43,7 @@
 
 #include "../HashCheckpoint.h"
 #include "../core/IntegerPrimitives.h"
+#include "../mods/PackageIdentity.h"
 #include "../world/AuthorityBootDescriptor.h"
 #include "RegionScheduleTrace.h"
 
@@ -74,6 +75,9 @@ inline constexpr std::uint16_t kLrec1WeatherElidedVersion = 8;
 // Consumed body ticks and boot descriptor v2. Version 10 is diagnostic only.
 inline constexpr std::uint16_t kLrec1BodyVersion = 9;
 inline constexpr std::uint16_t kLrec1BodyElidedVersion = 10;
+// In the file only: a header with a package list, which holds one of the versions above.
+// ReplayHeader::version is always that inner version. Without packages, files keep it too.
+inline constexpr std::uint16_t kLrec1PackagesVersion = 11;
 [[nodiscard]] inline bool BodyVersion(std::uint16_t version) {
     return version == kLrec1BodyVersion || version == kLrec1BodyElidedVersion;
 }
@@ -135,6 +139,8 @@ struct ReplayHeader {
     std::optional<world::AuthorityBootDescriptor> authority_boot = std::nullopt;
     // Canonical WSC1, at most 856 bytes; present only in versions 7/8.
     std::string weather_schedule;
+    // The script packages of the session, in load order. Playback needs the same ones.
+    std::vector<luminumbra::mods::PackageIdentity> packages = {};
 
     [[nodiscard]] const BodyReplayBoot* BodyBoot() const {
         if (!authority_boot.has_value() || !authority_boot->bodies.has_value())

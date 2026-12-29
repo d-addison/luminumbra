@@ -1,12 +1,13 @@
 #include "PhysicsSystem.h"
 #include "../../../include/luminumbra/core/Types.h"
+#include "../body/BodyContinuation.h"
 #include "../body/CollisionView.h"
+#include "../world/CharacterOwner.h"
 #include "../world/Chunk.h"
-#include "../world/GameSession.h"
-#include "../world/PlayerAvatar.h"
 #include "PhysicsSweepGather.h"
 #include "SHIELD_WorldSystem.h"
 #include "world/TerrainCollision.h"
+#include "world/TerrainSpawn.h"
 
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
@@ -23,12 +24,15 @@
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/PhysicsMaterial.h>
 #include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/EmptyShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Constraints/ContactConstraintManager.h>
 #include <Jolt/Physics/StateRecorder.h>
 #include <Jolt/RegisterTypes.h>
@@ -1211,9 +1215,13 @@ void SetOwnerVelocityWithoutActivation(JPH::PhysicsSystem& system,
 } // namespace
 
 namespace {
+constexpr float kSmallestRockHalf = 0.01f;
+// A body sweep stays well inside this distance from its owner.
+constexpr float kRockViewReach = 8.0f;
+
 // One static shape per column preserves the private body pool and saved IDs.
 // Regional shapes are column-relative; legacy shapes bake in their world origin.
-JPH::ShapeSettings::ShapeResult TerrainShape(const body::ViewColumn& column) {
+JPH::ShapeSettings::ShapeResult GroundShape(const body::ViewColumn& column) {
     if (!column.layers) {
         JPH::HeightFieldShapeSettings settings(
             column.heights.data(),
@@ -1360,13 +1368,23 @@ JPH::ShapeSettings::ShapeResult TerrainShape(const body::ViewColumn& column) {
                 JPH::Vec3::sReplicate(0.5f))
             .ToInt();
     };
+    // Jolt collides with the quantized corners, and its narrow phase asserts on a face normal
+    // near zero. A sliver that passes the test on the exact corners can fail it there.
+    const auto flat_when_quantized = [&](JPH::UVec4 q0, JPH::UVec4 q1, JPH::UVec4 q2) {
+        const auto corner = [&](JPH::UVec4 q) {
+            return JPH::Vec3(q.ToFloat()) / compress_scale;
+        };
+        const JPH::Vec3 first = corner(q0);
+        return (corner(q1) - first).Cross(corner(q2) - first).IsNearZero(2.0e-12f);
+    };
     bool removed_any = false;
     for (int t = static_cast<int>(settings.mIndexedTriangles.size()) - 1; t >= 0; --t) {
         const JPH::IndexedTriangle& tri = settings.mIndexedTriangles[static_cast<std::size_t>(t)];
         const JPH::UVec4 q0 = quantize(tri.mIdx[0]);
         const JPH::UVec4 q1 = quantize(tri.mIdx[1]);
         const JPH::UVec4 q2 = quantize(tri.mIdx[2]);
-        if (tri.IsDegenerate(settings.mTriangleVertices) || q0 == q1 || q1 == q2 || q0 == q2) {
+        if (tri.IsDegenerate(settings.mTriangleVertices) || q0 == q1 || q1 == q2 || q0 == q2 ||
+            flat_when_quantized(q0, q1, q2)) {
             settings.mIndexedTriangles[static_cast<std::size_t>(t)] =
                 settings.mIndexedTriangles.back();
             settings.mIndexedTriangles.pop_back();
@@ -1386,6 +1404,128 @@ JPH::ShapeSettings::ShapeResult TerrainShape(const body::ViewColumn& column) {
         result = fallback.Create();
     }
     return result;
+}
+
+JPH::ShapeSettings::ShapeResult RockShapeOf(const body::RockSolid& solid, float scale) {
+    switch (solid.kind) {
+        case body::RockSolid::Kind::Sphere:
+            return JPH::SphereShapeSettings(solid.radius * scale).Create();
+        case body::RockSolid::Kind::Capsule:
+            return JPH::CapsuleShapeSettings(solid.half_height * scale, solid.radius * scale)
+                .Create();
+        case body::RockSolid::Kind::Hull: {
+            JPH::Array<JPH::Vec3> points;
+            points.reserve(solid.points.size());
+            // Relative to the box centre, so every kind is placed the same way.
+            const glm::vec3 center = body::BoxOf(solid).center;
+            for (const auto& point : solid.points) {
+                const glm::vec3 local = (point - center) * scale;
+                points.emplace_back(local.x, local.y, local.z);
+            }
+            auto hull = JPH::ConvexHullShapeSettings(points).Create();
+            if (!hull.HasError() && hull.Get())
+                return hull;
+            break; // flat or degenerate points: use the box
+        }
+        case body::RockSolid::Kind::Box:
+            break;
+    }
+    const glm::vec3 half =
+        glm::max(body::BoxOf(solid).half_extents * scale, glm::vec3(kSmallestRockHalf));
+    const float convex = std::min(0.05f, std::min({half.x, half.y, half.z}) * 0.5f);
+    return JPH::BoxShapeSettings(JPH::Vec3(half.x, half.y, half.z), convex).Create();
+}
+
+// Rocks join the column's own static shape. They need no body of their own, so body
+// allocation order and saved body IDs stay the same.
+JPH::ShapeSettings::ShapeResult TerrainShape(const body::ViewColumn& column) {
+    auto ground = GroundShape(column);
+    if (!column.rocks || ground.HasError() || !ground.Get())
+        return ground;
+    JPH::StaticCompoundShapeSettings settings;
+    if (ground.Get()->GetSubType() != JPH::EShapeSubType::Empty)
+        settings.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), ground.Get());
+    const JPH::Vec3 corner(static_cast<float>(column.x * CHUNK_SIZE_X),
+                           0.0f,
+                           static_cast<float>(column.z * CHUNK_SIZE_Z));
+    for (const auto& pose : column.rocks->poses) {
+        const auto turn = JPH::Quat::sRotation(JPH::Vec3::sAxisY(), pose.yaw);
+        const JPH::Vec3 origin = corner + JPH::Vec3(pose.origin.x, pose.origin.y, pose.origin.z);
+        for (const auto& solid : (*column.rocks->shapes)[pose.shape].solids) {
+            const auto shape = RockShapeOf(solid, pose.scale);
+            if (shape.HasError() || !shape.Get())
+                return shape;
+            const glm::vec3 center = body::BoxOf(solid).center * pose.scale;
+            settings.AddShape(
+                origin + turn * JPH::Vec3(center.x, center.y, center.z), turn, shape.Get());
+        }
+    }
+    return settings.Create();
+}
+
+bool SameRocks(const body::ColumnRocksPtr& a, const body::ColumnRocksPtr& b) {
+    return a == b || (a && b && a->digest == b->digest);
+}
+
+// The nearest rocks to the covered owners, as solids for the body controller. The result
+// is a function of the view alone: distance decides, and the key breaks a tie.
+void AppendRocks(body::PreparedCollisionView& view) {
+    struct Near {
+        float distance = 0.0f;
+        body::SolidDescriptor solid;
+    };
+    std::vector<Near> nearest;
+    for (std::size_t c = 0; c < view.column_count; ++c) {
+        const auto& column = view.columns[c];
+        if (!column.rocks)
+            continue;
+        const glm::vec3 corner(static_cast<float>(column.x * CHUNK_SIZE_X),
+                               0.0f,
+                               static_cast<float>(column.z * CHUNK_SIZE_Z));
+        const auto& poses = column.rocks->poses;
+        for (std::size_t p = 0; p < poses.size(); ++p) {
+            const auto& pose = poses[p];
+            const float sine = std::sin(pose.yaw);
+            const float cosine = std::cos(pose.yaw);
+            const auto& solids = (*column.rocks->shapes)[pose.shape].solids;
+            for (std::size_t s = 0; s < solids.size(); ++s) {
+                const auto box = body::BoxOf(solids[s]);
+                const glm::vec3 local = box.center * pose.scale;
+                Near entry;
+                entry.solid.key = {body::kRockProvider | static_cast<std::uint32_t>(p << 4 | s),
+                                   static_cast<std::uint32_t>(column.x),
+                                   static_cast<std::uint32_t>(column.z)};
+                entry.solid.center = corner + pose.origin +
+                                     glm::vec3(cosine * local.x + sine * local.z,
+                                               local.y,
+                                               cosine * local.z - sine * local.x);
+                entry.solid.half_extents =
+                    glm::max(box.half_extents * pose.scale, glm::vec3(kSmallestRockHalf));
+                entry.solid.yaw = pose.yaw;
+                const float reach = glm::length(entry.solid.half_extents);
+                entry.distance = std::numeric_limits<float>::max();
+                for (std::size_t o = 0; o < view.owner_count; ++o) {
+                    if (view.owners[o].state == body::OwnerState::Covered)
+                        entry.distance = std::min(
+                            entry.distance,
+                            glm::distance(view.owners[o].anchor, entry.solid.center) - reach);
+                }
+                if (entry.distance <= kRockViewReach)
+                    nearest.push_back(entry);
+            }
+        }
+    }
+    std::ranges::sort(nearest, [](const Near& left, const Near& right) {
+        return left.distance != right.distance ? left.distance < right.distance
+                                               : left.solid.key < right.solid.key;
+    });
+    for (const auto& entry : nearest) {
+        if (view.solid_count >= view.solids.size())
+            break;
+        view.solids[view.solid_count++] = entry.solid;
+    }
+    const auto solids = std::span(view.solids).first(view.solid_count);
+    std::ranges::sort(solids, {}, &body::SolidDescriptor::key);
 }
 
 bool SameLayers(const body::TerrainLayerPtr& a, const body::TerrainLayerPtr& b) {
@@ -1455,6 +1595,12 @@ void PhysicsSystem::set_world_system(const SHIELD_WorldSystem* world_system) {
         clear_simulation_collisions();
     }
     m_world_system = world_system;
+}
+
+glm::vec3 PhysicsSystem::feet_clear_of_rocks(const glm::vec3& feet) const {
+    if (!m_world_system)
+        return feet;
+    return World::GroundClearOfRocks(*m_world_system, feet).value_or(feet);
 }
 
 void PhysicsSystem::clear_simulation_collisions() {
@@ -1530,6 +1676,8 @@ std::uint64_t PhysicsSystem::simulation_collision_hash() const {
             }
             if (state.published[i].layers)
                 fold(state.published[i].layers->digest);
+            if (state.published[i].rocks)
+                fold(state.published[i].rocks->digest);
         }
     } else {
         fold(0);
@@ -1603,7 +1751,20 @@ void PhysicsSystem::invalidate_collision_view() {
 body::PrepareOutcome
 PhysicsSystem::prepare_collision_view(std::span<const body::OwnerRequest> owners,
                                       std::span<const body::OwnerGroupSpan> groups,
-                                      std::uint64_t tick) try {
+                                      std::uint64_t tick) {
+    return prepare_view(owners, groups, tick, true);
+}
+
+body::PrepareOutcome
+PhysicsSystem::sample_collision_view(std::span<const body::OwnerRequest> owners,
+                                     std::uint64_t tick) {
+    return prepare_view(owners, {}, tick, false);
+}
+
+body::PrepareOutcome PhysicsSystem::prepare_view(std::span<const body::OwnerRequest> owners,
+                                                 std::span<const body::OwnerGroupSpan> groups,
+                                                 std::uint64_t tick,
+                                                 bool publish_terrain) try {
     if (!m_body_view) {
         m_body_view = std::make_unique<BodyViewState>();
     }
@@ -1689,10 +1850,11 @@ PhysicsSystem::prepare_collision_view(std::span<const body::OwnerRequest> owners
             ++state.totals.refusals;
             return {body::Refusal::SamplingFailed, {}};
         }
+        column.rocks = m_world_system->collision_rocks(coords.x, coords.z);
     }
     view.column_count = horizon.count;
 
-    if (simulation_collisions_enabled()) {
+    if (publish_terrain && simulation_collisions_enabled()) {
         // Regional hosts also publish the horizon as private terrain bodies. Force
         // a rebuild: the legacy same-tick shortcut knows nothing about owner sets.
         if (m_simulation_collisions) {
@@ -1824,6 +1986,7 @@ body::Refusal PhysicsSystem::freeze_collision_view(const body::CollisionLease& l
     for (std::size_t i = 0; i < state.registry_count; ++i) {
         view.solids[i] = state.registry[i];
     }
+    AppendRocks(view);
     view.solid_tick = view.tick;
     view.frozen = true;
     return body::Refusal::None;
@@ -1848,7 +2011,7 @@ bool PhysicsSystem::register_collision_solid(const body::SolidDescriptor& solid)
     if (!FiniteVec(solid.center) || !FiniteVec(solid.half_extents) || !FiniteVec(solid.velocity) ||
         !std::isfinite(solid.yaw) || !std::isfinite(solid.yaw_rate) ||
         solid.half_extents.x <= 0.0f || solid.half_extents.y <= 0.0f ||
-        solid.half_extents.z <= 0.0f) {
+        solid.half_extents.z <= 0.0f || (solid.key.provider & body::kRockProvider) != 0) {
         return false;
     }
     if (!m_body_view) {
@@ -2029,10 +2192,12 @@ bool PhysicsSystem::prepare_simulation_collisions_impl(std::span<const Vec3> anc
                 coords.x, coords.z, staged.heights, {}, &staged.layers)) {
             return false;
         }
+        staged.rocks = m_world_system->collision_rocks(coords.x, coords.z);
         while (previous < state.published_count && state.published[previous].id < staged.id)
             ++previous;
         if (previous < state.published_count && staged.id == state.published[previous].id &&
             SameLayers(staged.layers, state.published[previous].layers) &&
+            SameRocks(staged.rocks, state.published[previous].rocks) &&
             std::equal(staged.heights.begin(),
                        staged.heights.end(),
                        state.published[previous].heights.begin(),
@@ -2188,6 +2353,7 @@ bool PhysicsSystem::restore_simulation_terrain(const SimulationTerrainState& inp
             if (!m_world_system->sample_simulation_collision(
                     coords.x, coords.z, samples, {}, &restored.layers))
                 return false;
+            restored.rocks = m_world_system->collision_rocks(coords.x, coords.z);
         }
         const auto shape = TerrainShape(restored);
         if (shape.HasError() || !shape.Get())
@@ -2516,6 +2682,8 @@ bool PhysicsSystem::add_chunk_collision_impl(Chunk& chunk,
             return false;
     }
 
+    if (m_world_system)
+        column.rocks = m_world_system->collision_rocks(cc.x, cc.z);
     const auto result = TerrainShape(column);
     if (result.HasError() || !result.Get()) {
         LUMINUMBRA_CORE_ERROR(
@@ -2823,6 +2991,29 @@ void PhysicsSystem::remove_avatar_character(std::size_t index) {
     }
 }
 
+std::vector<std::size_t> PhysicsSystem::compact_avatar_characters() {
+    std::vector<std::size_t> order;
+    std::vector<AvatarState> compacted;
+    order.reserve(m_live_avatar_count);
+    compacted.reserve(m_live_avatar_count);
+    for (auto index = m_avatar_head; index != kNoAvatar; index = m_avatars[index].next) {
+        order.push_back(index);
+    }
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        auto& avatar = compacted.emplace_back(std::move(m_avatars[order[i]]));
+        avatar.previous = i == 0 ? kNoAvatar : i - 1;
+        avatar.next = i + 1 == order.size() ? kNoAvatar : i + 1;
+    }
+    m_avatars = std::move(compacted);
+    m_free_avatar_slots.clear();
+    m_avatar_head = order.empty() ? kNoAvatar : 0;
+    m_avatar_tail = order.empty() ? kNoAvatar : order.size() - 1;
+    if (m_simulation_collisions) {
+        m_simulation_collisions->ready = false;
+    }
+    return order;
+}
+
 void PhysicsSystem::set_avatar_frozen(std::size_t index, bool frozen, const glm::vec3& position) {
     if (index >= m_avatars.size() || !m_avatars[index].character) {
         return;
@@ -2999,6 +3190,13 @@ void PhysicsSystem::step_creature_avatar(std::size_t handle, glm::vec2 wish, flo
           !m_simulation_collisions->horizon.covers(get_avatar_position(handle))))) {
         return;
     }
+    // Following the ground downhill depends on the support found before the step. Find it
+    // from the saved state, so a creature that was just loaded moves like one that was not.
+    avatar.character->RefreshContacts(BroadPhaseLayerFilterAll(),
+                                      ObjectLayerFilterAll(),
+                                      JPH::BodyFilter(),
+                                      JPH::ShapeFilter(),
+                                      *m_temp_allocator);
     step_character(*avatar.character, wish, avatar.grounded, dt);
     avatar.grounded =
         avatar.character->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
@@ -3821,6 +4019,7 @@ PhysicsSystem::AudioRaycastResult PhysicsSystem::audio_raycast(const glm::vec3& 
                 normal = -normal;
             }
             result.surface_normal = {normal.GetX(), normal.GetY(), normal.GetZ()};
+            result.dynamic_body = !body.IsStatic();
             terrain_hit = body.GetShape()->GetSubType() == JPH::EShapeSubType::HeightField ||
                           body.GetShape()->GetSubType() == JPH::EShapeSubType::Mesh;
         }
@@ -3831,6 +4030,7 @@ PhysicsSystem::AudioRaycastResult PhysicsSystem::audio_raycast(const glm::vec3& 
             // height, so no shaped-height recompute is needed.
             const MaterialType material = m_world_system->SurfaceVertexMaterial(
                 result.hit_point.x, result.hit_point.z, result.hit_point.y);
+            result.acoustic_surface = material;
             result.material_type = static_cast<int>(material);
             result.material_absorption = get_material_audio_absorption(result.material_type);
         } else if (m_world_system) {
@@ -3845,9 +4045,11 @@ PhysicsSystem::AudioRaycastResult PhysicsSystem::audio_raycast(const glm::vec3& 
                 result.material_type = 0; // Stone
                 result.material_absorption = 0.15f;
             } else if (result.hit_point.y < 50.0f) {
+                result.acoustic_surface = MaterialType::Soil;
                 result.material_type = 1; // Dirt
                 result.material_absorption = 0.25f;
             } else {
+                result.acoustic_surface = MaterialType::Grass;
                 result.material_type = 2; // Grass/vegetation
                 result.material_absorption = 0.4f;
             }
@@ -4065,140 +4267,3 @@ void PhysicsSystem::BatchedPhysicsQueries::SortQueriesSpatially(
 
 } // namespace Systems
 } // namespace Luminumbra
-
-namespace Luminumbra::world {
-
-bool GameSession::CapturePlayerOwner(World::PhysicsOwnerState& output) const {
-    if (const auto& plan = m_continuationOptions.body_plan) {
-        body::BodyContinuation record;
-        const auto* participant = FindBodyParticipant(plan->player);
-        if (!participant || !m_physicsSystem || !m_continuationOptions.owner_continuation ||
-            !body::CaptureContinuation(*plan,
-                                       m_bodyRoster,
-                                       m_bodyCustody,
-                                       body::ControllerKind::Player,
-                                       0,
-                                       BodyContinuationIdentity(),
-                                       record) ||
-            record.state.tick != GetSimulationTickCount())
-            return false;
-        record.load = participant->load;
-        return Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
-            .capture_player_owner(record, output);
-    }
-    return m_physicsSystem &&
-           Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem).capture_player_owner(output);
-}
-
-bool GameSession::RestorePlayerOwner(const World::PhysicsOwnerState& state) {
-    if (const auto& plan = m_continuationOptions.body_plan) {
-        // Coupled owners must go through StageBodyOwners as one transaction.
-        if (!m_physicsSystem || !m_continuationOptions.owner_continuation ||
-            !plan->avatars.empty() || !m_bodyRoster.empty() || !m_bodyParticipants.empty() ||
-            !m_bodyCustody.empty() || m_physicsSystem->has_player_controller() ||
-            m_physicsSystem->avatar_character_slot_count() || !IsSimulationTickBoundary())
-            return false;
-        body::BodyContinuation record;
-        body::RestoredBodies scratch;
-        std::string error;
-        if (!Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
-                 .restore_player_owner(state, record) ||
-            record.held || // retained objects require the saved allocator and owner group
-            !body::RestoreContinuations(*plan,
-                                        {&record, 1},
-                                        GetSimulationTickCount(),
-                                        BodyContinuationIdentity(),
-                                        m_groundObjects,
-                                        scratch,
-                                        error,
-                                        true))
-            return false;
-        m_bodyParticipants.push_back({.key = plan->player, .load = record.load});
-        m_bodyRoster = std::move(scratch.roster);
-        m_bodyCustody = std::move(scratch.custody);
-        return true;
-    }
-    return m_physicsSystem &&
-           Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem).restore_player_owner(state);
-}
-
-bool GameSession::CaptureAvatarOwner(const World::PlayerAvatar& avatar,
-                                     std::size_t physics_index,
-                                     World::PlayerAvatarOwnerState& output) const {
-    if (!m_physicsSystem) {
-        return false;
-    }
-    World::PlayerAvatarOwnerState staged;
-    staged.avatar = avatar;
-    if (const auto& plan = m_continuationOptions.body_plan) {
-        body::BodyContinuation record;
-        if (!m_continuationOptions.owner_continuation || physics_index != avatar.player_id ||
-            !body::CaptureContinuation(*plan,
-                                       m_bodyRoster,
-                                       m_bodyCustody,
-                                       body::ControllerKind::Avatar,
-                                       avatar.player_id,
-                                       BodyContinuationIdentity(),
-                                       record) ||
-            record.state.tick != GetSimulationTickCount())
-            return false;
-        const auto* participant = FindBodyParticipant(record.state.key);
-        if (!participant)
-            return false;
-        record.load = participant->load;
-        if (!Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
-                 .capture_avatar_owner(record, staged.physics))
-            return false;
-    } else if (!Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
-                    .capture_avatar_owner(physics_index, staged.physics)) {
-        return false;
-    }
-    if (!World::ValidateAvatarOwner(staged)) {
-        return false;
-    }
-    output = staged;
-    return true;
-}
-
-bool GameSession::RestoreAvatarOwner(const World::PlayerAvatarOwnerState& state,
-                                     World::PlayerAvatar& avatar,
-                                     std::size_t& physics_index,
-                                     std::span<const World::PhysicsOwnerState> remaining_frozen) {
-    const auto& plan = m_continuationOptions.body_plan;
-    if (!m_physicsSystem ||
-        (!plan && (GetSimulationTickCount() != 0 ||
-                   state.avatar.player_id != m_physicsSystem->avatar_character_slot_count()))) {
-        return false;
-    }
-    if (plan) {
-        // Bind the projection only after atomic group adoption. Never create a legacy slot.
-        const auto id = state.avatar.player_id;
-        body::BodyContinuation record;
-        if (!remaining_frozen.empty() || !m_continuationOptions.owner_continuation ||
-            id >= plan->avatars.size() || !World::ValidateAvatarOwner(state) ||
-            !Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
-                 .restore_avatar_owner(state.physics, record) ||
-            record.identity != BodyContinuationIdentity() ||
-            record.state.key != plan->avatars[id] || !m_bodyRoster.Find(record.state.key) ||
-            record.state.tick != GetSimulationTickCount() || !m_restoredOwnerContinuation ||
-            id >= m_restoredOwnerContinuation->avatars.size())
-            return false;
-        const auto& adopted = m_restoredOwnerContinuation->avatars[id].physics;
-        if (adopted.size != state.physics.size || !std::equal(adopted.bytes.begin(),
-                                                              adopted.bytes.begin() + adopted.size,
-                                                              state.physics.bytes.begin()))
-            return false;
-        physics_index = id;
-        avatar = state.avatar;
-        return true;
-    }
-    if (!World::ValidateAvatarOwner(state) ||
-        !Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
-             .restore_avatar_owner(state.physics, physics_index, remaining_frozen)) {
-        return false;
-    }
-    avatar = state.avatar;
-    return true;
-}
-
-} // namespace Luminumbra::world

@@ -33,6 +33,18 @@ if(LUMINUMBRA_ENABLE_GAMEINPUT)
   include(cmake/gameinput.cmake)
 endif()
 option(ENABLE_BINARY_RELEASES "Enable Windows/Linux runtime package generation" OFF)
+option(LUMINUMBRA_ENGINE_ONLY "Build the engine targets without the game's sources, tests or content" OFF)
+if(LUMINUMBRA_ENGINE_ONLY)
+  # These add targets or packages that need the game.
+  foreach(_game_option IN ITEMS ENABLE_BINARY_RELEASES LUMINUMBRA_BUILD_TOOLS LUMINUMBRA_ENABLE_PREFAB_RUNTIME
+                                LUMINUMBRA_ENABLE_STATIC_PREVIEW LUMINUMBRA_ENABLE_GNS LUMINUMBRA_ENABLE_STEAM)
+    if(${_game_option})
+      message(FATAL_ERROR "LUMINUMBRA_ENGINE_ONLY cannot be combined with ${_game_option}")
+    endif()
+  endforeach()
+  # The test programs link the composed game.
+  set(BUILD_TESTING OFF)
+endif()
 
 if(ENABLE_BINARY_RELEASES)
   # Verify before dependency setup so a clean checkout fails with repair guidance.
@@ -217,7 +229,7 @@ function(luminumbra_configure_first_party_target TARGET_NAME)
 endfunction()
 
 #  determinism contract (FP flag pinning). The simulation-authority
-# targets (luminumbra_common, luminumbra_server_app) must produce bit-identical
+# targets (luminumbra_engine, luminumbra_common, luminumbra_server_app) must produce bit-identical
 # floating point across optimization levels and machines so the lockstep
 # world_hash oracle can rely on it. The hazard here is FMA
 # CONTRACTION: Jolt exports -mavx2 -mfma -mfpmath=sse as PUBLIC compile options
@@ -276,10 +288,12 @@ include(cmake/diligent.cmake)
 # INTERFACE target (empty + no fetch when LUMINUMBRA_ENABLE_TRACY=OFF, the default),
 # so gate/release builds are byte-identical. Must precede the target subdirectories.
 include(cmake/tracy.cmake)
+include(cmake/pix.cmake)
 
 # 1. Add the tools subdirectory so the asset_processor target is created.
 add_subdirectory(tools)
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 # 2. Copy authored runtime data into the build tree as part of the build.
 set(DATA_SOURCE_DIR ${CMAKE_SOURCE_DIR}/data)
 set(DATA_OUTPUT_DIR ${CMAKE_BINARY_DIR}/data)
@@ -360,18 +374,21 @@ else()
     add_custom_target(process_assets ALL)
 endif()
 add_dependencies(process_assets copy_data)
+endif()
 
-# Add the main game source code subdirectory
+# Add the source code subdirectory
 add_subdirectory(src)
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 foreach(CLIENT_EXE_TARGET IN ITEMS luminumbra_client_app luminumbra_client_qa_app luminumbra_client_main)
   target_compile_definitions(${CLIENT_EXE_TARGET} PRIVATE
       LUMINUMBRA_BUILD_DATA_DIR="${DATA_OUTPUT_DIR}"
       LUMINUMBRA_SOURCE_DATA_DIR="${DATA_SOURCE_DIR}"
   )
 endforeach()
+endif()
 
-target_include_directories(luminumbra_common PUBLIC
+target_include_directories(luminumbra_engine PUBLIC
     "${LUMINUMBRA_ENGINE_VERSION_INCLUDE_DIR}"
 )
 
@@ -379,14 +396,21 @@ target_include_directories(luminumbra_common PUBLIC
 # luminumbra_pin_fp_determinism rationale above). Proven hash-neutral in the
 # landing commit (HeadlessServerTick world_hash unchanged) because debug -O0
 # never contracted; this guards the release lane and cross-machine builds.
+luminumbra_pin_fp_determinism(luminumbra_engine)
 luminumbra_pin_fp_determinism(luminumbra_common)
+luminumbra_pin_fp_determinism(luminumbra_engine_headless)
+luminumbra_pin_fp_determinism(luminumbra_engine_host)
+luminumbra_pin_fp_determinism(luminumbra_engine_graphical)
+luminumbra_pin_fp_determinism(luminumbra_server_engine)
 luminumbra_pin_fp_determinism(luminumbra_server_app)
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 # --- FINAL DEPENDENCY LINK ---
 # Make the main game executable depend on the asset processing target.
 # This ensures all assets are processed *before* the game is linked.
 add_dependencies(luminumbra_client_app process_assets)
 add_dependencies(luminumbra_client_qa_app process_assets)
+endif()
 
 # Tests are enabled by default for development presets and can be omitted from
 # packaging-only builds with -DBUILD_TESTING=OFF.
@@ -430,6 +454,10 @@ endif()
 
 foreach(FIRST_PARTY_TARGET IN ITEMS
   asset_processor
+  luminumbra_engine
+  luminumbra_engine_headless
+  luminumbra_engine_host
+  luminumbra_engine_graphical
   luminumbra_common
   luminumbra_client_main
   luminumbra_client_shipping
@@ -452,11 +480,16 @@ luminumbra_pin_fp_determinism(asset_processor)
 # retroactively turning those warnings into hard errors, instrument it for
 # coverage ONLY (no warning-as-error flags). This is a no-op unless the
 # `coverage` preset set LUMINUMBRA_ENABLE_COVERAGE.
+luminumbra_enable_coverage(luminumbra_client_engine)
 luminumbra_enable_coverage(luminumbra_client)
+luminumbra_enable_frame_pointers(luminumbra_client_engine)
 luminumbra_enable_frame_pointers(luminumbra_client)
 # Avoid unoptimized upload-queue scans in the GCC ASan test lane.
 if(LUMINUMBRA_ENABLE_ASAN AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-  target_compile_options(luminumbra_client PRIVATE $<$<CONFIG:Debug>:-O1>)
+  target_compile_options(luminumbra_client_engine PRIVATE $<$<CONFIG:Debug>:-O1>)
+  if(NOT LUMINUMBRA_ENGINE_ONLY)
+    target_compile_options(luminumbra_client PRIVATE $<$<CONFIG:Debug>:-O1>)
+  endif()
 endif()
 # The QA harness library carries the RuntimeScenarioHarness TU that used to
 # compile inside luminumbra_client, so it keeps the same coverage-only
@@ -484,9 +517,10 @@ include(cmake/first_party_exceptions.cmake)
 if(ENABLE_BINARY_RELEASES)
   target_compile_definitions(luminumbra_client_main PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
   target_compile_definitions(luminumbra_server_app PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
-  install(TARGETS luminumbra_client_app luminumbra_server_app
+  install(TARGETS luminumbra_client_app luminumbra_server_app luminumbra_directory
           RUNTIME DESTINATION bin)
   install(FILES config/game-asset-packs.json DESTINATION config)
+  install(FILES config/luminumbra-directory.service DESTINATION config)
   install(FILES tools/assets/acquire.py DESTINATION tools/assets)
   # Install only manifest-listed files, with no OPTIONAL rules for partial packs.
   foreach(_binary_asset_file IN LISTS _binary_asset_files)

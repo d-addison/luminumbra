@@ -1,7 +1,5 @@
 #include "WindFieldSystem.h"
 
-#include "../world/GameSession.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -371,7 +369,7 @@ WindFieldSystem& WindFieldSystem::operator=(WindFieldSystem&& other) noexcept {
     return *this;
 }
 
-void WindFieldSystem::BindRegionalSession(const world::GameSession& session) {
+void WindFieldSystem::BindRegionalSession(const RegionalFieldSource& session) {
     m_regional_sample = {};
     m_regional_hash = {};
     m_sessionBinding.session = &session;

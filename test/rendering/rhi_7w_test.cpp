@@ -3,6 +3,7 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/DiagnosticDrawTable.h"
 #include "rendering/GBufferTargets.h"
@@ -91,6 +92,7 @@ struct SheetScene {
     std::shared_ptr<Chunk> chunk;
     Camera camera;
     RenderContext ctx;
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
     ParticlePass particles;
     WaterfallPass pass;
     GLuint fbo = 0, lit = 0, depth = 0;
@@ -123,7 +125,8 @@ struct SheetScene {
         glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, lit, 0);
         glNamedFramebufferTexture(fbo, GL_DEPTH_ATTACHMENT, depth, 0);
         SheetProbe::target = fbo;
-        ctx.lit_scene = FboHandle{fbo, true};
+        ctx.registry = &fixture_resources;
+        ctx.fullscreen.scene.target = RenderProbe::Target(ctx, fbo);
         ctx.screen_width = ctx.screen_height = 2 * kSide;
         ctx.internal_width = ctx.internal_height = kSide;
         ctx.time_seconds = 2.25f;
@@ -331,8 +334,9 @@ struct SheetScene {
         DiagnosticDrawTable table;
         GBufferDiagnosticCapture diagnostic(deferred, table, &forward);
         GBuffer base{};
-        base.fbo_id = fbo;
-        base.position_texture = lit;
+        base.owner = ctx.registry;
+        base.target = ctx.fullscreen.scene.target;
+        base.images[0] = RenderProbe::Texture(ctx, "base", lit);
         ASSERT_TRUE(diagnostic.attach(base, {kSide, kSide}));
         diagnostic.detach();
         const std::string name = hidden ? "blocked" : "diagnostic";

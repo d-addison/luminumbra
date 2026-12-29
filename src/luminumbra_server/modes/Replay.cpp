@@ -1,3 +1,4 @@
+#include "../BalancedBodies.h"
 #include "JsonArtifact.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
@@ -146,6 +147,8 @@ int RunRecord(const ServerCliOptions& options, const Luminumbra::Replay::BodyRec
     config.world_id.clear();
     config.world_name = "Replay Record";
     config.autosave_interval_ticks = 0; // no autosave noise during recording
+    if (!Luminumbra::Server::UseDurableBodies(config))
+        return 1;
 
     std::optional<Luminumbra::Replay::BodyReplayBoot> body_boot;
     if (bodies) {
@@ -158,7 +161,7 @@ int RunRecord(const ServerCliOptions& options, const Luminumbra::Replay::BodyRec
         body_boot =
             Luminumbra::Replay::MakeBodyReplayBoot(base.authority_rules_revision, bodies->roster);
         if (Luminumbra::Replay::EncodeBodyBoot(*body_boot).empty() ||
-            base.avatar_count > Luminumbra::Replay::kBodyReplayOwners - bodies->roster.size())
+            base.avatar_count != 0) // One recording holds one body roster.
             return 1;
     }
 
@@ -374,13 +377,19 @@ int RunReplay(const ServerCliOptions& options) {
         LUMINUMBRA_CORE_ERROR("replay: {}", refusal);
         return 1;
     }
+    if (const auto refusal = ReplayPackageRefusal(options, header); !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("replay: {}", refusal);
+        return 1;
+    }
     Luminumbra::Replay::ConfigurationRefusal refusal{};
     // The shared runner resolver owns the frozen v1 world fields. Its exact
     // comparison still applies after independent admission of the v2 extension.
     auto world_header = header;
     const auto* bodies = header.BodyBoot();
     if (body_replay) {
-        if (!bodies || !world_header.authority_boot.has_value())
+        // One recording holds one body roster: sealed bodies or a host's avatars.
+        if (!bodies || !world_header.authority_boot.has_value() ||
+            world_header.authority_boot->avatar_count != 0)
             return 1;
         world_header.version = Luminumbra::Replay::kLrec1BootVersion;
         world_header.authority_boot->bodies.reset();
@@ -390,6 +399,8 @@ int RunReplay(const ServerCliOptions& options) {
         LUMINUMBRA_CORE_ERROR("replay: {}", ReplayRefusalMessage(refusal));
         return 1;
     }
+    if (!Luminumbra::Server::UseDurableBodies(*config))
+        return 1;
     Luminumbra::Replay::RegionScheduleTrace schedule_trace;
     const auto admit_trace = [&](bool enabled) {
         if (enabled) {

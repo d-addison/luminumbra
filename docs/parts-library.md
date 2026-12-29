@@ -210,6 +210,151 @@ temporary validation buffers, metadata, driver allocations and draws retained
 by the host after placement. The `KitBrowserModel` test exercises the
 seventeenth request, byte boundaries and reload with identical pins.
 
+## Kits in the playable world {#parts-world-kits}
+
+A kit reaches the normal game as an installed asset pack. The client reads no other
+location for it. At startup it lists the packs of `config/game-asset-packs.json` whose
+`install_dir` is `game-assets/kits/<name>/<version>` and checks every file against its pin.
+
+- A pack that is not installed is skipped. Generated plants, trees and rocks stay.
+- A damaged pack, an unlisted file or content that does not match refuses world entry. The
+  message names the pack and the fault, or the repair command.
+- Plants and trees are drawings: the simulation never sees them. Kit rocks also block bodies
+  and rays, so the host and every client need the same packs. Saves and world generation do
+  not change. The collision hash changes only in columns with a kit rock.
+
+A pack holds at most 1024 files and 512 MiB, packed and unpacked. No file is larger than
+64 MiB. The pins of all packs share one 1 MiB file, about 250 bytes for each packed file.
+
+It holds:
+
+| Path | Content |
+|---|---|
+| `kit.json` | What the pack places. See below. |
+| `library/` | `pins.json`, `bundles.json` and the fetched bundles, as in the parts library. |
+| `installed/`, `cache/` | Compiled LODs from `prepare_kit_browser.py --world`. |
+| Tree directories | One `canopy.json` with its meshes for each tree. See @ref parts-canopy. |
+
+```json
+{
+  "schema": "luminumbra.world_kit.v1",
+  "cover": {"bundle": "atlas-v2"},
+  "canopy": {"bundle": "atlas-v2", "anchor": "raincomb",
+             "trees": [{"directory": "trees/raincomb", "sha256": "<canopy.json sha256>"}]},
+  "rocks": {"bundle": "rocks-v1", "parts": ["boulder", "geode"], "glow": []},
+  "structures": {"bundle": "ruins-v1", "pieces": {
+    "cairn": {"cairn": "cairn_shell"},
+    "ruin": {"ruin_base": "ruin_floor", "ruin_pillar": "ruin_column",
+             "ruin_wall": "ruin_course"}}}
+}
+```
+
+Every role is optional, but a pack must name at least one. An unknown role is refused, so
+that content for a later engine cannot vanish silently.
+
+**Cover.** The bundle must have the `kit_id` that `data/common/atlas_content.json` names,
+because the biome, density and slope rules select its anchors by id. A missing anchor keeps
+its generated plant. The cards show every species variant. Near the camera, a share of the
+cards also gets the part's real mesh. That needs a last LOD of at most 800 triangles, the
+average budget of `ModelDetail.h`. A part without one stays on cards and logs a notice.
+
+Near meshes sway in the same wind as grass and trees. A part with `_WIND` (trunk, branch,
+flutter and phase, as in a canopy) uses its own weights. Without it, the engine derives them
+from height: the root stands still and the top moves most. Give a stiff plant such as a cactus
+an all-zero `_WIND`. A part with a glass slot stands still.
+
+**Canopy.** One tree, or three to five variants of one species. `anchor` names the species
+group in the bundle. The generated tree species keep their placement rules. The sound fields
+are optional: leave out both for a silent tree. Trees can bring their own textures: add
+`"surface": {"directory": "trees/surface", "sha256": "<surface.json sha256>"}`, see
+@ref parts-canopy-surface. Without it, they wear the engine's bark and leaf textures. Render
+`views.alpha` with the leaf cutout of the texture the tree wears. Startup compares the two. A
+mismatch keeps the engine's trees and blocks world entry with the part, level and view.
+
+All trees that are loaded share a limit of 24 draws. A variant takes one draw for each of its
+meshes at each level, and one for the baked picture. Three variants with bark and leaves take
+3 x (2 x 3 + 1) = 21. With separate branches they would take 30 and be refused. So join the
+branches to the trunk and leave `branches` out of `roles`. The refusal names the number.
+
+**Rocks.** Prop parts that replace one in four generated dressing rocks. They keep glass,
+emission, subsurface and other finish classes, material library slots, LODs and variation.
+The last LOD must have at most 800 triangles, or the pack is refused. An entry in `glow` is
+a `luminumbra.emission.v1` profile without `masks` or `hum`. It turns the part's one
+emissive texture into an authored light.
+
+A rock blocks with its `prop.proxies`, turned and scaled with the model. Make them cover the
+stone that is above ground. The rock stands on its lowest proxy, sunk by 8 percent of the
+height of all proxies. Rigid bodies and rays use the exact proxies, with a hull rounded by at
+most 5 cm. Characters use boxes: a box stays as it is, a sphere or capsule becomes a box of
+equal ground area and height, and a hull becomes its bounding box. Build a slanted rock from
+several small boxes. Around each character the nearest 64 solids count, game solids first.
+
+Client and server compute the rocks from the world seed and the installed kits, so both need
+the same kits. When two peers connect, a difference in the rock proxies refuses the connection
+with "Rock content pack mismatch". A world saved with kit rocks records them in `rockKit` of
+`world_info.json`; a dedicated server without a rock kit refuses to open it. Without a rock kit
+on either side nothing changes. With one, no rock stands within 24 m of the terrain spawn.
+Changed proxies move the solid rocks of existing worlds, so treat them as a new kit version.
+
+**Structures.** Prop parts that enclose the stone of cairns and ruins. The world already
+stamps that stone and places the sites, so a part changes the look only. The stone stays
+solid and blocks bodies and rays; `prop.proxies` are not used here. The part origin is the
+piece origin, in metres, with glTF axes, no turn and scale 1. Each LOD must reach at least
+these limits, or the pack is refused:
+
+| Type and piece | Stone boxes, X × Y × Z in metres |
+| --- | --- |
+| `cairn`, `cairn` | -1.5..1.5 × -0.5..0.5 × -1.5..1.5; -1.5..0.5 × 0.5..1.5 × -1.5..0.5; -0.5..0.5 × 1.5..3.5 × -0.5..0.5 |
+| `ruin`, `ruin_base` | -2.5..2.5 × -0.5..0.5 × -2.5..2.5 |
+| `ruin`, `ruin_pillar` | -0.5..0.5 × -0.5..3.5 × -0.5..0.5 |
+| `ruin`, `ruin_wall` | -0.5..2.5 × -0.5..1.5 × -0.5..0.5 |
+
+Go about 5 cm past each box, so that no stone shows through. The check compares the outer
+bounds only, so review the inner steps by eye. The lower side is in the ground and may stay
+open. The last LOD must have at most 800 triangles. A piece without a part keeps its plain
+stone. A part disappears when somebody digs into its stone. Parts draw up to 220 m
+away.
+
+**Caves.** `caves` names the prop parts that may dress a surveyed opening. Without it the
+engine uses its own stalagmites, stalactites, rubble and glowing growth.
+
+```json
+"caves": {"bundle": "caves-v1", "parts": [
+  {"part": "drip_stone", "role": "floor", "attachment": "root"},
+  {"part": "lumin_cluster", "role": "wall", "attachment": "root", "glow": {
+     "schema": "luminumbra.emission.v1", "material_version": 1, "kit_id": "<bundle kit_id>",
+     "part": "lumin_cluster", "material": "LuminCrystal", "linear_rgb": [0.2, 0.8, 0.6],
+     "intensity": 3, "radius_m": 4, "aether_response": 1, "pulse_amplitude": 0.05,
+     "pulse_hz": 0.2}}
+]}
+```
+
+- `role` is `floor`, `ceiling` or `wall`. Each part is listed once, at most 64 parts.
+- `attachment` names a prop socket. Its origin lands on the surveyed surface and its Y axis
+  points away from the rock, so the part grows along +Y.
+- Each part is a prop with a complete LOD chain within the visible triangle budget.
+- A part that emits light needs `glow`, one glowing material in each level with an sRGB
+  emissive texture, `material_id` `glass` and no `soil` slot. Do not give `masks` or `hum`.
+- Keep parts small (about 0.8 m tall, 0.5 m wide). A part that would narrow the walking
+  route is left out at that mount.
+- Cave sounds are not part of this format yet.
+
+**Shadows.** On presets with tree shadows, kit rocks and plants within 40 m cast sun shadows
+in the two near cascades, with the LOD the camera sees. They share the tree limit of 1,024
+instances and 256 groups per cascade, and trees choose first. Alpha-mask materials cast
+their cutout. Glass casts no solid shadow.
+
+Prepare the compiled LODs before the pack is archived and pinned:
+
+```sh
+python3 -B tools/assets/prepare_kit_browser.py --world --library <pack>/library \
+  --installed <pack>/installed --cache <pack>/cache --processor <asset_processor>
+```
+
+Each GLB takes about five files in the pack, and `acquire.py` accepts 1,024 files per pack.
+`test/fixtures/world_content/world_kit.py` builds a complete small pack from code, and
+`WorldKits` in CTest loads and places it.
+
 ## Fetch and test
 
 From the checkout with a configured release tree, run
@@ -321,6 +466,10 @@ A binding covers one species and replaces geometry under the existing trunk,
 branches and leaves placement and material keys. The engine's generated
 trees stand until a replacement is supplied.
 
+Sound is optional. A document with neither `sound_part` nor `sound_id` is a
+silent tree and needs no sound table. A document with one of the two, or with
+a binding that does not match the kit's sound table, is refused.
+
 For each delivery the producer supplies the following inputs.
 
 - Provide leaf-preserving GLBs for each role at levels 0 through 2 with
@@ -348,8 +497,8 @@ For each delivery the producer supplies the following inputs.
 - Optionally set `atlas.max_distance_m` to a positive distance in metres
   (default 3000). Use the same value for every variant of the species. The
   shorter of this distance and the hardware tier limit applies to the quad.
-- Supply a tree rustle recording, its bank event and the matching pinned
-  part sound binding. One site keeps the same loop through all four levels.
+- Optionally supply a tree rustle recording, its bank event and the matching
+  pinned part sound binding. Omit both sound members for a silent tree. One site keeps the same loop through all four levels.
 
 The pinned Atlas kit supplies a fern rustle binding and two generic test
 meshes. The canopy fixture borrows the binding, synthesizes PCM and builds
@@ -363,6 +512,55 @@ renders 16,000 trees from ground, aerial and oblique poses at 256 × 256.
 It compares fragment shader invocations with the existing selector on the
 same assets where pipeline statistics are available. Repeat qualification
 with production inputs before enabling a replacement.
+
+### Tree surfaces {#parts-canopy-surface}
+
+`surface.json` gives the variants of one species their own textures:
+
+```json
+{
+  "schema": "canopy_kit_surface.v1",
+  "pages": [
+    {"material": "bark_0",
+     "base_color": {"path": "bark_color.ktx2", "sha256": "..."},
+     "normal": {"path": "bark_normal.ktx2", "sha256": "..."},
+     "orm": {"path": "bark_orm.ktx2", "sha256": "..."}},
+    {"material": "leaves_0",
+     "base_color": {"path": "leaves_color.ktx2", "sha256": "..."},
+     "normal": {"path": "leaves_normal.ktx2", "sha256": "..."},
+     "orm": {"path": "leaves_orm.ktx2", "sha256": "..."},
+     "transmitted_light": 0.5, "transmitted_tint": [1.0, 0.9, 0.5]}
+  ]
+}
+```
+
+- `material` is the name of the GLB material: `trunk` or `bark`, `branches`, or `leaves`, with
+  an optional number such as `leaves_0`. Each mesh takes exactly one page, and all variants
+  share it. More pages for one mesh are refused, because each would add draws.
+- Images are square KTX2 files with a full mip chain. The side is a power of two from 4 to
+  2048. Textures repeat, so UVs may leave the range 0 to 1.
+- `asset_processor --encode-ktx2 color` and `--encode-ktx2 orm` write BC7, which the engine
+  uses as it is. Encode the normal map as Basis UASTC with a linear transfer function, which
+  the engine turns into BC7. A 2048 page then takes about 17 MB of video memory. A BC5 normal
+  map, as from `--encode-ktx2 normal`, works but is unpacked to 22 MB, 34 MB for the page. A
+  GPU without BC7 needs 67 MB for each page.
+- The alpha of `base_color` is the cutout, with a fixed threshold of 0.5 for the near mesh, its
+  shadow and the far picture. The far picture applies it twice: to the texture when it is baked,
+  and to the baked coverage when it is drawn. `alpha_test` and `double_sided` are optional, and
+  default to true for leaves and false for wood.
+- `transmitted_light` (0 to 1, default 0) is the share of light that crosses a leaf, and
+  `transmitted_tint` (three values from 0 to 1, default white) its colour. The tint is
+  linear RGB, not sRGB. A pixel's share is `transmitted_light` x `COLOR_0` alpha x cutout alpha.
+  That share is lit from the far side in base colour x tint, the rest as usual. Values outside
+  the range are refused.
+- `COLOR_0` must be normalized unsigned bytes with four channels. Process every mesh that
+  passes light with `asset_processor --leaf-light`, which keeps the alpha in the length of the
+  normal. A page that passes light without such meshes is refused.
+
+The far picture is baked from the same pages and keeps the same share. It has one tint and one
+roughness for the leaves and one roughness for the wood. The share and tint have 32 steps. The
+seasons still tint the leaves. Snow settles on them and stops the light that crosses. A refused
+surface keeps the engine's trees and textures.
 
 ## Meshopt release candidates {#parts-meshopt}
 

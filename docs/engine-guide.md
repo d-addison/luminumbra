@@ -55,11 +55,11 @@ controls whether saved meshes can be reused.
 In v0.3.3, idle scheduling history depends on simulation ownership independently
 of which chunks the renderer has streamed. Fixed-tick regional water and this
 eviction policy follow `sim.active_regions` in production. Saves in both region modes use
-`SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 25 with
-active regions and `kNonRegionalAuthorityRulesRevision` 20 otherwise.
+`SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 26 with
+active regions and `kNonRegionalAuthorityRulesRevision` 21 otherwise.
 
 Every present metadata file and region manifest must carry
-`authorityRulesRevision` 25. Missing and older markers require a new world.
+`authorityRulesRevision` 26. Missing and older markers require a new world.
 Malformed and future values also fail admission before chunk decoding or
 replacement. No migration is available. The snapshot index, LMR1 payloads,
 water debt and scheduler cursor encodings stay unchanged.
@@ -161,7 +161,7 @@ atomic replacement primitive as region containers. Its ARL1
 byte layout, allocation limits, checksum, absent/corrupt/future refusal rules,
 activation inputs, scheduler ordering, ecology projection and replay companion
 are specified in [Active-region ledger and scheduler](active-regions.md).
-Under [authority rules revision 25](@ref simulation-authority-compatibility),
+Under [authority rules revision 26](@ref simulation-authority-compatibility),
 the default scheduler retains edited regions through streaming eviction and
 runs regional water once per simulation tick. Profiling is deferred to
 v0.8.0 (issue #610).
@@ -270,8 +270,7 @@ for new worlds). World-clock inputs have a midnight origin; the legacy tick API
 and clock-disabled rendering retain their noon-at-zero origin. Sky geometry
 receives `wrap(solar_phase + 0.5)`. Direct `set_time_of_day()` values remain solar
 pins; a fixed 56-step bisection of the same smooth curve initializes fallback
-elapsed time for a continuous resume. Photo hold wins over automatic advancement,
-and later scenario pins keep frame-order precedence. Both legacy clock setters clear world-clock authority.
+elapsed time for a continuous resume. Later scenario pins keep frame-order precedence. Both legacy clock setters clear world-clock authority.
 A day-length debug override changes only solar pacing: saved season and lunar
 periods retain their selected calendar. `[`, `]`, and `\` still adjust simulation
 speed, from pause through 16×, with the existing catch-up batching. At ideal 16×,
@@ -296,7 +295,7 @@ append three LE `u32` fields: `daylightNumerator`, `daylightDenominator`,
 `lunarCycleDays` (28 payload bytes). They encode resolved values independently
 of source JSON. Representable legacy calendars preserve their enabled-clock
 hash bytes. The calendar change leaves container v2, LMR1, ARL1 and entity/chunk
-formats unchanged. Lockstep Hello v4 and all supported LREC1 versions bind
+formats unchanged. Lockstep Hello v5 and all supported LREC1 versions bind
 configuration and preset identity. See the [identity contract](development/system-config-identity.md).
 Save calls inside a simulation catch-up batch remain refused; successful
 snapshots observe completed tick boundaries.
@@ -422,9 +421,32 @@ A task receives the session, the registry of its phase, the tick and the fixed s
 With active regions, `Growth`, `Ecology` and `Wildlife` use a staged registry, so a
 task must not keep the reference. Tasks must be deterministic.
 
+If the host itself fails inside a task or a queued command, throw `SessionFault`. The
+session stops for good and keeps the message in `GetRegionSchedulerFault`, with and without
+active regions. Do not use it for an error that every peer sees in the same way.
+
 `UnregisterModule(owner)` removes the tasks and commands. It refuses during a tick,
 and while another module still orders its tasks around this owner. Keep the module
 loaded after a refusal. Without modules, the schedule and its hashes stay unchanged.
+
+A module with tasks must also set `SessionModule::checkpoint`, or a session that
+uses it refuses runtime checkpoints. See [Runtime checkpoints](#runtime-checkpoints).
+
+A module can also declare a version, services and requirements. All of them use the
+`ModuleRegistry` that already holds the session's own tasks:
+
+- `requires_modules` names another module and the oldest version that works. The major
+  version must match. `requires_services` names a service that a registered module
+  provides. A missing module, a missing service, an old version or a failed start hook
+  refuses the registration and leaves the session unchanged.
+- The `start` hook runs after everything the module needs. It can `publish` an instance
+  for each service in `provides`. Other modules read it with `find_service<T>`, in their
+  start hook or in a task through `context.modules`.
+- The `stop` hook runs once, on `UnregisterModule` or when the client or server destroys
+  the session. Modules stop in the reverse of their start order, before the session
+  releases the world. A module that others still need cannot leave.
+- `context.Random(stream, entity)` returns a random stream for this world, module, stream
+  name, entity and tick. It needs no saved state, and other modules cannot change it.
 
 `GetSimulationScheduleTraceHash` covers the order of all tasks.
 `GetEcologyScheduleTraceHash` and `GetCropScheduleTraceHash` cover the passes inside
@@ -442,6 +464,224 @@ Simulation changes must not depend on unordered container iteration, wall-clock
 completion, render state, or device-specific results. If a new subsystem owns
 authoritative state, it also needs deterministic ordering, persistence behavior,
 a named diagnostic hash, and run/replay coverage.
+
+#### Module components {#module-components}
+
+A module can add its own values to entities and have the engine carry them. List a
+`ComponentCodec` for each in `SessionModule::components`:
+
+- `id` is permanent and unique in the session. Saves name it. A second module that
+  registers the same id gets `DuplicateComponent`.
+- `version` changes whenever the bytes change meaning.
+- `encode` writes one record for each entity that has the component. `validate` checks
+  untrusted records before anything is restored, and can run on another thread.
+  `decode` replaces all values and cannot fail. If the checks depend on data, set
+  `validate_with_state` in place of `validate`; it also gets the codec's state.
+- `max_record_bytes` is the most that all records together can need, plus
+  `kRecordOverheadBytes` for each. All components share the limit
+  `ComponentRegistry::kMaxBytes`. A session with script packages needs this size from every
+  component, and otherwise refuses with `InvalidComponent`.
+
+A record names its entity by `SimulationIdentityComponent::id` or
+`CreatureRegionComponent::persistent_id`, never by an `entt` handle. A creature stays in
+the registry while its region sleeps, so its values stay too. If a module keeps values in
+its own state by identity, set `forget`. The engine calls it when a plant, a creature, a
+container or a ground object is gone for good, so that no value outlives its entity. An
+`entt` component goes away with its entity and does not need it.
+
+`required` decides what the values are:
+
+| | Required (default) | Optional |
+| --- | --- | --- |
+| World hash | included | not included |
+| Saves and checkpoints | included | included |
+| Replication | included | not included |
+| A save has it, the session does not | the world does not open | dropped |
+| Another version | the world does not open | dropped |
+
+The engine checks a whole save before it restores any of it, so a refusal leaves the
+session and the files unchanged. A session also refuses to save over a world whose
+required components it cannot read. Register modules before you open a world. Creating
+a world clears all component values. Both sides of a checkpoint need the same component
+ids and versions, including the optional ones. If only the components differ, the
+receiver refuses the checkpoint and `RuntimeCheckpointReport::error` names them.
+
+Values are stored in `chunks/region/components.cmp`. `ComponentRegistry.h` describes
+the format. The file exists only when an entity has a value, so a world without module
+components keeps the same bytes and hashes.
+
+`ReplicationServer::BroadcastComponents` sends each client the required values that
+changed. A client that joins late gets all of them. On the client, give
+`ReplicationClient::components()` the session's registry. After a new state arrives, pass
+its blocks to `ComponentRegistry::Restore` with `ComponentScope::Required`. If the two
+sides registered different components, the receiver reports an error and applies
+nothing; leave the session then. A malformed or oversized packet has the same effect.
+
+`ServerWorldRunner` broadcasts after each tick. If a component cannot be encoded, the run
+stops with a fault. The network clients in the composed game show bodies only and keep no
+session, so they do not restore components. A player who joins a hosted session gets
+components in the checkpoint and simulates them from there.
+
+The session copies the codecs, but the module owns `state` and the functions. Keep both
+alive until `UnregisterModule` returns `Ok`. It returns `Busy` while a background save,
+a world preparation or a `ReplicationClient` still holds a copy.
+
+To show a component, register a `ComponentPresentation` with the client's
+`ComponentPresenter`. Each frame its `lights` function offers lights to the renderer's
+budgeted queue, and its `sounds` function returns the sounds that should play now. The
+renderer draws point lights only. The client starts, moves and stops the voices. Both
+functions get const state and run outside the tick. They do not affect the world hash.
+Unregister the presentation before you unload its module.
+
+These headers are part of the engine source, not of the installed SDK. They contain no
+game types, and the engine boundary check in CI keeps it that way.
+
+#### Components declared as data {#declared-components}
+
+A component that holds only numbers and switches needs no codec in C++. Describe it in a
+JSON file:
+
+```json
+{
+  "schema": "luminumbra.component.v1",
+  "id": "camp.fire",
+  "version": 1,
+  "required": true,
+  "max_entities": 512,
+  "fields": [
+    {"name": "lit", "type": "boolean", "default": false},
+    {"name": "heat", "type": "integer", "min": -40, "max": 1000, "default": 20},
+    {"name": "fuel", "type": "fixed", "scale": 1000, "min": 0, "max": 60000, "default": 1500}
+  ]
+}
+```
+
+Every key shown is needed, and any other key is refused. There are no floating-point
+fields, because peers must agree on every bit. A `fixed` field counts parts of one unit:
+with a `scale` of 1000, the value 1500 means 1.5. Its `min`, `max` and `default` are such
+counts too. Values stay within ±9007199254740991, which a script number holds exactly.
+
+`max_entities` is a promise that the engine checks. A declaration whose values could not
+fit in a save is refused when it loads, not when a world has grown.
+
+`ComponentDeclaration::Parse` reads the file. `DeclaredComponent` keeps the values by
+entity identity, and its `Codec()` goes into `SessionModule::components`. Keep that object
+while the module is registered. The session removes the values of an entity that is gone
+for good.
+
+The codec version is a hash of the whole declaration, except spaces and key order. After
+any change, even to a default, the engine treats older values as another version (see the
+table above). Raise `version` when a value changes its meaning and nothing else in the file
+does.
+
+#### Runtime checkpoints {#runtime-checkpoints}
+
+`world::RuntimeCheckpoint` copies a running world with active regions so that another
+session can continue it. `Capture` runs on the simulation thread between two ticks and
+changes nothing. `Encode` can run on a worker while the host continues. `Restore`
+builds a separate session and returns it only when its physics owners and authority
+hash equal the captured ones. Byte, chunk and time limits apply to `Capture`. The
+input to `Restore` is untrusted: its version, sizes, order and digest are checked.
+
+| Runtime state | Handling |
+|---|---|
+| Tick, seed, preset, content, configuration, schedule revisions | Captured or compared |
+| Terrain, edits, water, water cursor, rest levels, cold chunks | Captured |
+| Region ledger, identity allocator | Captured |
+| Plants, creatures, containers, ground objects, destructibles | Captured |
+| Field pages (soil, irrigation, scent, weather), energy, traces | Captured |
+| Delayed events and deposits | Captured |
+| Physics bodies, avatars, player, body allocator | Captured |
+| Random streams | Derived from the seed, identity and tick. No generator state exists |
+| Module state behind `SessionModule::checkpoint` | Captured |
+| Module tasks without a codec, queued commands, a partial tick, flying debris | `Capture` refuses |
+| Retired avatar slots | `Capture` refuses. Call `PhysicsSystem::compact_avatar_characters` first |
+| Regions disabled | `Capture` refuses |
+| Script state, state of modules with commands only | Not captured. Listed in `not_captured` |
+| Event subscribers, command history, schedule trace hashes, telemetry, rendering | Not captured. The new session starts its own |
+
+A module codec has a version, a maximum size and two callbacks. The receiving session
+must register the same modules with the same tasks and codec versions before `Restore`.
+
+#### Joining and rejoining a running session {#session-join}
+
+`Net::SessionJoinHost` admits a first-time player while the host keeps ticking.
+`Net::SessionJoinClient` is the other end. Each fixed tick the host calls `Poll`,
+`BeginTick`, steps its world with the returned `SessionTickRecord`, then calls `EndTick`.
+
+1. The client sends a request. The host refuses another protocol version, another rock
+   content pack, other [script packages](scripting.md), another fingerprint,
+   or a full session before it makes a checkpoint.
+2. `RuntimeCheckpointSource` captures at a tick boundary and encodes on a worker. Joiners
+   that wait at the same time share one checkpoint.
+3. The client restores the checkpoint in a separate world and applies the tick records
+   since then. It reports the authority hash on the ticks that the host marks.
+4. When the joiner is close behind with a matching hash, and the `spawn` hook says that
+   collision is ready, one tick record activates the avatar. `World::SessionRoster` applies
+   that record in every world, so the avatar appears everywhere at the same tick.
+
+An interrupted, refused or timed-out join leaves no avatar. `SessionJoinLimits` bounds the
+players, open connections, simultaneous joins, checkpoint size, pieces in flight, kept
+history and time.
+
+The host also forgets the credential of such a join. When it refuses that credential,
+`SessionJoinClient::forgotten()` is true and `resume()` is empty, so the next connection
+joins as a new player. A player that has had its avatar keeps its credential instead, and
+the refusal stands.
+
+`stall_ticks` limits the time without progress, not only the time without an answer.
+During a restore, which shows no progress, only `join_ticks` applies.
+
+A player that is lost after its activation keeps its avatar and its place for
+`reserve_ticks` (five minutes at 30 Hz). One tick record suspends the avatar, which then has
+neutral input. To return, the client starts with `SessionResume` from `resume()`:
+
+- The credential proves who the player is. An unknown player and a wrong credential get the
+  same refusal. A return replaces a connection that the host still believes in.
+- When the host still has the missed tick records, the player continues its own world.
+  Otherwise, or when its hash differs, it gets a new checkpoint.
+- After a matching hash, one tick record resumes the same avatar with a new epoch. The host
+  drops input from an older epoch. A `BodyPrediction` given to `BindPrediction` discards its
+  local predictions whenever the epoch changes.
+
+`Leave` and `Remove` end the membership at once, and so does the end of the reserved time.
+
+The host sends the credential once, when it accepts a new player. To return, the player
+answers the host's random challenge with an HMAC-SHA-256 proof, and the host proves itself
+the same way, so a return never sends the credential. Keep it out of logs. `TcpTransport`
+has no encryption. Someone who can read the link sees the world and the first delivery of the
+credential, and someone who can change the traffic can take over an admitted connection.
+Therefore both ends refuse a TCP peer outside the local network unless
+`allow_public_plaintext` is set.
+
+The host keeps memberships in memory only. After it restarts, an old credential is refused,
+guests' avatars in its saved world are removed, and the players join again as new players. The
+same holds for a player lost before its activation.
+
+`Server::ServerWorldRunner` hosts when `ServerWorldRunnerConfig::session_host` is set, and
+`Server::SessionGuest` joins. `FindSessionSpawn` admits an avatar only where the streamed chunk
+has collision. Without those settings, no join class is constructed. In `luminumbra_server_app`:
+
+- `--net-host --session --clients <n>` hosts a world over TCP.
+- `--net-join --session --host <address>` joins it as a headless client.
+- `--allow-public-plaintext` lifts the restriction to the local network.
+- `--artifact` writes the hashes, and on the host also the size and time of each checkpoint.
+
+The graphical client cannot host or join a session yet.
+
+#### Reconnecting lockstep peers {#lockstep-reconnect}
+
+`LockstepSession` connects two established peers and does not use the join protocol. With
+`LockstepConfig::reconnect` set on both sides, a lost link suspends the session: `PumpTick`
+returns `Suspended` and no tick runs. Call `Reconnect` on both sides with a new link. Each side
+proves the key made from two tickets that were exchanged after Hello, then sends the inputs and
+hashes that the other side missed.
+
+Both worlds must still be in memory. The session ends as disconnected when the peer said
+goodbye or when the kept input history no longer covers the gap. A suspended session has no
+time limit of its own: call `Disconnect` to give up. The tickets cross the link once, so this
+option has no effect on an unencrypted link outside the local network. Replication and replay
+do not use it. `--lockstep-loopback --lockstep-drops <n>` exercises it.
 
 ### World generation and streaming
 
@@ -633,7 +873,9 @@ record contains its last tick and a rolling FNV-1a digest of its exact encoded
 record bytes. `ReadReplay` exposes `elided_through_tick` and
 `elided_prefix_digest`; these artifacts support diagnostics, and `--replay`
 explicitly refuses to replay them from the seed. LREC1 uses 3/4 for legacy complete/suffix
-recordings, 5/6 for the original authority boot and 7/8 for scheduled weather.
+recordings, 5/6 for the original authority boot and 7/8 for scheduled weather. A recording of
+a session with script packages is version 11: a list of package ids and digests around one of
+the other versions. Recordings without packages do not change.
 The [body controller fixture](@ref body-network) uses 9/10 with a version 2
 boot descriptor. It retains only consumed ticks through the divergence and
 checks the final tick even when it falls between scheduled checkpoints.
@@ -924,6 +1166,10 @@ Shadow cascades retain conventional orthographic depth, clear to 1, and use
 `GL_LESS`; ShadowPass temporarily selects `GL_NEGATIVE_ONE_TO_ONE` and restores
 the scene convention afterward. Shadow-coordinate sampling remains unchanged.
 
+See [lighting settings and mod submissions](@ref lighting-settings) for the
+Low, High and Ultra-RT presets, scene overrides, capability refusals and
+the bounded SDK queue for dynamic lights and effects.
+
 Directional-light inputs describe ray travel; surface lighting uses their
 opposite. Each shadow cascade clears its own depth layer every frame. Aether
 enhances authored emissive materials without making ordinary ground emit light.
@@ -1061,7 +1307,8 @@ Runtime inputs have explicit homes:
 | Path | Contract |
 |---|---|
 | `src/luminumbra_common/core/ConfigSchema.json` | Typed system configuration schema and simulation/render residency source of truth |
-| `data/common/systems.json` | Runtime configuration defaults |
+| `data/common/systems.json` | Engine configuration defaults |
+| `data/common/game/systems.json` | The composed game's tuning of its own systems, applied over the engine defaults |
 | `src/luminumbra_common/core/*.gen.h` and `res/shaders/config_constants.gen.glsl` | Generated outputs; regenerate with `tools/config_codegen.py` |
 | `config/public-asset-inventory.json` | Classification and hashes for published non-source assets |
 | `data/` | Manifested runtime data copied into build trees |
@@ -1101,8 +1348,8 @@ readings. A generic joystick may lack either mapping. Each backend keeps one
 primary pad until disconnect. A reconnect, even between polls, starts a new
 connection. `GamepadInput` applies dead zones, rebinding and the keyboard
 gameplay gate. Held controls on a new pad or across UI capture stay suppressed
-until released or centred. Only the resulting `GamepadFrame` enters the
-existing `PlayerController` command path.
+until released or centred. Only the resulting `GamepadFrame` enters
+`LocalBodyHost`, which builds the body command for the next tick.
 
 ### Developer console
 
@@ -1132,7 +1379,8 @@ pause simulation.
 
 The hub shows every module's description and current hotkeys, including unbound
 panels and passive overlays. Debug-view, wireframe and time-control panel visibility
-is separate from their effect hotkeys. Photo mode uses `[` and `]` for aperture.
+is separate from their effect hotkeys. The time keys work only during play,
+except `time.reset`, which also works in the free camera.
 Developer actions and rebound panel keys work while a panel owns input; focused
 text fields block them. `--no-ui`, automated captures and scenario runs suppress
 developer overlays and shortcuts without modifying saved preferences.
@@ -1279,14 +1527,38 @@ any changes. The game retains its JSON projection and clock hash slot through
 the persistence adapter. Additional composite state belongs in
 `AuthorityRuntimeHashes::contributors`.
 
+A game changes engine defaults through its own config file. After loading the
+defaults, call `SystemConfig::ApplyGamePackage`: the file has the `systems.json`
+shape, limited to `sim` and `render`, and changes only what it names. Unknown
+names, wrong types and unreadable files are refused with the config unchanged.
+Player settings stay in their own layer.
+
+The composed client and server do this with `data/common/game/systems.json`,
+through `GameSession::RegisterComposedGame`. An explicit
+configuration, such as one frozen in a replay, is complete and skips the file.
+A file that does not parse stops the boot. The file names no `enabled` flags,
+so `"enabled": false` in `data/common/systems.json` still turns a system off.
+
+Hosts take the same choices as fields. `EngineConfig` and `SessionPaths` have
+an optional `game_config` file and a `structures_folder`. `SessionPaths` also
+has a `species_folder`, because only a game session can run species. Inside the engine, call `GameSession::SetGamePackage` after
+`ApplySystemConfig` and before a world is open. Leave them alone to run
+without a game. `EngineState::config_hash` shows the resolved settings.
+
+`LoadTerrainPreset` and `LoadTerrainPresetFromJson` accept
+`WorldgenContentRoots`, the folders below the data root that hold the game's
+structures and species. The folder names are part of the preset identity, so a
+released game must keep them. The defaults are `common/structures` and
+`common/creatures/species`.
+
 ### Host a headless game session {#sdk-session-host}
 
-The full engine build adds `Luminumbra::SessionHost` to the SDK. From a configured
+The full engine build adds `Luminumbra::SessionHost` and [EngineHost](@ref sdk-engine-host) to the SDK. From a configured
 Release engine build, install the shared library, public header and default
 simulation content together.
 
 ```sh
-cmake --build build --config Release --target luminumbra_session_host --parallel 1
+cmake --build build --config Release --target luminumbra_session_host luminumbra_engine_host --parallel 1
 cmake --install build --config Release --prefix "$PWD/build/prefix" --component SDK
 ```
 
@@ -1329,6 +1601,30 @@ world and persistence services. It leaves rendering, player input and networking
 to the game. Use it on one thread and save explicitly. Failed operations throw.
 The independent project in `test/sdk/session_consumer/` exercises reload,
 continuation and corrupt save refusal against a relocated installation.
+
+### Host the engine without a game {#sdk-engine-host}
+
+`Luminumbra::EngineHost` runs terrain, wind, weather and physics with no game
+rules, window or save. Install it as for `SessionHost`. The package sets
+`Luminumbra_ENGINE_ROOT` to a content root with one plain preset.
+
+```cpp
+#include <luminumbra/engine/EngineHost.h>
+
+std::string WindAfterOneSecond(const std::filesystem::path& content_root) {
+    luminumbra::engine::EngineConfig config;
+    config.content_root = content_root;
+    config.preset = content_root / "presets/plain.json";
+    luminumbra::engine::EngineHost host(config);
+    while (host.tick_count() < 60) host.tick();
+    return host.state().wind_hash;
+}
+```
+
+The host refuses content that needs game rules, such as species. It throws
+`std::invalid_argument` for refused input. `InstalledSdkEngine` builds
+`src/luminumbra_engine_host/HeadlessHost.cpp` from a relocated package and
+compares its output with the program built in the engine tree.
 
 ### Register simulation services {#sdk-simulation-services}
 
@@ -1477,8 +1773,10 @@ client and `Luminumbra::Server::ServerWorldRunner` do.
 ## Shipping defaults
 
 All registered `sim.*` and `render.*` SystemConfig gates, including
-`render.far_world_ladder`, are enabled in both the compiled mask and
-`data/common/systems.json`. Missing or malformed enabled fields
+`render.far_world_ladder`, are enabled in the compiled mask and
+in the shipped configuration. `data/common/systems.json` states the engine's
+gates; the game's own systems are tuned in `data/common/game/systems.json` and
+keep their compiled gate. Missing or malformed enabled fields
 retain defaults; an explicit boolean false clears its bit. Simulation tuning
 selectors use the packaged tuning. `sim.erosion`, `render.moonlight` and
 `render.tree_wind` are declared gates without runtime activation consumers;
@@ -1528,7 +1826,8 @@ cache retries I/O failures at five-second intervals using the existing frame
 clock, logs only changed failure diagnostics and recovery, and caches successful
 loads (including empty directories and valid neighbours of malformed JSON).
 
-Hello v4 carries negotiated lockstep admission limits. Legacy LREC1 streams use
+Hello v5 carries negotiated lockstep admission limits and the engine, replication
+and mod-set identity. Legacy LREC1 streams use
 version 3 and their elided diagnostic suffixes use version 4. Binding species does not
 change those layouts. A species mismatch refuses TCP admission, lockstep handshake
 and replay verification before simulation advances. Existing content-mismatch

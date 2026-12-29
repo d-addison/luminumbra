@@ -43,7 +43,7 @@ INPUTS = {'res/shaders/instanced_mesh.vert', 'res/shaders/static_asset.vert', 'r
           'res/shaders/static_wear.glsl', 'res/shaders/prop_variation.glsl',
           'res/shaders/season_ramp.glsl', 'res/shaders/surface_weather.glsl',
           'res/shaders/plant_procgen.vert', 'res/shaders/plant_procgen.frag',
-          'res/shaders/lod_fade.glsl',
+          'res/shaders/lod_fade.glsl', 'res/shaders/leaf_light.glsl',
           'res/shaders/tree_impostor.vert', 'res/shaders/tree_impostor.frag',
           'res/shaders/skybox.frag', 'res/shaders/g_buffer.vert', 'res/shaders/g_buffer.frag',
           'src/luminumbra_client/rendering/SkyAtmosphereLut.ipp',

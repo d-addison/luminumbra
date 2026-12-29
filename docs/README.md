@@ -16,6 +16,9 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Known Limitations](known-limitations.md) | Current boundaries and explicitly deferred capabilities |
 | [Roadmap](roadmap.md) | Milestone scope and release tracking ([Generated dependency graph](roadmap-generated.md)) |
 | [Doxygen Main Page](index.md) | Landing page for the generated C++ API reference |
+| [Player Guide](@ref player-guide) | Starting, controls, saves and current limits |
+| [Server Host Guide](@ref server-host-guide) | What the headless server can and cannot do |
+| [Modder Guide](@ref modder-guide) | What exists for modding today, and what is planned |
 
 ---
 
@@ -29,6 +32,8 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Far-World Horizon v2](far-world-horizon-v2.md) | Horizon ladder, far-volume generation, meshing, reconciliation, and memory budgets |
 | [Pristine Far Pages](@ref far-pristine-pages) | Count-bounded cave depth extensions and pristine terrain pages |
 | [Far Authority Overlay](far-authority-overlay.md) | `FSV1` byte layout, limits, and refusal table for edit-baked far bricks |
+| [Far-range audit](@ref far-range-audit) | What limits views beyond 16 km, and a proposed order of work |
+| [DirectStorage comparison](@ref directstorage-comparison) | Unmeasured paper study of streaming I/O changes |
 | [Terrain Resolution Options](development/terrain-resolution-options.md) | Band-limited presets and half-metre authoritative grid comparison |
 
 ---
@@ -70,6 +75,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Destruction](@ref destructible-props) | Fracture sets, sidecars, and structural breakup |
 | [Surface Weather](@ref surface-weather) | Wetness, snow, and weather surface state |
 | [Deterministic Work Budgets](deterministic-work-budgets.md) | Bounded per-tick work and payload profiles ([Telemetry](sim-budget-telemetry.md)) |
+| [LAN Discovery and Public Directory](@ref server-discovery) | Beacon limits, host leases and standalone directory deployment |
 | [Audio Release Policy](audio-release-policy.md) | Shipping audio defaults, `--no-audio` capture contract, and device behavior |
 | [Developer Console](developer-console.md) | Commands, bindings, and diagnostics ([UI & Input Services](@ref ui-input-services)) |
 | [Recovery & Durability](recovery-durability-qualification.md) | Crash recovery, save verification, and regional admission contracts |
@@ -86,5 +92,5 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Code Naming Standard](development/naming.md) | Type, file, and identifier conventions |
 | [Windows Daily Runner](windows-daily-runner.md) | Self-hosted MSVC/MSYS2 proof workflow and prerequisites |
 | [CI Qualification Capture](ci-qualification-capture.md) | Binary-bound qualification evidence and artifacts |
-| [Release Notes](release-notes-v0.3.2.md) | `v0.3.2` release summary ([v0.3.0 archive](release-notes-v0.3.0.md)) |
+| [Release Notes](release-notes-v0.3.3.md) | `v0.3.3` release summary ([v0.3.2](release-notes-v0.3.2.md), [v0.3.0](release-notes-v0.3.0.md)) |
 | Release Tooling (`tools/release/README.md`) | Automated release cuts, signing, SBOMs, and publication gate verification |

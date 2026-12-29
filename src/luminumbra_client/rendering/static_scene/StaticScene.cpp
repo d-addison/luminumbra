@@ -1,5 +1,6 @@
 #include <luminumbra/rendering/StaticScene.h>
 
+#include "AuthoredGrain.h"
 #include "authoring/PrefabRuntime.h"
 #include "authoring/PrefabValidation.h"
 
@@ -98,15 +99,16 @@ std::shared_ptr<const StaticMesh> DecodeMesh(const Authoring::PrefabMesh& raw,
     mesh->indices.resize(raw.index_count);
     for (std::size_t i = 0; i < mesh->indices.size(); ++i)
         mesh->indices[i] = Word(raw.bytes, 28 + std::size_t(raw.vertex_count) * 32 + i * 4);
-    if (raw.has_wear) {
+    if (raw.has_wear || raw.has_wind) {
         const std::size_t wear_offset =
             28 + std::size_t(raw.vertex_count) * 32 + std::size_t(raw.index_count) * 4;
         Require(raw.bytes.size() == wear_offset + std::size_t(raw.vertex_count) * 4,
-                "Static wear channel has the wrong extent");
-        mesh->wear.resize(raw.vertex_count);
-        for (std::size_t i = 0; i < mesh->wear.size(); ++i)
+                "Static vertex channel has the wrong extent");
+        auto& channel = raw.has_wear ? mesh->wear : mesh->wind;
+        channel.resize(raw.vertex_count);
+        for (std::size_t i = 0; i < channel.size(); ++i)
             for (std::size_t k = 0; k < 4; ++k)
-                mesh->wear[i][k] = raw.bytes[wear_offset + i * 4 + k];
+                channel[i][k] = raw.bytes[wear_offset + i * 4 + k];
     }
     return mesh;
 }
@@ -145,12 +147,20 @@ std::array<double, N> Values(const nlohmann::json& value) {
 StaticFinish DecodeFinish(const nlohmann::json& value) {
     StaticFinish result;
     const auto& kind = value.at("class");
+    const auto film = [&] {
+        result.iridescence = value.at("iridescenceFactor").get<double>();
+        result.film_ior = value.at("iridescenceIor").get<double>();
+        result.thickness_nm = value.at("iridescenceThicknessMaximum").get<double>();
+    };
     if (kind == "polished_metal") {
         result.kind = StaticFinishKind::Polished;
     } else if (kind == "brushed_metal") {
         result.kind = StaticFinishKind::Brushed;
         result.anisotropy = value.at("anisotropyStrength").get<double>();
         result.rotation = value.at("anisotropyRotation").get<double>();
+    } else if (kind == "iridescent_metal") {
+        result.kind = StaticFinishKind::Pearl;
+        film();
     } else {
         const double ior = value.at("ior").get<double>();
         const double amplitude = (ior - 1) / (ior + 1);
@@ -167,9 +177,7 @@ StaticFinish DecodeFinish(const nlohmann::json& value) {
             result.sheen_roughness = value.at("sheenRoughnessFactor").get<double>();
         } else if (kind == "pearlescent") {
             result.kind = StaticFinishKind::Pearl;
-            result.iridescence = value.at("iridescenceFactor").get<double>();
-            result.film_ior = value.at("iridescenceIor").get<double>();
-            result.thickness_nm = value.at("iridescenceThicknessMaximum").get<double>();
+            film();
         } else {
             result.transmission = value.at("diffuseTransmissionFactor").get<double>();
             if (kind == "subsurface") {
@@ -214,6 +222,7 @@ std::shared_ptr<const StaticDrawSnapshot> PlaceStaticDraws(const StaticDrawSnaps
         draw.variation = variation;
         draw.story = appearance.story;
         draw.story_origin_y = transform[3].y;
+        draw.surface = appearance.surface;
     }
     return snapshot;
 }
@@ -247,9 +256,10 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
         for (const auto& draw : node.draws) {
             if (!impl->meshes.contains(draw.mesh_file)) {
                 const auto& raw = *draw.mesh;
-                impl->decoded_bytes += std::size_t(raw.vertex_count) * sizeof(StaticVertex) +
-                                       std::size_t(raw.index_count) * sizeof(std::uint32_t) +
-                                       (raw.has_wear ? std::size_t(raw.vertex_count) * 4 : 0);
+                impl->decoded_bytes +=
+                    std::size_t(raw.vertex_count) * sizeof(StaticVertex) +
+                    std::size_t(raw.index_count) * sizeof(std::uint32_t) +
+                    (raw.has_wear || raw.has_wind ? std::size_t(raw.vertex_count) * 4 : 0);
                 Require(impl->decoded_bytes <= kByteLimit,
                         "Static prefab decoded byte budget exceeded");
                 impl->meshes.emplace(draw.mesh_file,
@@ -274,6 +284,7 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
             material->base_color = Values<4>(properties.at("base_color"));
             material->emissive = Values<3>(properties.at("emissive"));
             material->emissive_strength = properties.value("emissive_strength", 1.0);
+            material->grain = AuthoredGrain(properties);
             material->metallic = properties.at("metallic").get<double>();
             material->roughness = properties.at("roughness").get<double>();
             material->normal_scale = properties.at("normal_scale").get<double>();
@@ -363,6 +374,7 @@ struct StaticScene::Impl {
         std::map<std::string, glm::dmat4> local_overrides;
         PropVariation variation{};
         Props::StoryPlacement story{};
+        PropSurfaceState surface{};
     };
     using Instances = std::map<std::string, Instance>;
     struct State {
@@ -440,7 +452,8 @@ struct StaticScene::Impl {
                                                bounds,
                                                instance.variation,
                                                instance.story,
-                                               instance.placement[3].y});
+                                               instance.placement[3].y,
+                                               instance.surface});
                 }
             }
         }
@@ -463,8 +476,12 @@ void StaticScene::Replace(const std::string& instance_id,
     Require(Authoring::Detail::Identifier(instance_id) && prefab != nullptr,
             "Invalid static scene instance");
     auto instances = m_impl->state->instances;
-    instances[instance_id] = {
-        std::move(prefab), Matrix(placement), {}, appearance.Sample(), appearance.story};
+    instances[instance_id] = {std::move(prefab),
+                              Matrix(placement),
+                              {},
+                              appearance.Sample(),
+                              appearance.story,
+                              appearance.surface};
     m_impl->Commit(std::move(instances));
 }
 void StaticScene::UpdateLocalMatrices(std::span<const StaticLocalMatrixUpdate> updates,
@@ -509,7 +526,8 @@ void StaticScene::ReplaceAll(std::span<const StaticInstanceDescription> descript
                                 Matrix(description.placement),
                                 {},
                                 description.appearance.Sample(),
-                                description.appearance.story};
+                                description.appearance.story,
+                                description.appearance.surface};
         for (const auto& local : description.locals)
             Require(instance.local_overrides.emplace(local.node_id, Matrix(local.local)).second,
                     "Duplicate complete static node");

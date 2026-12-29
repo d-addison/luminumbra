@@ -162,6 +162,18 @@ std::vector<StructureVoxel> AssembleStructure(const StructureTemplatePool& pool,
                                               const StructureSite& site,
                                               const std::set<std::string>* allowed = nullptr);
 
+// The pieces that AssembleStructure stamps, in stamp order, with the world position of
+// each piece's local origin. Empty for the same inputs that AssembleStructure refuses.
+// The pointers belong to the pool.
+struct PlacedStructurePiece {
+    const StructurePiece* piece = nullptr;
+    IVec3 origin{0, 0, 0};
+};
+std::vector<PlacedStructurePiece>
+AssembleStructurePieces(const StructureTemplatePool& pool,
+                        const StructureSite& site,
+                        const std::set<std::string>* allowed = nullptr);
+
 // fnv1a64 over a canonicalized assembled voxel set (sorted by position then
 // material). Gate snapshot of the assembled fixture.
 u64 ComputeAssembledVoxelHash(const std::vector<StructureVoxel>& voxels);

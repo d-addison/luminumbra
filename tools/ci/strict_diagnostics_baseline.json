@@ -16,27 +16,6 @@
       "count": 1
     },
     {
-      "tu": "src/luminumbra_client/rendering/PixelIo.cpp",
-      "compiler": "clang",
-      "file": "src/luminumbra_client/rendering/PixelIo.cpp",
-      "option": "implicit-int-float-conversion",
-      "count": 4
-    },
-    {
-      "tu": "src/luminumbra_client/rendering/PixelIo.cpp",
-      "compiler": "clang",
-      "file": "src/luminumbra_client/rendering/PixelIo.cpp",
-      "option": "sign-conversion",
-      "count": 4
-    },
-    {
-      "tu": "src/luminumbra_client/rendering/PixelIo.cpp",
-      "compiler": "gcc",
-      "file": "src/luminumbra_client/rendering/PixelIo.cpp",
-      "option": "sign-conversion",
-      "count": 4
-    },
-    {
       "tu": "src/luminumbra_client/ui/components/common/Button.cpp",
       "compiler": "clang",
       "file": "src/luminumbra_client/ui/components/common/Button.cpp",

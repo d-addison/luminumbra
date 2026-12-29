@@ -13,6 +13,7 @@
 #include "rendering/rhi/Compute.h"
 #include "rendering/rhi/DrawResources.h"
 #include "rendering/rhi/GraphicsDevice.h"
+#include "rendering/rhi/gl/Resources.h"
 
 #include "../EnvironmentBrdfLut.gen.h"
 #include "../PassShaderLayouts.h"
@@ -227,7 +228,7 @@ bool LightingPass::prepare_contributions(const RenderContext& ctx) {
     }
     reset_contributions();
     m_contribution = Rhi::create_attachment(*m_registry, {ctx.internal_w(), ctx.internal_h()});
-    Rhi::publish_texture(*m_registry, m_contribution, m_contribution_texture);
+    m_contribution_texture = Rhi::Gl::Resources::name(*m_registry, m_contribution);
     if (!m_contribution)
         return false;
     m_contribution_width = ctx.internal_w();
@@ -276,7 +277,7 @@ void LightingPass::init_environment_brdf(RenderResourceRegistry& registry) {
     if (!table || !Rhi::upload_half_color(registry, "environment_brdf", table, kEnvironmentBrdfLut))
         throw std::runtime_error("Unable to allocate the environment BRDF texture");
     m_brdf = table;
-    Rhi::publish_texture(registry, table, m_environment_brdf);
+    m_environment_brdf = Rhi::Gl::Resources::name(registry, table);
 }
 
 void LightingPass::destroy_environment_brdf(RenderResourceRegistry& registry) {
@@ -304,8 +305,8 @@ void LightingPass::init_lighting_fbo(RenderResourceRegistry& registry, u32 width
     Rhi::create_depth(registry, "lighting_depth", extent, "lighting.depth");
     Rhi::create_color_target(
         registry, "lighting_fbo", "lighting_color", "lighting.fbo", "lighting_depth");
-    Rhi::publish_scene(registry, m_lighting_fbo);
-    if (m_lighting_fbo.fbo_id == 0) {
+    m_lighting_fbo = {registry.lit_scene(), &registry};
+    if (!m_lighting_fbo.scene.target) {
         LUMINUMBRA_CORE_ERROR("Lighting FBO not complete!");
     }
 }
@@ -317,10 +318,7 @@ void LightingPass::destroy_lighting_fbo(RenderResourceRegistry& registry) {
     registry.destroy_owned("lighting_color");
     registry.destroy_owned("lighting_opaque_color");
     registry.destroy_owned("lighting_depth");
-    m_lighting_fbo.fbo_id = 0;
-    m_lighting_fbo.color_texture = 0;
-    m_lighting_fbo.opaque_color_texture = 0;
-    m_lighting_fbo.depth_texture = 0;
+    m_lighting_fbo = {};
     // Release the lazy, framebuffer-sized lightning snapshot.
     if (m_lightning_scene_copy) {
         registry.destroy_owned("lightning_scene_copy");
@@ -347,7 +345,7 @@ void LightingPass::reset_shader() {
 void LightingPass::copy_lighting_color_to_opaque_texture(const RenderContext& ctx) {
     if (!m_registry)
         return;
-    const auto scene = ctx.fullscreen.scene.target ? ctx.fullscreen.scene : m_registry->lit_scene();
+    const auto scene = Rhi::draw_inputs(ctx, *m_registry).shared.scene;
     if (!Rhi::current_device().graphics().copy_color(
             *m_registry, scene.target, scene.opaque, {ctx.internal_w(), ctx.internal_h()}))
         return;
@@ -409,7 +407,7 @@ void LightingPass::execute(const RenderContext& ctx,
     // shader's sky result.
     const bool can_test_depth =
         !ctx.far_world_ladder ||
-        (ctx.gbuffer_depth.id != 0 && PerformanceLevers().Enabled(PerfLever::LadderSkySkip));
+        (ctx.fullscreen.sampled_depth && PerformanceLevers().Enabled(PerfLever::LadderSkySkip));
     const bool skip_sky =
         skybox_follows && can_test_depth && !ctx.static_studio && !requested && inputs.depth_source;
     using enum Rhi::ViewDimension;
@@ -545,6 +543,11 @@ void LightingPass::execute(const RenderContext& ctx,
                 "u_screenSize",
                 glm::vec2(ctx.internal_w(),
                           ctx.internal_h())); // cave AO marches the internal G-buffer
+            // The studio's neutral light ignores the requested look.
+            const auto ambient_look =
+                ctx.static_studio ? RuntimeLighting::kUnit : ctx.lighting.ambient;
+            lighting_shader->setVec3("u_ambientLook",
+                                     {ambient_look[0], ambient_look[1], ambient_look[2]});
 
             if (ctx.static_studio) {
                 lighting_shader->setFloat("u_caveAmbientOcclusion", 0.0f);

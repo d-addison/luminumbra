@@ -395,6 +395,18 @@ void FoliagePass::poll_ground_builds(const std::vector<ChunkScatter>& chunks,
     }
 }
 
+const std::vector<glm::vec4>*
+FoliagePass::finished_ground_samples(const FoliageScatterInput& chunk,
+                                     FoliageGroundVersion& version) const {
+    const auto current = ground_version(chunk);
+    const auto cached = m_surf_grid_cache.find(
+        {detail::pack_foliage_chunk_key(chunk.chunk_xz.x, chunk.chunk_xz.y), current.support});
+    if (cached == m_surf_grid_cache.end() || cached->second.support_revision != current.mesh)
+        return nullptr;
+    version = current;
+    return &cached->second.samples;
+}
+
 const std::vector<glm::vec4>* FoliagePass::prepare_ground_samples(const ChunkScatter& chunk) {
     const auto version = ground_version(chunk);
     const auto key = detail::pack_foliage_chunk_key(chunk.chunk_xz.x, chunk.chunk_xz.y);
@@ -1820,8 +1832,7 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
         return 0;
     }
 
-    if ((!ctx.lit_scene.id && !ctx.fullscreen.scene.target) || !ctx.screen_width ||
-        !ctx.screen_height) {
+    if (!ctx.fullscreen.scene.target || !ctx.screen_width || !ctx.screen_height) {
         return 0;
     }
 

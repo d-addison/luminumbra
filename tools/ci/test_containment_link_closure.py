@@ -684,7 +684,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
             'src/luminumbra_client/core/RuntimeScenarioConfig.cpp',
             'src/luminumbra_client/rendering/Shader.cpp',
             'src/luminumbra_client/rendering/Mesh.cpp',
-            'src/luminumbra_client/app/GameAssets.cpp',
+            'src/luminumbra_common/core/InstalledPacks.cpp',
             'src/luminumbra_client/rendering/RenderPipeline.cpp',
             'src/luminumbra_client/rendering/passes/FoliagePass.cpp',
             'src/luminumbra_client/rendering/passes/FroxelPass.cpp',
@@ -728,7 +728,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
         self.assertNotIn('std::ifstream', buffered)
         self.assertNotIn('std::filesystem::file_size', buffered)
         # The only pathname-only guards discover names. Their byte consumers
-        # are covered above (gallery images go through RmlFileInterface).
+        # are covered above.
         guards = set()
         for directory in ('src', 'test'):
             for path in (ROOT / directory).rglob('*'):
@@ -737,7 +737,6 @@ class ContainmentLinkClosureTests(unittest.TestCase):
         self.assertEqual(guards, {
             'src/luminumbra_common/foliage/SpeciesRegistry.h',
             'src/luminumbra_common/ai/CreatureSpeciesRegistry.h',
-            'src/luminumbra_client/ui/Rml_UIManager.cpp',
         })
         native = (ROOT / 'test/rendering/render_configuration_test.cpp').read_text(encoding='utf-8')
         self.assertIn('verified_loader_bytes(content);', native)
@@ -844,7 +843,11 @@ class ContainmentLinkClosureTests(unittest.TestCase):
         factory = source.index('scenario_runner_factory = GetScenarioRunnerFactory();')
         refusal = source.index('if (scenario_config.active() && !scenario_runner_factory)')
         exit_site = source.index('return kExitScenarioUnavailable;', refusal)
-        window = source.index('glfwInit()', exit_site)
+        window = source.index('window_host.initialize()')
+        host = (ROOT / 'src/luminumbra_client/rendering/rhi/gl/WindowHost.cpp').read_text(
+            encoding='utf-8')
+        self.assertNotIn('glfwInit()', source)
+        self.assertRegex(host, r'bool WindowHost::initialize\(\)\s*\{[^{}]*glfwInit\(\)')
         runner = source.index('scenario_runner_factory(scenario_frame_context)', window)
         self.assertLess(factory, refusal)
         self.assertLess(refusal, exit_site)

@@ -217,9 +217,12 @@ SavedWorld InspectSavedWorld(const fs::path& root,
         result.error = world::ValidateWorldSeedMetadata(json);
         if (result.error.empty())
             result.error = world::ValidateTerrainMesherRevisionMetadata(json);
+        if (result.error.empty())
+            result.error = world::ValidateRockKitMetadata(json);
         if (!result.error.empty())
             return result;
         result.metadata.terrainMesherRevision = world::ReadTerrainMesherRevision(json);
+        result.metadata.rockKit = world::ReadRockKit(json);
         if (json.contains("seedConversionVersion")) {
             result.metadata.seedConversionVersion =
                 json.at("seedConversionVersion").get<std::uint32_t>();

@@ -53,6 +53,11 @@
         return (__VA_ARGS__);                                                                      \
     }()
 
+#elif defined(LUMINUMBRA_ENABLE_PIX_MARKERS)
+
+// Optional Windows timing-capture markers, see cmake/pix.cmake.
+#include "core/PixProfiler.h"
+
 #else
 
 #define LUMIN_PROFILE_FRAME()

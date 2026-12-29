@@ -29,6 +29,15 @@ static_assert(offsetof(FarTileVertex, position) == 0);
 static_assert(offsetof(FarTileVertex, normal) == 6);
 static_assert(offsetof(FarTileVertex, material) == 8);
 
+// D3D12 needs each vertex attribute to start on a 32-bit word and has no
+// three-component 16-bit format. If either rule is broken, a layered GL driver reads
+// back and converts the vertex and index pools for every draw. Both attributes
+// therefore fetch whole words: the shader ignores position.w, and the octahedral
+// normal arrives in the Z and W of four signed bytes that start at position Z.
+inline constexpr std::size_t kFarTileNormalAttributeOffset = 4;
+static_assert(kFarTileNormalAttributeOffset % 4 == 0);
+static_assert(offsetof(FarTileVertex, normal) == kFarTileNormalAttributeOffset + 2);
+
 inline constexpr double kFarTileHorizontalDivisor = 32768.0;
 inline constexpr double kFarTileVerticalDivisor = 8192.0;
 

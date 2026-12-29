@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import runpy
 import struct
 import subprocess
@@ -23,6 +24,9 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 VALIDATOR = HERE / "validate_glb.py"
 FIXTURES = runpy.run_path(str(HERE / "fixtures" / "make_fixtures.py"))
+sys.path.insert(0, str(HERE))
+import kit_finish  # noqa: E402
+
 VALIDATE = runpy.run_path(str(VALIDATOR))
 Validator = VALIDATE["Validator"]
 
@@ -291,6 +295,25 @@ class EmissionTests(unittest.TestCase):
             with self.subTest(sidecar=sidecar):
                 self.check({**lamp, "extras": {"luminumbra_emission": sidecar}},
                            {"material.emission_sidecar"})
+
+    def test_grain_is_one_of_the_named_reliefs(self) -> None:
+        for grain in ("none", "cloth", "wood", "leather", "stone"):
+            self.check({"name": "body", "extras": {"luminumbra_grain": grain}}, set())
+        for grain in ("Wood", "", "oak", None, 1, ["wood"]):
+            with self.subTest(grain=grain):
+                self.check({"name": "body", "extras": {"luminumbra_grain": grain}}, {"material.grain"})
+
+    def test_every_reader_knows_the_same_grains(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        header = (root / "src/luminumbra_common/authoring/MaterialGrain.h").read_text(encoding="utf-8")
+        names = re.search(r"kGrainNames\{([^}]*)\}", header).group(1)
+        native = tuple(name.strip().strip('"') for name in names.split(","))
+        self.assertEqual(native, kit_finish.GRAINS)
+        sys.path.insert(0, str(root / "tools/blender/authoring/service"))
+        from luminumbra_author import formats
+        self.assertEqual((formats.GRAIN_KEY, formats.GRAINS), (kit_finish.GRAIN_KEY, kit_finish.GRAINS))
+        row = json.loads((root / "docs/schemas/matlib.v1.schema.json").read_text(encoding="utf-8"))["$defs"]["material"]
+        self.assertEqual(tuple(row["properties"]["grain"]["enum"]), kit_finish.GRAINS)
 
     def test_intensity_needs_something_to_scale(self) -> None:
         self.check({"name": "soil", "extras": {"luminumbra_emission": {"intensity": 3}}},

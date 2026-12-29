@@ -9,9 +9,6 @@
     0.68,
     0.95
   ],
-  "biomes": [
-    "wetland",
-    "plains"
-  ],
+  "biomes": ["wetland", "plains", "woodland"],
   "nocturnal": true
 }

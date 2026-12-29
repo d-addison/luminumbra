@@ -157,8 +157,7 @@ void BakeCreatureMarkers(Luminumbra::Rendering::PlantProcgenPass* pp,
         }
         // rest poses: a resting/sleeping creature reads as "bedded
         // down" — the marker shrinks, SQUATS (flattens vertically), and dims, so a
-        // sleeping subject is visibly distinct from an awake one. This is what a behaviour
-        // photo objective ( BehavioralMatch) is shot against. Render-only; the
+        // sleeping subject is visibly distinct from an awake one. Render-only; the
         // action is the brain's last_action (Rest=4, Sleep=5).
         float restSquash = 1.0f;
         if (cr.last_action == 5) { // Sleep — most settled
@@ -214,8 +213,8 @@ void BakeCreatureMarkers(Luminumbra::Rendering::PlantProcgenPass* pp,
         }
 
         // LUMIN CRYSTALS — a tall bright shard at each cave point-light. It sits
-        // inside its own glow so it reads as a luminous crystal (and is the photo subject the
-        // light makes visible). The PointLightComponent does the actual cave illumination.
+        // inside its own glow so it reads as a luminous crystal. The PointLightComponent does the
+        // actual cave illumination.
         auto plview = reg.view<const Luminumbra::Components::PointLightComponent,
                                const Luminumbra::Components::TransformComponent>();
         for (auto e : plview) {
@@ -419,80 +418,26 @@ void BuildProcgenRockPalette(ProcgenPlantState& state, Luminumbra::Rendering::Re
 // world_hash impact). Uses the same LOD cache registration as the rocks and the
 // unsigned-only position hash (signed int*prime overflow is release-only UB that
 // miscompiles to a NaN-normal stall — see memory procgen-hash-signed-overflow-ub).
-constexpr int kBushPaletteSize = 6;
 void BuildProcgenBushPalette(ProcgenPlantState& state, Luminumbra::Rendering::RenderPipeline& rp) {
     if (state.bushPaletteCount > 0)
         return;
-    using V = Luminumbra::Rendering::Vertex;
-    const float t = 1.6180339887f;
-    const glm::vec3 ico[12] = {{-1, t, 0},
-                               {1, t, 0},
-                               {-1, -t, 0},
-                               {1, -t, 0},
-                               {0, -1, t},
-                               {0, 1, t},
-                               {0, -1, -t},
-                               {0, 1, -t},
-                               {t, 0, -1},
-                               {t, 0, 1},
-                               {-t, 0, -1},
-                               {-t, 0, 1}};
-    auto h01 = [](int a, int b) {
-        std::uint32_t ua = static_cast<std::uint32_t>(static_cast<std::int64_t>(a)) * 73856093u;
-        std::uint32_t ub = static_cast<std::uint32_t>(static_cast<std::int64_t>(b)) * 19349663u;
-        std::uint64_t z = static_cast<std::uint64_t>(ua ^ ub) + 0x9E3779B97F4A7C15ull;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        z = z ^ (z >> 31);
-        return static_cast<float>((z >> 11) * (1.0 / 9007199254740992.0));
-    };
-    // Use the same closed coarse hulls as rocks, scaled to the cluster AABB.
+    using Luminumbra::Rendering::MeshLoader;
     int built = 0;
     for (int p = 0; p < kBushPaletteSize; ++p) {
-        std::vector<V> verts;
-        std::vector<std::uint32_t> idx;
-        // At most three lobes, twelve cards per lobe, four vertices/six indices per card.
-        verts.reserve(144);
-        idx.reserve(216);
-        glm::vec3 lo(1.0e9f), hi(-1.0e9f); // cluster AABB for the LOD hull
-        // 2-3 overlapping lobes per bush, with leaves along the icosahedral directions.
-        const int lobes = 2 + static_cast<int>(h01(p, 41) * 2.0f); // 2..3
-        for (int l = 0; l < lobes; ++l) {
-            // lobe centre offset (low + spread out so the cluster reads as a mound).
-            const glm::vec3 centre((h01(p * 7 + l, 11) - 0.5f) * 0.9f,
-                                   0.18f + 0.30f * h01(p * 7 + l, 12),
-                                   (h01(p * 7 + l, 13) - 0.5f) * 0.9f);
-            // squashed (wider than tall) so it sits like a shrub, not a ball.
-            const glm::vec3 lobeScale(0.40f + 0.30f * h01(p * 7 + l, 14),
-                                      0.26f + 0.22f * h01(p * 7 + l, 15),
-                                      0.40f + 0.30f * h01(p * 7 + l, 16));
-            for (int i = 0; i < 12; ++i) {
-                const glm::vec3 normal = glm::normalize(ico[i]);
-                const float radius = 0.78f + 0.42f * h01((p * 7 + l) * 13 + i, 7);
-                const glm::vec3 center = centre + normal * radius * lobeScale * 0.7f;
-                const auto card = BuildBushLeafCard(center, normal, 0.24f, 0.18f);
-                const auto first = static_cast<std::uint32_t>(verts.size());
-                verts.push_back({card[0], normal, {0.0f, 0.0f}});
-                verts.push_back({card[1], normal, {1.0f, 0.0f}});
-                verts.push_back({card[2], normal, {1.0f, 1.0f}});
-                verts.push_back({card[3], normal, {0.0f, 1.0f}});
-                for (const auto& position : card) {
-                    lo = glm::min(lo, position);
-                    hi = glm::max(hi, position);
-                }
-                for (const std::uint32_t corner : {0u, 1u, 2u, 0u, 2u, 3u}) {
-                    idx.push_back(first + corner);
-                }
-            }
-        }
-        state.bushTops.push_back(hi.y);
+        const auto shape = BuildBushShape(p);
+        const auto levels = Luminumbra::Rendering::GenerateBush(
+            shape.lobes, shape.lo, shape.hi, static_cast<std::uint64_t>(p));
+        state.bushTops.push_back(shape.hi.y);
         const std::string base = "procgen://bush_" + std::to_string(p);
-        rp.register_procgen_mesh(base,
-                                 Luminumbra::Rendering::MeshLoader::CreateFromArrays(verts, idx));
-        //  distance LODs (GBufferPass picks by camera distance; absent -> LOD0).
-        rp.register_procgen_mesh(base + ".lod1", BuildGroundCoverMesh(lo, hi, false));
-        rp.register_procgen_mesh(base + ".lod2", BuildGroundCoverMesh(lo, hi, false));
-        rp.register_procgen_mesh(base + ".lod3", BuildGroundCoverMesh(lo, hi, true));
+        const auto mesh = [&](std::size_t level) {
+            return MeshLoader::CreateFromArrays(levels[level].vertices, levels[level].indices);
+        };
+        // GBufferPass picks the mesh by camera distance.
+        rp.register_procgen_mesh(base, mesh(0));
+        rp.register_procgen_mesh(base + ".lod1", mesh(1));
+        rp.register_procgen_mesh(base + ".lod2", mesh(1));
+        rp.register_procgen_mesh(base + ".lod3", mesh(2));
+        rp.share_leaf_texture(base);
         ++built;
     }
     state.bushPaletteCount = built;

@@ -19,6 +19,8 @@ FINISH_EXTENSIONS = frozenset("KHR_materials_" + name for name in (
     "specular", "ior", "clearcoat", "sheen", "iridescence", "diffuse_transmission", "anisotropy",
     "volume", "emissive_strength"))
 FINISH_KEY = "luminumbra_material_class"
+GRAIN_KEY = "luminumbra_grain"
+GRAINS = ("none", "cloth", "wood", "leather", "stone")
 LEGACY_FINISHES = ("matte_dielectric", "painted_worn_metal", "glass")
 
 

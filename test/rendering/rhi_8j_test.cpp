@@ -2,6 +2,7 @@
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/GBuffer.h"
 #include "rendering/RenderPipeline.h"
@@ -9,6 +10,7 @@
 #include "rendering/rhi/Replay.h"
 #include "rendering/rhi/gl/Resources.h"
 #include "rhi_far_fixture.h"
+#include "rhi_program_probe.h"
 
 namespace Luminumbra::TestSupport::Far {
 namespace {
@@ -31,7 +33,8 @@ void main(){color=vec4(float(tag)/8,1,0,1);material=uint(tag+u_useInstanceOrigin
 )");
     ASSERT_TRUE(shader.IsValid());
     shader.use();
-    const GLint location = glGetUniformLocation(shader.Id(), "tag");
+    const auto program = RenderProbe::Program(shader.handle());
+    const GLint location = glGetUniformLocation(program, "tag");
     ASSERT_GE(location, 0);
     FarWorldPassUniforms parameters;
     parameters.Cache(shader);
@@ -107,7 +110,7 @@ void main(){color=vec4(float(tag)/8,1,0,1);material=uint(tag+u_useInstanceOrigin
         EXPECT_EQ(binding(GL_VERTEX_ARRAY_BINDING), 0u);
         EXPECT_EQ(binding(GL_DRAW_FRAMEBUFFER_BINDING), target.fbo);
         EXPECT_EQ(binding(GL_READ_FRAMEBUFFER_BINDING), target.fbo);
-        EXPECT_EQ(binding(GL_CURRENT_PROGRAM), shader.Id());
+        EXPECT_EQ(binding(GL_CURRENT_PROGRAM), program);
         EXPECT_TRUE(glIsEnabled(GL_DEPTH_TEST));
         EXPECT_EQ(binding(GL_UNPACK_SKIP_ROWS), 0u);
         EXPECT_EQ(binding(GL_DRAW_INDIRECT_BUFFER_BINDING), buffer);
@@ -119,10 +122,9 @@ void main(){color=vec4(float(tag)/8,1,0,1);material=uint(tag+u_useInstanceOrigin
         glGetNamedFramebufferAttachmentParameteriv(
             fbo, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &value);
         EXPECT_EQ(static_cast<GLuint>(value), target.images[0]);
-        glGetUniformiv(shader.Id(), location, &value);
+        glGetUniformiv(program, location, &value);
         EXPECT_EQ(value, 1);
-        glGetUniformiv(
-            shader.Id(), glGetUniformLocation(shader.Id(), "u_useInstanceOrigin"), &value);
+        glGetUniformiv(program, glGetUniformLocation(program, "u_useInstanceOrigin"), &value);
         EXPECT_EQ(value, 0);
         const auto indexed = [](GLenum name, GLuint slot) {
             GLint64 data = 0;
@@ -177,9 +179,10 @@ void gbuffer_planes(MigrationCapture& capture,
                     Frame& result) {
     const auto& g = pipeline.gbuffer();
     ASSERT_NE(g.owner, nullptr);
-    ASSERT_NE(g.fbo_id, 0u);
-    EXPECT_EQ(Rhi::Gl::Resources::name(*g.owner, g.target), g.fbo_id);
-    EXPECT_EQ(glCheckNamedFramebufferStatus(g.fbo_id, GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    ASSERT_NE(RenderProbe::Framebuffer(g), 0u);
+    EXPECT_EQ(g.owner->fbo("gbuffer_fbo"), g.target);
+    EXPECT_EQ(glCheckNamedFramebufferStatus(RenderProbe::Framebuffer(g), GL_FRAMEBUFFER),
+              GL_FRAMEBUFFER_COMPLETE);
     std::size_t index = 0;
     const auto plane = [&](GLuint texture,
                            const char* name,
@@ -207,17 +210,18 @@ void gbuffer_planes(MigrationCapture& capture,
                       stride,
                       bytes);
     };
-    if (g.authored_texture)
-        plane(g.position_texture, "_position", GL_RGB, GL_FLOAT, "RGB32F", 12);
+    if (RenderProbe::Name(g, g.authored()))
+        plane(RenderProbe::Name(g, g.position()), "_position", GL_RGB, GL_FLOAT, "RGB32F", 12);
     else
-        plane(g.position_texture, "_position", GL_RGB, GL_HALF_FLOAT, "RGB16F", 6);
-    plane(g.normal_texture, "_normal", GL_RGBA, GL_UNSIGNED_BYTE, "RGBA8", 4);
-    plane(g.albedo_texture, "_albedo", GL_RGBA, GL_UNSIGNED_BYTE, "RGBA8", 4);
-    plane(g.material_texture, "_material", GL_RG, GL_HALF_FLOAT, "RG16F", 4);
-    plane(g.motion_vector_texture, "_motion", GL_RG, GL_HALF_FLOAT, "RG16F", 4);
-    plane(g.depth_texture, "_depth", GL_DEPTH_COMPONENT, GL_FLOAT, "D32F", 4);
-    if (g.authored_texture)
-        plane(g.authored_texture, "_authored", GL_RGBA, GL_HALF_FLOAT, "RGBA16F", 8);
+        plane(RenderProbe::Name(g, g.position()), "_position", GL_RGB, GL_HALF_FLOAT, "RGB16F", 6);
+    plane(RenderProbe::Name(g, g.normal()), "_normal", GL_RGBA, GL_UNSIGNED_BYTE, "RGBA8", 4);
+    plane(RenderProbe::Name(g, g.albedo()), "_albedo", GL_RGBA, GL_UNSIGNED_BYTE, "RGBA8", 4);
+    plane(RenderProbe::Name(g, g.material()), "_material", GL_RG, GL_HALF_FLOAT, "RG16F", 4);
+    plane(RenderProbe::Name(g, g.motion()), "_motion", GL_RG, GL_HALF_FLOAT, "RG16F", 4);
+    plane(RenderProbe::DepthImage(g), "_depth", GL_DEPTH_COMPONENT, GL_FLOAT, "D32F", 4);
+    if (RenderProbe::Name(g, g.authored()))
+        plane(
+            RenderProbe::Name(g, g.authored()), "_authored", GL_RGBA, GL_HALF_FLOAT, "RGBA16F", 8);
 }
 
 enum class ResizeOrder {

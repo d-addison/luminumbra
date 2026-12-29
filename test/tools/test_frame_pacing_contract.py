@@ -49,8 +49,8 @@ class FramePacingSourceContract(unittest.TestCase):
         # live player choices with the same measurement override.
         self.assertEqual(source.count("luminumbra::core::ResolveFramePacing("), 3)
         self.assertEqual(source.count(RESOLVE), 3)
-        self.assertIn("intapplied_swap_interval=" + RESOLVE + ".vsync?1:0;"
-                      "glfwSwapInterval(applied_swap_interval);", source)
+        self.assertIn("constintinitial_swap_interval=" + RESOLVE + ".vsync?1:0;"
+                      "window_host.set_swap_interval(initial_swap_interval);", source)
         self.assertIn("constautopacing=" + RESOLVE + ";", source)
         self.assertIn("constintswap_interval=" + RESOLVE + ".vsync?1:0;", source)
 
@@ -83,7 +83,13 @@ class FramePacingSourceContract(unittest.TestCase):
     def assert_live_settings_wiring(self, main, debug_ui, rml_ui):
         self.assertNotIn("glfwSwapInterval(", debug_ui)
         self.assertNotIn("glfwSwapInterval(", rml_ui)
-        self.assertEqual(main.count("glfwSwapInterval("), 2)
+        self.assertNotIn("glfwSwapInterval(", main)
+        self.assertEqual(main.count("window_host.set_swap_interval("), 2)
+        host = read_cpp("rendering/rhi/gl/WindowHost.cpp")
+        self.assertEqual(host.count("glfwSwapInterval("), 1)
+        self.assertIn("WindowHost::apply_swap_interval(intinterval){glfwSwapInterval(interval);}", host)
+        self.assertIn("interval==m_interval||glfwGetCurrentContext()!=m_window)return;"
+                      "apply_swap_interval(interval);m_interval=interval;", host)
         self.assertIn("sb.SetVSync=[&](boolv){g_systemConfig.user().vsync=v;};", main)
         self.assertIn("sb.SetFrameCap=[&](intcap){"
                       "if(luminumbra::core::IsValidFrameCap(cap))"
@@ -107,11 +113,9 @@ class FramePacingSourceContract(unittest.TestCase):
         settings = debug_ui[debug_ui.index("voidDrawSettingsContents("):]
         self.assertIn('ImGui::Checkbox("VSync",&us.vsync);', settings)
         self.assertIn('ImGui::Combo("Framecap",&selected_cap,cap_labels,cap_count)', settings)
-        apply = "if(swap_interval!=applied_swap_interval){glfwSwapInterval(swap_interval);"
-        self.assertIn(apply + "applied_swap_interval=swap_interval;}", loop)
+        apply = "window_host.set_swap_interval(swap_interval);"
         self.assertLess(resolve, loop.index(apply))
-        self.assertLess(loop.index(apply), loop.index(
-            'LUMIN_PROFILE_WAIT("Clientpresentwait",glfwSwapBuffers(window));'))
+        self.assertLess(loop.index(apply), loop.index("window_host.present()"))
 
     def test_all_measurement_overrides_reach_all_production_calls(self):
         self.assert_measurement_wiring(self.main)

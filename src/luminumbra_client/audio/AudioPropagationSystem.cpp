@@ -192,21 +192,13 @@ void AudioPropagationSystem::CalculatePropagationAsync(
 
 AudioPropagationSystem::ThunderCue
 AudioPropagationSystem::ComputeThunderCue(const glm::vec3& strike_position,
-                                          const glm::vec3& listener) const {
-    // thin thunder cue . Geometric flash-to-bang delay only --
-    // distance / speed_of_sound -- plus a smooth distance attenuation. No reflection
-    // tracing, no environment analysis, no physics dependency: this is the minimal
-    // additive hook, not new propagation machinery. speed_of_sound is the existing
-    // setting (343 m/s default).
-    ThunderCue cue;
-    cue.distance = glm::distance(strike_position, listener);
-    const auto settings = GetSettings();
-    const float c = settings.speed_of_sound > 1.0f ? settings.speed_of_sound : 343.0f;
-    cue.delay_seconds = cue.distance / c;
-    // Inverse-ish falloff: distant strikes are quieter (and the low rumble carries),
-    // bounded to [0, 1]. ~600 m halves the volume.
-    cue.volume_multiplier = 1.0f / (1.0f + cue.distance / 600.0f);
-    return cue;
+                                          const glm::vec3& listener,
+                                          const Audio::AcousticMaterialTable& materials) const {
+    return Audio::ComputeThunderCue(strike_position,
+                                    listener,
+                                    materials,
+                                    Audio::MakeThunderRaycast(m_physicsSystem),
+                                    GetSettings().speed_of_sound);
 }
 
 AudioPropagationSystem::AmbienceBed AudioPropagationSystem::ComputeAmbienceBed(

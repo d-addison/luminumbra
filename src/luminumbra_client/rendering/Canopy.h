@@ -25,10 +25,12 @@ struct CanopySource {
 struct Canopy {
     static constexpr std::array<const char*, 3> roles{"trunk", "branches", "leaves"};
     static std::string Key(std::size_t role);
+    // The forest shares one camera draw budget, whichever source its trees come from.
+    static constexpr std::size_t kForestDraws = 24;
 
     std::string part;
     std::string digest;
-    Client::App::PartSound sound;
+    Client::App::PartSound sound; // Empty for a silent tree.
     std::shared_ptr<const Client::App::VariationSet> variation;
     std::vector<Client::App::PartSound> variationSounds;
     TreeLodConfig lod;
@@ -54,6 +56,16 @@ struct Canopy {
                           const Client::App::PartSounds& sounds,
                           const std::filesystem::path& directory);
 
+    // A tree may join its branches to the trunk mesh, which saves their draws.
+    bool has(std::size_t role) const {
+        return !meshes.front()[role].indices.empty();
+    }
+    // Camera draws for any number of standing copies: one for each role and mesh level, and
+    // one for the far picture. Levels of equal deviation never show together.
+    std::size_t draws() const;
+    // Refuses a forest above the budget, naming its count.
+    static void CheckForest(std::span<const std::shared_ptr<const Canopy>> trees);
+
     // Fits quadExtent to the full-detail mesh from every atlas direction.
     void MeasureQuad();
     void CheckLevels() const;
@@ -76,11 +88,8 @@ struct Canopy {
     CanopySource source(
         std::uint64_t site, glm::vec3 position, float distance, bool atlas, float scale = 1) const {
         const auto& donor = variation ? variationSounds.at(variation->selectIndex(site)) : sound;
-        // A generated tree carries no kit sound.
-        return {donor.event.empty() ? nullptr : &donor,
-                site,
-                position,
-                static_cast<std::size_t>(select(distance, scale, atlas))};
+        const auto* rustle = donor.soundId.empty() ? nullptr : &donor;
+        return {rustle, site, position, static_cast<std::size_t>(select(distance, scale, atlas))};
     }
 };
 } // namespace Luminumbra::Rendering

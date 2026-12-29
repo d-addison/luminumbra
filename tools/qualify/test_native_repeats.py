@@ -25,6 +25,7 @@ import native_process as proc  # noqa: E402
 import native_repeats as nr  # noqa: E402
 import repeat_qualification as rq  # noqa: E402
 import server_load_diagnostic as diagnostic  # noqa: E402
+import server_load_qualification as qualification  # noqa: E402
 
 ROOT = HERE.parents[1]
 LANE = "msvc-lane"
@@ -594,6 +595,116 @@ class ExecutorTests(unittest.TestCase):
             self.assertIn("no symbols available", evidence["collection_errors"][0])
             retained = tmp / evidence["collected"][0]["path"]
             self.assertEqual(np_.file_sha256(retained), evidence["collected"][0]["sha256"])
+
+
+class StandaloneQualificationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.exe = self.root / "world_open_refusal_test.exe"
+        self.exe.write_bytes(FAKE_EXE)
+        self.output = self.root / "campaign"
+        self.output.mkdir()
+        self.fake = FakeQualify(EXE_SHA)
+        self.changes = {}
+        producer = mock.patch.object(rq, "run_qualification", side_effect=self.produce)
+        producer.start()
+        self.addCleanup(producer.stop)
+
+    def produce(self, args, extra):
+        code = self.fake(args, extra)
+        receipt = json.loads(args.receipt.read_bytes())
+        receipt["command"] = rq.build_command(Path(receipt["exe"]["snapshot_path"]),
+                                              args.gtest_filter, extra,
+                                              Path("<iter-N>") / "gtest.json")
+        receipt["iterations"][0].update(self.changes.get(len(self.fake.calls), {}))
+        args.receipt.write_bytes(np_.canonical_bytes(receipt))
+        return code
+
+    def campaign(self, batch_size=None):
+        return qualification.run_campaign(self.exe, self.output, CANDIDATE,
+                                          self.root / "wer", batch_size)
+
+    def summary(self):
+        return json.loads((self.output / qualification.SUMMARY).read_bytes())
+
+    def test_only_the_last_start_completes_the_roster(self):
+        checkpoints = []
+
+        def record(path, summary):
+            self.assertEqual(path, self.output / qualification.SUMMARY)
+            checkpoints.append((summary["passed"], summary["clean"]))
+
+        with mock.patch.object(qualification, "launch", return_value=0) as launch, \
+                mock.patch.object(qualification, "check_start", return_value=EXE_SHA), \
+                mock.patch.object(rq, "write_receipt", side_effect=record):
+            self.assertEqual(self.campaign(), 0)
+        cases = nr.load_cases()
+        expected = nr.campaign_order(cases["names"], cases["focal"], 20)
+        self.assertEqual([call.args[1] for call in launch.call_args_list],
+                         [case for case, _ in expected])
+        self.assertEqual(checkpoints, [(i, i == 2000) for i in range(2001)])
+
+    def test_resume_crosses_case_boundary_without_repeating_a_start(self):
+        self.assertEqual(self.campaign(19), 3)
+        self.assertEqual(self.campaign(2), 3)
+        receipt = self.summary()
+        self.assertFalse(receipt["clean"])
+        self.assertEqual(receipt["identity"]["planned"], 2000)
+        self.assertEqual(receipt["passed"], 21)
+        cases = nr.load_cases()
+        order = nr.campaign_order(cases["names"], cases["focal"], nr.REPETITIONS)
+        self.assertEqual([args.gtest_filter for args, _ in self.fake.calls],
+                         [case for case, _ in order[:21]])
+        self.assertEqual(len({args.cwd for args, _ in self.fake.calls}), 21)
+        for args, extra in self.fake.calls:
+            self.assertEqual((args.count, args.expected_tests, args.timeout_seconds), (1, 1, 120))
+            self.assertEqual(args.wer_dump_folder, self.root / "wer")
+            self.assertFalse(args.allow_no_dumps)
+            self.assertEqual(extra, [])
+
+    def test_first_fault_is_terminal_even_when_the_harness_reports_success(self):
+        for outcome, changes, reason in (
+                ("crash", {}, "crash dump"),
+                ("crash-no-dump", {}, "abnormal exit"),
+                ("pass", {"timed_out": True}, "hang"),
+                ("pass", {"crash_artifacts": ["core"]}, "crash dump"),
+                ("collection-error", {}, "collection failed"),
+                ("wrong-name", {}, "observed")):
+            with self.subTest(reason=reason):
+                self.output = self.root / (outcome + reason)
+                self.output.mkdir()
+                self.fake = FakeQualify(EXE_SHA, {2: outcome})
+                self.changes = {2: changes}
+                self.assertEqual(self.campaign(3), 1)
+                receipt = self.summary()
+                self.assertFalse(receipt["clean"])
+                self.assertEqual(receipt["passed"], 1)
+                self.assertEqual(receipt["first_failure"]["repetition"], 2)
+                self.assertIn(reason, receipt["first_failure"]["reason"])
+                with self.assertRaisesRegex(ValueError, "stopped"):
+                    self.campaign(1)
+                self.assertEqual(len(self.fake.calls), 2)
+
+    def test_resume_rechecks_executable_and_prior_evidence(self):
+        self.assertEqual(self.campaign(1), 3)
+        self.exe.write_bytes(b"other executable")
+        with self.assertRaisesRegex(ValueError, "changed executable"):
+            self.campaign(1)
+        self.exe.write_bytes(FAKE_EXE)
+        log = next(self.output.rglob("iter-1.log"))
+        log.write_bytes(b"replaced")
+        self.assertEqual(self.campaign(1), 1)
+        self.assertIn("evidence changed", self.summary()["first_failure"]["reason"])
+        self.assertEqual(len(self.fake.calls), 1)
+
+    def test_incomplete_attempt_is_never_relaunched_or_skipped(self):
+        self.assertEqual(self.campaign(1), 3)
+        (self.output / "0002").mkdir()
+        self.assertEqual(self.campaign(1), 1)
+        self.assertEqual(len(self.fake.calls), 1)
+        self.assertEqual(self.summary()["first_failure"]["repetition"], 2)
 
 
 class LinuxDiagnosticTests(unittest.TestCase):

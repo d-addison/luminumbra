@@ -40,7 +40,6 @@ _SERVER_RUNNER_VARIANTS = (
     "world-open refusal owns the shipping replay body with common-only headers.",
 )
 ALLOWLIST = {
-    "src/luminumbra_server/ServerWorldRunner.cpp": _SERVER_RUNNER_VARIANTS,
     "src/luminumbra_server/modes/ModeHelpers.cpp": _SERVER_RUNNER_VARIANTS,
     "src/luminumbra_server/modes/Replay.cpp": _SERVER_RUNNER_VARIANTS,
     "src/luminumbra_common/core/GraphicsPresetClassifier.cpp": (
@@ -61,10 +60,6 @@ ALLOWLIST = {
     "src/luminumbra_client/rendering/PassShaderLayouts.cpp": _REFLECTION_VARIANTS,
     "src/luminumbra_client/rendering/ShaderReflection.cpp": _REFLECTION_VARIANTS,
     "src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp": _REFLECTION_VARIANTS,
-    "src/luminumbra_client/rendering/CaptureHooks.cpp": (
-        frozenset({"capture_sdk_trigger_test", "render_capture_test"}),
-        "Render capture adds LUMINUMBRA_SOURCE_ROOT, first-party policy and GL "
-        "dependencies; SDK triggering keeps its isolated API doubles."),
     "src/luminumbra_client/rendering/rhi/RhiBackend.cpp": (
         frozenset({"rhi_backend_test", "rhi_device_bringup_test"}),
         "Device bringup is conditional on LUMINUMBRA_ENABLE_DILIGENT and inherits "

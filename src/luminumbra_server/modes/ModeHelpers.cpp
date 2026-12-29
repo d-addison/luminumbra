@@ -1,5 +1,8 @@
 #include "ModeHelpers.h"
+#include "../BalancedBodies.h"
 #include "luminumbra_common/ai/DistantPolicy.h"
+#include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/world/RockSites.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -55,7 +58,37 @@ bool ReadPresetInput(const ServerCliOptions& options,
                path, Persistence::SavedInputLimits::kPresetBytes, source, missing, false) &&
            !missing;
 }
+
+// The configuration a host with these options gives its session, without a world.
+bool ConfigureRuntimeSession(const ServerCliOptions& options,
+                             Luminumbra::world::GameSession& session) {
+    const auto root =
+        options.root.empty() ? std::filesystem::path(".") : std::filesystem::path(options.root);
+    std::string error;
+    if (!session.RegisterComposedGame(
+            root,
+            options.systems_config_override ? &*options.systems_config_override : nullptr,
+            error)) {
+        LUMINUMBRA_CORE_ERROR("Game package refused: {}", error);
+        return false;
+    }
+    const auto runner_config = RunnerConfigFrom(options);
+    session.SetFiniteHydrologyEnabled(runner_config.finite_hydrology);
+    if (runner_config.region_scheduler)
+        session.SetRegionSchedulerConfig(*runner_config.region_scheduler);
+    return !runner_config.weather_schedule ||
+           session.SetWeatherSchedule(*runner_config.weather_schedule);
+}
 } // namespace
+
+std::optional<Luminumbra::Net::BodyWireIdentity>
+RuntimeBodyIdentityFrom(const ServerCliOptions& options) {
+    Luminumbra::world::GameSession session;
+    if (!ConfigureRuntimeSession(options, session))
+        return std::nullopt;
+    return Luminumbra::Server::BalancedBodyIdentity(
+        session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision());
+}
 
 Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options) {
     namespace fs = std::filesystem;
@@ -64,16 +97,26 @@ Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options) {
     hello.seed = std::strtoull(options.seed.c_str(), nullptr, 10);
     hello.preset = options.preset;
     hello.client_id = LocalNetworkPlayerId(options);
+    if (options.session)
+        hello.protocol_version = Luminumbra::Net::kSessionDiscoveryProtocol;
+    try {
+        hello.protocol.rock_kit =
+            Luminumbra::World::RockShapesDigest(Luminumbra::World::InstalledRockShapes(root));
+    } catch (const std::exception& e) {
+        // Shared admission refuses the empty preset identity.
+        LUMINUMBRA_CORE_ERROR("Content pack refused: {}", e.what());
+        return hello;
+    }
+    std::string package_error;
+    const auto packages =
+        Luminumbra::world::ScriptPackages::Load(options.packages_path, package_error);
+    if (!packages) {
+        LUMINUMBRA_CORE_ERROR("Script packages refused: {}", package_error);
+        return hello;
+    }
+    hello.protocol.packages = packages->identities();
     Luminumbra::world::GameSession session;
-    session.ApplySystemConfig(options.systems_config_override
-                                  ? *options.systems_config_override
-                                  : luminumbra::core::SystemConfig::LoadFromRuntimeRoot(root));
-    const auto runner_config = RunnerConfigFrom(options);
-    session.SetFiniteHydrologyEnabled(runner_config.finite_hydrology);
-    if (runner_config.region_scheduler)
-        session.SetRegionSchedulerConfig(*runner_config.region_scheduler);
-    if (runner_config.weather_schedule &&
-        !session.SetWeatherSchedule(*runner_config.weather_schedule))
+    if (!ConfigureRuntimeSession(options, session))
         return hello;
     // Network hosts create a new world with this calendar, even when active regions are off.
     hello.system_config_identity = session.SystemConfigIdentity(Luminumbra::world::WorldCalendar{});
@@ -88,7 +131,9 @@ Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options) {
                 source, Luminumbra::world::TerrainPresetUse::NewWorld),
             root / "data",
             session.ActiveRegionsEnabled(),
-            policy);
+            policy,
+            {},
+            session.ContentRoots());
         hello.preset_content_hash = preset.preset_content_hash;
     } catch (const nlohmann::json::exception&) {
         // Join and soak clients have no prior world validation. Keep the empty
@@ -101,6 +146,7 @@ Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options) {
 Luminumbra::Server::ServerWorldRunnerConfig RunnerConfigFrom(const ServerCliOptions& options) {
     Luminumbra::Server::ServerWorldRunnerConfig config;
     config.root_path = options.root;
+    config.packages_path = options.packages_path;
     config.systems_config_override = options.systems_config_override;
     config.preset_json_override = options.preset_json_override;
     config.weather_schedule = options.weather_schedule;
@@ -151,6 +197,15 @@ std::string ScheduledWorkloadRefusal(const ServerCliOptions& options,
     return {};
 }
 
+std::string ReplayPackageRefusal(const ServerCliOptions& options,
+                                 const Luminumbra::Replay::ReplayHeader& header) {
+    std::string error;
+    const auto packages = Luminumbra::world::ScriptPackages::Load(options.packages_path, error);
+    return packages ? luminumbra::mods::DescribeRecordedPackageMismatch(packages->identities(),
+                                                                        header.packages)
+                    : "Script packages refused: " + error;
+}
+
 std::optional<Luminumbra::Server::ServerWorldRunnerConfig>
 ReplayRunnerConfigFrom(const ServerCliOptions& options,
                        const Luminumbra::Replay::ReplayHeader& header,
@@ -159,7 +214,8 @@ ReplayRunnerConfigFrom(const ServerCliOptions& options,
     using Luminumbra::world::TerrainPresetUse;
     if (refusal)
         *refusal = Luminumbra::Replay::ConfigurationRefusal::IncompatibleConfiguration;
-    if (!ScheduledWorkloadRefusal(options, header).empty())
+    if (!ScheduledWorkloadRefusal(options, header).empty() ||
+        !ReplayPackageRefusal(options, header).empty())
         return std::nullopt;
     // Keep the new-world 4 KiB seed bound before hashing or replacing the input.
     if (header.seed_string.size() > Luminumbra::Persistence::SavedInputLimits::kWorldSeedBytes)
@@ -168,6 +224,7 @@ ReplayRunnerConfigFrom(const ServerCliOptions& options,
         return std::nullopt;
     Luminumbra::Server::ServerWorldRunnerConfig config;
     config.root_path = options.root;
+    config.packages_path = options.packages_path;
     config.seed = header.seed_string;
     if ((header.seed >> 32) == (Luminumbra::Replay::kResolvedSeedTag >> 32)) {
         config.seed = std::to_string(static_cast<std::uint32_t>(header.seed));
@@ -186,12 +243,16 @@ ReplayRunnerConfigFrom(const ServerCliOptions& options,
     config.region_scheduler = RunnerConfigFrom(options).region_scheduler;
     const auto root = options.root.empty() ? fs::path(".") : fs::path(options.root);
     // Freeze the configuration used for identity admission and subsequent boot.
-    const auto systems_config = options.systems_config_override
-                                    ? *options.systems_config_override
-                                    : luminumbra::core::SystemConfig::LoadFromRuntimeRoot(root);
-    config.systems_config_override = systems_config;
     Luminumbra::world::GameSession identity_session;
-    identity_session.ApplySystemConfig(systems_config);
+    std::string package_error;
+    if (!identity_session.RegisterComposedGame(
+            root,
+            options.systems_config_override ? &*options.systems_config_override : nullptr,
+            package_error)) {
+        LUMINUMBRA_CORE_ERROR("Game package refused: {}", package_error);
+        return std::nullopt;
+    }
+    config.systems_config_override = identity_session.AppliedSystemConfig();
     identity_session.SetFiniteHydrologyEnabled(config.finite_hydrology);
     if (config.region_scheduler)
         identity_session.SetRegionSchedulerConfig(*config.region_scheduler);
@@ -252,7 +313,7 @@ ReplayRunnerConfigFrom(const ServerCliOptions& options,
         std::filesystem::path preset_path;
         if (!options.preset_json_override) {
             const auto validation = Luminumbra::world::GameSession::ValidateWorldConfig(
-                options.root, header.preset, {});
+                options.root, header.preset, {}, {}, identity_session.ContentRoots());
             if (!validation.ok)
                 return std::nullopt;
             preset_path = validation.preset_path;
@@ -265,7 +326,12 @@ ReplayRunnerConfigFrom(const ServerCliOptions& options,
             const auto resolved = Luminumbra::world::ResolveEffectivePreset(source, use);
             std::shared_ptr<const luminumbra::ai::DistantPolicy> policy;
             const auto preset = luminumbra::ai::DistantPolicy::LoadSessionPreset(
-                resolved, root / "data", identity_session.ActiveRegionsEnabled(), policy);
+                resolved,
+                root / "data",
+                identity_session.ActiveRegionsEnabled(),
+                policy,
+                {},
+                identity_session.ContentRoots());
             if (preset.ok &&
                 Luminumbra::Replay::ConfigurationMatches(
                     header,

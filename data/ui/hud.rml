@@ -7,19 +7,9 @@
     </head>
     <body id="hud">
         <div class="hud-corner">
-            <img class="icon" src="glyph-camera"/>24 exposures
             <span class="hud-version">v<span id="version_label"></span></span>
         </div>
-        <div class="hud-tutorial" id="tutorial_hint">
-            <p>Find a creature, then press <strong>P</strong> to raise your camera</p>
-            <p class="hints"><strong>Enter</strong> Capture · <strong>[ ]</strong> Aperture · <strong>– =</strong> Focus · <strong>C</strong> Codex</p>
-        </div>
-        <div class="hud-objective">
-            <div class="eyebrow">Objective <span id="obj_progress">0%</span></div>
-            <div id="obj_title">Photograph your first creature</div>
-            <div class="text-secondary" id="obj_count">0 / 5 goals</div>
-            <div id="texture_pool_meter" class="texture-overlay hidden"></div>
-        </div>
+        <div id="texture_pool_meter" class="hud-texture texture-overlay hidden"></div>
 
         <!-- Farming HUD — top-right. Seed/harvest inventory + the crop you're facing
              (stage, quality, harvest hint). Shown by the client once the player is near a

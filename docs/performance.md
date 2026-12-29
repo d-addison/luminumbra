@@ -44,9 +44,13 @@ for this run. Every measured and warmup frame gives the real water pass an
 empty draw list so distant water cannot mask the dry-scene optimizations.
 Six views pan from −90° to 60° at the same spawn-relative eye.
 Each `path` entry gives yaw, pitch and solar time. The same sun is requested
-twice so the deferred path can submit and then publish. The timing scenario
-alone opts into this behavior among QA scenarios. Ordinary pixel captures
-still use same-frame publication.
+twice so the deferred path can submit and then publish.
+
+Gameplay defaults to same-frame sky LUT readback on all adapters. Native
+measurements put the extra CPU cost of deferred readback at about 0.11 ms
+per frame with no consistent GPU saving. The timing scenario explicitly
+enables `sky_lut_async_readback` in its baseline and disables it in the sky
+comparison. Settling frames and pixel captures keep same-frame publication.
 
 Each round starts with all switches on (`off` is empty), followed by four runs
 with one switch off. The order of those four rotates between rounds. The
@@ -75,8 +79,9 @@ differences as `delta` in ms/frame. Positive means enabling the optimization
 saved time. The `band` spans the smallest and largest paired differences.
 Pairing limits slow drift and whole sweeps keep correlated views and adjacent
 sky updates together. This is observed repeatability, without a confidence
-level. A band crossing zero leaves the direction uncertain even when counters
-prove that work changed.
+level. The tool flags a regression if the upper end of either the CPU or
+GPU band is strictly negative, even if the other clock improves. A band
+that touches or crosses zero passes for that clock.
 
 ## Interactive performance HUD
 

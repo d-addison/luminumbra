@@ -1,10 +1,13 @@
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "pass_resource_probe.h"
 #include "rendering/Mesh.h"
+#include "rendering/passes/ShadowPass.h"
 #include "rendering/rhi/DebugGroups.h"
 #include "rhi_7g_fixture.h"
 #include "synthetic_mesh_fixture.h"
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <utility>
 #include <vector>
@@ -120,7 +123,8 @@ struct SkinScene : DeferredScene {
         bones = pose(animated);
         bones.resize(static_cast<std::size_t>(length));
         ctx.frozen_replay = external;
-        ctx.skinned_textures = {normal == -2 ? 0u : skin};
+        ctx.skinned_textures =
+            RenderProbe::Array(*ctx.registry, "skinned_textures", normal == -2 ? 0u : skin);
         ctx.skinned_normal_layer = normal;
         DiagnosticTargets targets;
         DiagnosticDrawTable table;
@@ -137,7 +141,7 @@ struct SkinScene : DeferredScene {
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glEnable(GL_CULL_FACE);
-        SkinProbe probe(buffer, ctx.skinned_textures.id ? skin : layers);
+        SkinProbe probe(buffer, RenderProbe::Name(ctx, ctx.skinned_textures) ? skin : layers);
         const auto stats = external ? pass.execute_external(ctx, entities, input)
                                     : pass.execute(ctx, entities, input, {.cull_enabled = GL_TRUE});
         EXPECT_EQ(stats.refusal, FarWorldRefusal::None);
@@ -176,7 +180,7 @@ struct SkinScene : DeferredScene {
             EXPECT_GT(pixels.depth[centre], 0);
             EXPECT_EQ(pixels.normal[centre][3], 17);
             EXPECT_NE(pixels.motion[centre], Pair{});
-            if (ctx.skinned_textures.id) {
+            if (RenderProbe::Name(ctx, ctx.skinned_textures)) {
                 EXPECT_EQ(pixels.albedo[centre][0], 44);
                 EXPECT_EQ(pixels.albedo[centre][1], 172);
                 EXPECT_EQ(pixels.albedo[centre][2], 224);
@@ -244,7 +248,8 @@ TEST(GBufferDraw, SkinLodSwitchesGeometryAndUploadsOnlyRetainedMatrices) {
     scene.resize(1);
     scene.select(FarWorldMode::Legacy);
     scene.camera.Position = glm::vec3(0.0f);
-    scene.ctx.skinned_textures = {scene.skin};
+    scene.ctx.skinned_textures =
+        RenderProbe::Array(*scene.ctx.registry, "skinned_textures", scene.skin);
     const auto bones = SkinScene::pose(true);
     scene.entities.get<Player>(scene.visible).palette = bones;
     const auto buffer = scene.pass.joint_palette_ssbo();
@@ -269,6 +274,121 @@ TEST(GBufferDraw, SkinLodSwitchesGeometryAndUploadsOnlyRetainedMatrices) {
     }
 }
 
+TEST(CreatureTextures, EachModelSamplesItsOwnPair) {
+    luminumbra_shieldrt::HiddenGlContext context("creature-textures");
+    ASSERT_TRUE(context.ready()) << context.error();
+    TestSupport::MigrationCapture output(luminumbra_shieldrt::GlString(GL_RENDERER),
+                                         luminumbra_shieldrt::GlString(GL_VERSION));
+    SkinScene scene(output);
+    // frame() expects this colour. Only the second pair has it now.
+    constexpr DeferredScene::Color expected{88, 172, 224, 255};
+    glTextureSubImage3D(
+        scene.skin, 0, 0, 0, 2, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, expected.data());
+    scene.ctx.skinned_albedo_layer = 0;
+    scene.resize(1);
+    scene.select(FarWorldMode::Legacy);
+    scene.entities.get<Components::SkinnedMeshComponent>(scene.visible).textureSet = 1;
+    scene.frame("second_pair", false, false, false, -1);
+}
+
+TEST(CreatureShadow, NearAnimalsCastMoveLeaveAndKeepTheBudget) {
+    luminumbra_shieldrt::HiddenGlContext context("creature-shadow");
+    ASSERT_TRUE(context.ready()) << context.error();
+    TestSupport::MigrationCapture output(luminumbra_shieldrt::GlString(GL_RENDERER),
+                                         luminumbra_shieldrt::GlString(GL_VERSION));
+    SkinScene scene(output);
+    scene.pass.init_skinned_mesh(scene.input.root_path, true);
+    const auto skinned = scene.entities.view<Components::SkinnedMeshComponent>();
+    for (const auto actor : std::vector<entt::entity>(skinned.begin(), skinned.end())) {
+        if (actor != scene.visible)
+            scene.entities.destroy(actor);
+    }
+    scene.camera.Position = glm::vec3(0.0f);
+    auto& place = scene.entities.get<Components::TransformComponent>(scene.visible).position;
+    place = {0, -4, -6}; // the mesh sits four units along its local x: world (0, 0, -6)
+
+    constexpr std::size_t size = 16;
+    RenderResourceRegistry resources;
+    ShadowPass shadow;
+    shadow.shadow_map().resolution = size;
+    shadow.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(shadow.init_shadow_map(resources));
+    ShadowPassInput input;
+    input.terrain_revision = 1;
+    input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT,
+                                      glm::ortho(-4.f, 4.f, -4.f, 4.f, 0.f, 10.f));
+    input.creature_casters = &scene.pass;
+    int layers = 0;
+    input.submit_terrain = [&](const glm::vec4*) {
+        ++layers;
+        return TerrainSubmitStats{};
+    };
+    glDisable(GL_CULL_FACE); // the fixture's quad faces the light
+    std::vector<float> depth(size * size * ShadowMap::CASCADE_COUNT);
+    const auto at = [&](std::size_t cascade, std::size_t x) {
+        return depth[(cascade * size + size / 2) * size + x];
+    };
+    const auto run = [&](std::size_t casters, int rendered, bool enabled = true) {
+        layers = 0;
+        ++input.frame_index;
+        scene.pass.prepare_creature_casters(scene.ctx, scene.entities, enabled);
+        EXPECT_EQ(scene.pass.creature_caster_count(), casters);
+        shadow.execute_external({}, input);
+        EXPECT_EQ(layers, rendered);
+        glGetTextureImage(RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.depth),
+                          0,
+                          GL_DEPTH_COMPONENT,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(depth.size() * sizeof(float)),
+                          depth.data());
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        for (std::size_t cascade = kTreeCasterCascades; cascade < ShadowMap::CASCADE_COUNT;
+             ++cascade) {
+            EXPECT_FLOAT_EQ(at(cascade, 8), 1.f) << "animals stay out of far cascade " << cascade;
+        }
+    };
+    const auto expect_shadow = [&](std::size_t x, bool cast) {
+        for (std::size_t cascade = 0; cascade < kTreeCasterCascades; ++cascade)
+            EXPECT_NEAR(at(cascade, x), cast ? .6f : 1.f, 1e-4f) << cascade << ',' << x;
+    };
+
+    run(1, 4);
+    expect_shadow(8, true);
+    run(1, 2); // the far layers are reused while the animal is animated
+    expect_shadow(8, true);
+    place.x = 2;
+    run(1, 2);
+    expect_shadow(8, false);
+    expect_shadow(12, true);
+    place.z = -100;
+    run(0, 2); // one clean render without the animal, then every layer is reused
+    expect_shadow(12, false);
+    run(0, 0);
+
+    place = {0, -4, -6};
+    run(0, 0, false); // the preset gate
+    scene.ctx.frozen_replay = true;
+    run(0, 0);
+    scene.ctx.frozen_replay = false;
+    run(1, 2);
+    expect_shadow(8, true);
+
+    // The nearest animals own the budget. These stand behind the light's near plane.
+    std::vector<entt::entity> nearer;
+    for (std::size_t i = 0; i < GBufferPass::kCreatureCasterBudget; ++i) {
+        const auto actor = nearer.emplace_back(scene.entities.create());
+        scene.entities.emplace<Components::TransformComponent>(actor).position = {0, 0, 3};
+        scene.entities.emplace<Components::SkinnedMeshComponent>(actor).meshPath = scene.key;
+        scene.entities.emplace<Player>(actor).palette = SkinScene::pose(false);
+    }
+    run(GBufferPass::kCreatureCasterBudget, 2);
+    expect_shadow(8, false);
+    scene.entities.destroy(nearer.back());
+    run(GBufferPass::kCreatureCasterBudget, 2);
+    expect_shadow(8, true);
+    shadow.destroy_shadow_map(resources);
+}
+
 TEST(LodCrossfade, SkinnedLodsCountBothLevelsUntilOptOut) {
     luminumbra_shieldrt::HiddenGlContext context("skin-fade");
     ASSERT_TRUE(context.ready()) << context.error();
@@ -278,7 +398,8 @@ TEST(LodCrossfade, SkinnedLodsCountBothLevelsUntilOptOut) {
     scene.resize(1);
     scene.select(FarWorldMode::Legacy);
     scene.camera.Position = glm::vec3(0.0f);
-    scene.ctx.skinned_textures = {scene.skin};
+    scene.ctx.skinned_textures =
+        RenderProbe::Array(*scene.ctx.registry, "skinned_textures", scene.skin);
     scene.ctx.temporal_resolve = true;
     scene.ctx.lod_crossfade_all = true;
     const auto render = [&](float depth, unsigned draws, unsigned indices) {
@@ -360,7 +481,7 @@ TEST(GBufferDraw, RefusesInvalidSkinsBeforeWritingOrJoining) {
     refused(missing);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     refused(valid);
-    glBindFramebuffer(GL_FRAMEBUFFER, scene.pass.gbuffer().fbo_id);
+    glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(scene.pass.gbuffer()));
     // Restore a valid actor after rejection and verify the preallocated capacity.
     ASSERT_TRUE(encoder.draw_skinned(valid));
     EXPECT_EQ(joins, 1u);

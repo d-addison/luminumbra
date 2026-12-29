@@ -1,10 +1,12 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "TerrainCullingTestPeer.h"
+#include "pass_resource_probe.h"
 #include "rendering/DiagnosticDrawTable.h"
 #include "rendering/GBufferTargets.h"
 #include "rendering/Shader.h"
 #include "rendering/rhi/Replay.h"
 #include "rhi_migration_capture.h"
+#include "rhi_program_probe.h"
 
 #include <algorithm>
 #include <array>
@@ -167,7 +169,7 @@ struct Scene {
         shader.setInt("u_terrainRoughness", 3);
         shader.setInt("u_skinnedTextures", 4);
         shader.setFloat("u_farClipFarRadius", clipped ? 27.f : 0.f);
-        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(target));
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         Trace::reset();
         const auto stats = submit(planes);
@@ -184,8 +186,8 @@ struct Scene {
         EXPECT_EQ(binding(GL_VERTEX_ARRAY_BINDING), 0u);
         EXPECT_EQ(binding(GL_ARRAY_BUFFER_BINDING), 0u);
         EXPECT_EQ(binding(GL_DRAW_INDIRECT_BUFFER_BINDING), 0u);
-        EXPECT_EQ(binding(GL_CURRENT_PROGRAM), shader.Id());
-        EXPECT_EQ(binding(GL_DRAW_FRAMEBUFFER_BINDING), target.fbo_id);
+        EXPECT_EQ(binding(GL_CURRENT_PROGRAM), RenderProbe::Program(shader.handle()));
+        EXPECT_EQ(binding(GL_DRAW_FRAMEBUFFER_BINDING), RenderProbe::Framebuffer(target));
         EXPECT_EQ(binding(GL_DEPTH_FUNC), GL_GREATER);
         EXPECT_TRUE(glIsEnabled(GL_CLIP_DISTANCE0));
         EXPECT_TRUE(glIsEnabled(GL_DEPTH_TEST));
@@ -304,7 +306,7 @@ TEST(RhiMigration, BucketBaseAndOrigin) {
     RenderResourceRegistry registry;
     Scene scene{*pipeline, capture, submit, expected, origins, {}};
     CreateGBufferTargets(scene.target, registry, width, height);
-    ASSERT_NE(scene.target.fbo_id, 0u);
+    ASSERT_NE(RenderProbe::Framebuffer(scene.target), 0u);
     glViewport(0, 0, width, height);
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
     glEnable(GL_DEPTH_TEST);

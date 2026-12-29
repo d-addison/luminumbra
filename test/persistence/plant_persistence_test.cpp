@@ -1007,7 +1007,13 @@ void CheckIdentityRoundtrip() {
             EXPECT_FALSE(target.all_of<C::PollinationComponent>(entity));
         }
     }
-    EXPECT_FALSE(F::ApplyPlantEntitySnapshot(target, loaded)); // Refuse live ID collisions too.
+    // Only outgoing plants may yield their IDs during replacement.
+    ASSERT_EQ(target.view<C::PlantTag>().size(), loaded.entities.size());
+    const auto resident = *target.view<C::PlantTag>().begin();
+    target.remove<C::PlantTag>(resident);
+    EXPECT_FALSE(F::ApplyPlantEntitySnapshot(target, loaded));
+    ASSERT_TRUE(target.valid(resident));
+    target.emplace<C::PlantTag>(resident);
     EXPECT_TRUE(F::EncodePlantSnapshot(
         F::BuildPlantEntitySnapshot(target, loaded.next_id), projected, error));
     EXPECT_EQ(projected, bytes);

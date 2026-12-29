@@ -13,6 +13,7 @@
 #include "luminumbra_client/rendering/passes/WaterPass.h"
 #include "luminumbra_client/rendering/rhi/gl/Resources.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "pass_resource_probe.h"
 
 #include <glad/glad.h>
 #include <gtest/gtest.h>
@@ -133,6 +134,7 @@ struct WaterMotionFixtureHost {
     TaauPass taau;
     GLuint quad_vao = 0;
     GLuint mesh_vao = 0;
+    Rhi::GeometryHandle mesh_geometry;
     std::array<GLuint, 3> buffers{};
     u32 mesh_indices = 0;
     int width = 0;
@@ -168,6 +170,7 @@ struct WaterMotionFixtureHost {
                               reinterpret_cast<const void*>(3 * sizeof(float)));
         glBindVertexArray(0);
         glGenVertexArrays(1, &mesh_vao);
+        mesh_geometry = Rhi::Gl::Resources::import_geometry(resources, "water", mesh_vao);
     }
 
     ~WaterMotionFixtureHost() {
@@ -203,13 +206,15 @@ struct WaterMotionFixtureHost {
         const auto& lit = lighting.lighting_fbo();
         const auto& gbuf = gbuffer.gbuffer();
         const std::array<float, 4> motion_clear{bed_motion.x, bed_motion.y, 0.0f, 0.0f};
-        glClearTexImage(gbuf.motion_vector_texture, 0, GL_RGBA, GL_FLOAT, motion_clear.data());
-        glClearTexImage(gbuf.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &bed_depth);
+        glClearTexImage(
+            RenderProbe::Name(gbuf, gbuf.motion()), 0, GL_RGBA, GL_FLOAT, motion_clear.data());
+        glClearTexImage(RenderProbe::DepthImage(gbuf), 0, GL_DEPTH_COMPONENT, GL_FLOAT, &bed_depth);
 
         const std::array<float, 4> opaque_color{0.1f, 0.2f, 0.3f, 0.0f};
-        glClearTexImage(lit.opaque_color_texture, 0, GL_RGBA, GL_FLOAT, opaque_color.data());
+        glClearTexImage(
+            RenderProbe::Name(lit, lit.scene.opaque), 0, GL_RGBA, GL_FLOAT, opaque_color.data());
 
-        glBindFramebuffer(GL_FRAMEBUFFER, lit.fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(lit));
         glViewport(0, 0, width, height);
         glDepthMask(GL_TRUE);
         glClearColor(0.05f, 0.1f, 0.15f, 0.0f);
@@ -239,13 +244,10 @@ struct WaterMotionFixtureHost {
         ctx.screen_height = static_cast<u32>(height);
         ctx.internal_width = static_cast<u32>(width);
         ctx.internal_height = static_cast<u32>(height);
-        ctx.screen_quad_vao = quad_vao;
-        ctx.lit_scene = adopt_fbo(lit.fbo_id);
-        ctx.lit_scene_color = adopt_texture(lit.color_texture);
-        ctx.lit_scene_depth = RenderbufferHandle{lit.depth_texture};
-        ctx.opaque_scene = adopt_texture(lit.opaque_color_texture);
-        ctx.gbuffer_depth = adopt_texture(gbuf.depth_texture);
-        ctx.motion_vectors = adopt_texture(gbuf.motion_vector_texture);
+        ctx.fullscreen.quad = RenderProbe::Quad(ctx, quad_vao);
+        ctx.fullscreen.scene = lit.scene;
+        ctx.fullscreen.sampled_depth = gbuf.depth();
+        ctx.motion_vectors = gbuf.motion();
         ctx.prev_view_proj = prev_view_proj;
         ctx.time_seconds = time_seconds;
         ctx.prev_time = prev_time;
@@ -258,7 +260,7 @@ struct WaterMotionFixtureHost {
 
     WaterPassInput BaseInput() const {
         WaterPassInput input;
-        input.draw_items = {{glm::mat4(1.0f), mesh_vao, mesh_indices}};
+        input.draw_items = {{glm::mat4(1.0f), mesh_geometry, mesh_indices}};
         return input;
     }
 };
@@ -321,8 +323,10 @@ ScrollingRunResult RunScrollingWaterFixture(WaterMotionFixtureHost& host,
         EXPECT_EQ(stats.water_draws, 1u);
         EXPECT_EQ(host.water.motion_written(), include_water_vectors);
 
-        const auto gpu_motion =
-            ReadMotionTopDown(host.gbuffer.gbuffer().motion_vector_texture, kFixtureW, kFixtureH);
+        const auto gpu_motion = ReadMotionTopDown(
+            RenderProbe::Name(host.gbuffer.gbuffer(), host.gbuffer.gbuffer().motion()),
+            kFixtureW,
+            kFixtureH);
         for (int y = 0; y < kFixtureH; ++y) {
             for (int x = 0; x < kFixtureW; ++x) {
                 const std::size_t idx =
@@ -357,11 +361,17 @@ ScrollingRunResult RunScrollingWaterFixture(WaterMotionFixtureHost& host,
         }
 
         // Feed the exact instantaneous frame luma + GPU motion buffer into real TaauPass.
-        UploadLumaTopDownToRgba16f(
-            host.lighting.lighting_fbo().color_texture, kFixtureW, kFixtureH, truth[t]);
+        UploadLumaTopDownToRgba16f(RenderProbe::Name(host.lighting.lighting_fbo(),
+                                                     host.lighting.lighting_fbo().scene.color),
+                                   kFixtureW,
+                                   kFixtureH,
+                                   truth[t]);
         host.taau.execute(ctx);
         result.gpu_taau_luma[t] =
-            ReadLumaTopDown(host.lighting.lighting_fbo().color_texture, kFixtureW, kFixtureH);
+            ReadLumaTopDown(RenderProbe::Name(host.lighting.lighting_fbo(),
+                                              host.lighting.lighting_fbo().scene.color),
+                            kFixtureW,
+                            kFixtureH);
         for (int y = kWaterTopRow + 1; y < kFixtureH - 1; ++y) {
             for (int x = 0; x < kFixtureW; ++x) {
                 const std::size_t idx = truth[t].index({x, y});
@@ -454,8 +464,10 @@ TEST(WaterMotionGl, FlowMapTextureDrivesGpuVectorsMatchingCpuReference) {
     EXPECT_TRUE(host.water.motion_written());
     EXPECT_EQ(host.water.last_motion_policy(), WaterMotionPolicy::EmitVectors);
 
-    const auto gpu_motion =
-        ReadMotionTopDown(host.gbuffer.gbuffer().motion_vector_texture, kFixtureW, kFixtureH);
+    const auto gpu_motion = ReadMotionTopDown(
+        RenderProbe::Name(host.gbuffer.gbuffer(), host.gbuffer.gbuffer().motion()),
+        kFixtureW,
+        kFixtureH);
     const glm::vec2 decoded = DecodeWaterFlowMapSample({flow_texel[0] / 255.0f,
                                                         flow_texel[1] / 255.0f,
                                                         flow_texel[2] / 255.0f,
@@ -489,8 +501,10 @@ TEST(WaterMotionGl, FlowMapTextureDrivesGpuVectorsMatchingCpuReference) {
         WaterPassInput calm_input = host.BaseInput();
         calm_input.wave_scale = 0.0f;
         EXPECT_EQ(host.water.execute(calm_ctx, calm_input, camera, false).water_draws, 1u);
-        const auto calm_motion =
-            ReadMotionTopDown(host.gbuffer.gbuffer().motion_vector_texture, kFixtureW, kFixtureH);
+        const auto calm_motion = ReadMotionTopDown(
+            RenderProbe::Name(host.gbuffer.gbuffer(), host.gbuffer.gbuffer().motion()),
+            kFixtureW,
+            kFixtureH);
         EXPECT_EQ(calm_motion[16u * static_cast<std::size_t>(kFixtureW) + 20u], glm::vec2(0.0f));
     }
 
@@ -560,7 +574,8 @@ TEST(WaterMotionGl, GerstnerWaveDisplacementAndCameraMotionMatchCpuReference) {
     EXPECT_EQ(host.water.execute(ctx, input, curr_camera, false).water_draws, 1u);
     ASSERT_TRUE(host.water.motion_written());
 
-    const auto gpu_motion = ReadMotionTopDown(host.gbuffer.gbuffer().motion_vector_texture, w, h);
+    const auto gpu_motion = ReadMotionTopDown(
+        RenderProbe::Name(host.gbuffer.gbuffer(), host.gbuffer.gbuffer().motion()), w, h);
     // Project the center grid vertex (0, 0, 0) displaced at curr_time to find its pixel.
     const glm::vec3 base_vertex(0.0f, 0.0f, 0.0f);
     const glm::vec3 displaced_curr =
@@ -649,8 +664,10 @@ TEST(WaterMotionGl, UnservableSurfacesAndInvalidStatesEmitRejectHistorySentinel)
         EXPECT_TRUE(host.water.motion_written());
         EXPECT_EQ(host.water.last_motion_policy(), c.expected_policy);
 
-        const auto gpu_motion =
-            ReadMotionTopDown(host.gbuffer.gbuffer().motion_vector_texture, kFixtureW, kFixtureH);
+        const auto gpu_motion = ReadMotionTopDown(
+            RenderProbe::Name(host.gbuffer.gbuffer(), host.gbuffer.gbuffer().motion()),
+            kFixtureW,
+            kFixtureH);
         const std::size_t water_idx = 16u * static_cast<std::size_t>(kFixtureW) + 20u;
         const std::size_t land_idx = 2u * static_cast<std::size_t>(kFixtureW) + 20u;
         EXPECT_EQ(gpu_motion[water_idx],
@@ -669,8 +686,10 @@ TEST(WaterMotionGl, UnservableSurfacesAndInvalidStatesEmitRejectHistorySentinel)
         input.wave_scale = 0.0f;
         input.flow_velocity = {2.0f, 0.0f};
         EXPECT_EQ(host.water.execute(ctx, input, camera, false).water_draws, 1u);
-        const auto gpu_motion =
-            ReadMotionTopDown(host.gbuffer.gbuffer().motion_vector_texture, kFixtureW, kFixtureH);
+        const auto gpu_motion = ReadMotionTopDown(
+            RenderProbe::Name(host.gbuffer.gbuffer(), host.gbuffer.gbuffer().motion()),
+            kFixtureW,
+            kFixtureH);
         const std::size_t idx = 16u * static_cast<std::size_t>(kFixtureW) + 20u;
         EXPECT_NEAR(gpu_motion[idx].x, occluder_motion.x, 1e-3f);
         EXPECT_NEAR(gpu_motion[idx].y, occluder_motion.y, 1e-3f);
@@ -682,15 +701,20 @@ TEST(WaterMotionGl, UnservableSurfacesAndInvalidStatesEmitRejectHistorySentinel)
         const glm::vec2 terrain_motion{0.0625f, -0.0625f};
         host.ClearTargets(0.0f, terrain_motion);
         const float dry_depth = 0.6f;
-        glClearTexImage(
-            host.gbuffer.gbuffer().depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &dry_depth);
+        glClearTexImage(RenderProbe::DepthImage(host.gbuffer.gbuffer()),
+                        0,
+                        GL_DEPTH_COMPONENT,
+                        GL_FLOAT,
+                        &dry_depth);
         RenderContext ctx = host.BaseContext(camera, view, ortho, ortho, vp, 2.0f, 1.0f, true);
         WaterPassInput input = host.BaseInput();
         input.wave_scale = 0.0f;
         input.flow_velocity = {2.0f, 0.0f};
         EXPECT_EQ(host.water.execute(ctx, input, camera, false).water_draws, 1u);
-        const auto gpu_motion =
-            ReadMotionTopDown(host.gbuffer.gbuffer().motion_vector_texture, kFixtureW, kFixtureH);
+        const auto gpu_motion = ReadMotionTopDown(
+            RenderProbe::Name(host.gbuffer.gbuffer(), host.gbuffer.gbuffer().motion()),
+            kFixtureW,
+            kFixtureH);
         const std::size_t idx = 16u * static_cast<std::size_t>(kFixtureW) + 20u;
         EXPECT_NEAR(gpu_motion[idx].x, terrain_motion.x, 1e-3f);
         EXPECT_NEAR(gpu_motion[idx].y, terrain_motion.y, 1e-3f);
@@ -713,8 +737,11 @@ TEST(WaterMotionGl, UnservableSurfacesAndInvalidStatesEmitRejectHistorySentinel)
                 frame0.pixels[frame0.index({x, y})].luma = ((x + y) % 2 == 0) ? 32 : 224;
             }
         }
-        UploadLumaTopDownToRgba16f(
-            host.lighting.lighting_fbo().color_texture, kFixtureW, kFixtureH, frame0);
+        UploadLumaTopDownToRgba16f(RenderProbe::Name(host.lighting.lighting_fbo(),
+                                                     host.lighting.lighting_fbo().scene.color),
+                                   kFixtureW,
+                                   kFixtureH,
+                                   frame0);
         host.taau.execute(ctx);
         ASSERT_TRUE(host.taau.history_valid());
 
@@ -731,11 +758,17 @@ TEST(WaterMotionGl, UnservableSurfacesAndInvalidStatesEmitRejectHistorySentinel)
                 frame1.pixels[frame1.index({x, y})].luma = ((x + y) % 2 == 0) ? 224 : 32;
             }
         }
-        UploadLumaTopDownToRgba16f(
-            host.lighting.lighting_fbo().color_texture, kFixtureW, kFixtureH, frame1);
+        UploadLumaTopDownToRgba16f(RenderProbe::Name(host.lighting.lighting_fbo(),
+                                                     host.lighting.lighting_fbo().scene.color),
+                                   kFixtureW,
+                                   kFixtureH,
+                                   frame1);
         host.taau.execute(ctx);
         const auto resolved =
-            ReadLumaTopDown(host.lighting.lighting_fbo().color_texture, kFixtureW, kFixtureH);
+            ReadLumaTopDown(RenderProbe::Name(host.lighting.lighting_fbo(),
+                                              host.lighting.lighting_fbo().scene.color),
+                            kFixtureW,
+                            kFixtureH);
         const std::size_t land_even_idx = 2u * static_cast<std::size_t>(kFixtureW) + 20u;
         const std::size_t water_even_idx = 16u * static_cast<std::size_t>(kFixtureW) + 20u;
         // Land retains stale 32 history (blends well below 224); rejected water takes 224.
@@ -798,7 +831,8 @@ TEST(WaterMotionGl, RenderPipelineEmitsWaterMotionAndHonorsHistoryResetAndBudget
     Client::presentation_clock().set_capture_tick(30, 30);
     pipeline.render_frame(registry, world, camera, 1.0f / 30.0f);
     ASSERT_EQ(pipeline.get_last_render_pass_stats().water_draws, 1u);
-    const auto frame0_motion = ReadMotionTopDown(pipeline.gbuffer().motion_vector_texture, 64, 48);
+    const auto frame0_motion = ReadMotionTopDown(
+        RenderProbe::Name(pipeline.gbuffer(), pipeline.gbuffer().motion()), 64, 48);
     EXPECT_EQ(frame0_motion[24u * 64u + 32u],
               WaterMotionNdcToPixels(kWaterRejectHistoryNdc, {64, 48}));
 
@@ -809,7 +843,8 @@ TEST(WaterMotionGl, RenderPipelineEmitsWaterMotionAndHonorsHistoryResetAndBudget
     Client::presentation_clock().set_capture_tick(45, 30);
     pipeline.render_frame(registry, world, camera, 0.5f);
     ASSERT_EQ(pipeline.get_last_render_pass_stats().water_draws, 1u);
-    const auto frame1_motion = ReadMotionTopDown(pipeline.gbuffer().motion_vector_texture, 64, 48);
+    const auto frame1_motion = ReadMotionTopDown(
+        RenderProbe::Name(pipeline.gbuffer(), pipeline.gbuffer().motion()), 64, 48);
     const glm::vec2 center_motion = frame1_motion[24u * 64u + 32u];
     EXPECT_FALSE(RejectsHistory(center_motion, 64, 48));
     EXPECT_GT(glm::length(center_motion), 1e-4f);
@@ -819,14 +854,15 @@ TEST(WaterMotionGl, RenderPipelineEmitsWaterMotionAndHonorsHistoryResetAndBudget
     pipeline.on_resize(80, 60);
     Client::presentation_clock().set_capture_tick(60, 30);
     pipeline.render_frame(registry, world, camera, 0.5f);
-    const auto post_resize_motion =
-        ReadMotionTopDown(pipeline.gbuffer().motion_vector_texture, 80, 60);
+    const auto post_resize_motion = ReadMotionTopDown(
+        RenderProbe::Name(pipeline.gbuffer(), pipeline.gbuffer().motion()), 80, 60);
     EXPECT_EQ(post_resize_motion[30u * 80u + 40u],
               WaterMotionNdcToPixels(kWaterRejectHistoryNdc, {80, 60}));
 
     Client::presentation_clock().set_capture_tick(75, 30);
     pipeline.render_frame(registry, world, camera, 0.5f);
-    const auto resumed_motion = ReadMotionTopDown(pipeline.gbuffer().motion_vector_texture, 80, 60);
+    const auto resumed_motion = ReadMotionTopDown(
+        RenderProbe::Name(pipeline.gbuffer(), pipeline.gbuffer().motion()), 80, 60);
     EXPECT_FALSE(RejectsHistory(resumed_motion[30u * 80u + 40u], 80, 60));
     EXPECT_GT(glm::length(resumed_motion[30u * 80u + 40u]), 1e-4f);
 

@@ -137,7 +137,9 @@ def imgui_choices(root: Path = ROOT) -> dict[str, tuple[str, str]]:
     vendor = read_source(root / "vendor/CMakeLists.txt")
     if not re.search(r"FetchContent_Declare\(imgui_src\b.*GIT_TAG v1\.92\.1\b", vendor):
         raise ShaderError(f"{IMGUI}: expected imgui_src v1.92.1")
-    if 'ImGui_ImplOpenGL3_Init(window ? "#version 450" : "#version 330")' not in host:
+    selections = re.findall(r"ImGui_ImplOpenGL3_Init\(([^)]*)\)", host)
+    headless = 'if (!window)\n        return ImGui_ImplOpenGL3_Init("#version 330");'
+    if selections != ['"#version 450"', '"#version 330"'] or headless not in host:
         raise ShaderError(f"{IMGUI_HOST}: unexpected ImGui version selection")
     return {f"#version {version}\n": (f"vertex_shader_glsl_{suffix}", f"fragment_shader_glsl_{suffix}")
             for version, suffix in ((450, "410_core"), (330, "130"))}

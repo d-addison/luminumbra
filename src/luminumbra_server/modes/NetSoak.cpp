@@ -1,3 +1,4 @@
+#include "../BalancedBodies.h"
 #include "JsonArtifact.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
@@ -50,6 +51,10 @@ int RunNetSoak(const ServerCliOptions& options) {
                          options.ticks,
                          expected_clients);
 
+    if (!Luminumbra::Server::UseBalancedBodies(config)) {
+        LUMINUMBRA_CORE_ERROR("net-soak: the body policy was refused");
+        return 1;
+    }
     Luminumbra::Server::ServerWorldRunner runner(std::move(config));
     if (!runner.Boot()) {
         LUMINUMBRA_CORE_ERROR("net-soak: session failed to boot");
@@ -59,6 +64,7 @@ int RunNetSoak(const ServerCliOptions& options) {
     // Soak clients start their measured cycles on connect, after world generation.
     if (!host.Listen(options, expected_clients))
         return 1;
+    host.SetBodyIdentity(*runner.BodyIdentity());
     auto& server = runner.Replication();
     auto expected_hello = RuntimeHelloFrom(options);
     server.SetAoiChunkRadius(/*chunk_radius=*/3, /*chunk_size_mm=*/Luminumbra::CHUNK_SIZE_X * 1000);
@@ -90,9 +96,13 @@ int RunNetSoak(const ServerCliOptions& options) {
         expected_hello.preset_content_hash = runner.Session()->PresetContentHash();
         server.PumpInbound();
         leave_events += host.Prune(server, executed, stop);
-        for (const auto* slot : host.Poll(expected_hello, executed)) {
-            if (!runner.AttachClient(slot->client_id, slot->transport.get()))
-                return 1;
+        for (auto* slot : host.Poll(expected_hello, executed)) {
+            if (!runner.AttachClient(slot->client_id, slot->link())) {
+                if (slot->transport->IsPeerConnected())
+                    return 1;
+                CloseRuntimeTcpSlot(*slot); // It left while the setup was on its way.
+                continue;
+            }
             ++accept_events;
             LUMINUMBRA_CORE_INFO("net-host: client {} joined on port {} at host tick {}",
                                  slot->client_id,
@@ -123,13 +133,8 @@ int RunNetSoak(const ServerCliOptions& options) {
             return 1;
         }
 
-        if (runner.BodyIdentity()) {
-            if (!runner.BroadcastBodies())
-                return 1;
-        } else {
-            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-            server.BroadcastSnapshot(executed, states);
-        }
+        if (!runner.BroadcastBodies())
+            return 1;
 
         // Sample + hold the worst per-connection metric this tick.
         worst_queue_p95 = std::max(worst_queue_p95, server.QueueDepthP95());
@@ -248,6 +253,7 @@ int RunNetSoakClient(const ServerCliOptions& options) {
         std::max<std::uint64_t>(1, options.ticks / static_cast<std::uint64_t>(cycles));
     std::uint32_t total_snapshots = 0;
     int connected_cycles = 0;
+    const auto identity = RuntimeBodyIdentityFrom(options);
 
     for (int cycle = 0; cycle < cycles; ++cycle) {
         // The driving processes may start before the host binds its listener.
@@ -270,12 +276,21 @@ int RunNetSoakClient(const ServerCliOptions& options) {
                 connect_port);
             continue;
         }
-        if (!transport.SendFrame(Luminumbra::Net::EncodeHello(RuntimeHelloFrom(options)))) {
+        const auto hello = RuntimeHelloFrom(options);
+        if (!transport.SendFrame(Luminumbra::Net::EncodeHello(hello))) {
+            transport.Close();
+            continue;
+        }
+        Luminumbra::Net::AdmittedReplicationTransport gate(
+            transport, Luminumbra::Net::ReplicationAdmissionRole::Joiner, hello, 0);
+        gate.AllowHostLoading();
+        if (!AwaitBodyAdmission(gate, identity, [] {})) {
             transport.Close();
             continue;
         }
         connected_cycles += 1;
-        Luminumbra::Net::ReplicationClient client(player_id, &transport);
+        Luminumbra::Net::ReplicationClient client(player_id, &gate);
+        client.EnableBody();
         Luminumbra::Server::ServerMovementSender movement;
         LUMINUMBRA_CORE_INFO("net-soak-client: player {} connected (cycle {}/{}) on port {}",
                              player_id,
@@ -289,15 +304,13 @@ int RunNetSoakClient(const ServerCliOptions& options) {
             cmd.tick = last_seq + 1;
             cmd.player_id = player_id;
             cmd.move_x = 32767; // +1.0
-            if (!movement.Send(client, cmd))
-                return 1;
+            const bool sent = movement.Send(client, cmd, gate.admission().body_command_lead());
             client.PumpInbound();
-            if (client.body_enabled())
-                last_seq = client.body_replication().snapshot_seq();
-            else if (client.has_snapshot())
-                last_seq = client.snapshot().snapshot_seq;
+            last_seq = client.body_replication().snapshot_seq();
             if (!transport.IsPeerConnected())
                 break;
+            if (!sent)
+                return 1;
             std::this_thread::sleep_for(std::chrono::milliseconds(33)); // ~30 Hz input
         }
         total_snapshots = std::max(total_snapshots, last_seq);

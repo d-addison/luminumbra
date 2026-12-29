@@ -101,7 +101,9 @@ ActiveRegionLedger::ActiveRegionLedger(const ActiveRegionLedger& other)
     , m_tick(other.m_tick)
     , m_headerTick(other.m_headerTick)
     , m_nextPersistentId(other.m_nextPersistentId)
-    , m_creatureContent(other.m_creatureContent) {}
+    , m_creatureContent(other.m_creatureContent)
+    , m_populationHistory(other.m_populationHistory)
+    , m_collectActivations(other.m_collectActivations) {}
 
 ActiveRegionLedger& ActiveRegionLedger::operator=(const ActiveRegionLedger& other) {
     if (this != &other) {
@@ -139,6 +141,8 @@ void ActiveRegionLedger::swap(ActiveRegionLedger& other) noexcept {
     swap(m_headerTick, other.m_headerTick);
     swap(m_nextPersistentId, other.m_nextPersistentId);
     swap(m_creatureContent, other.m_creatureContent);
+    swap(m_populationHistory, other.m_populationHistory);
+    swap(m_collectActivations, other.m_collectActivations);
 }
 bool ActiveRegionLedger::valid_anchor(const Vec3& p) noexcept {
     return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) && p.x >= -16777216.0f &&
@@ -218,6 +222,8 @@ void ActiveRegionLedger::mark_materialized_edit(RegionKey key, const WorldClock&
     record.last_edit = clock.tick();
     record.last_ticked = clock.tick();
     if (record.state == RegionState::Frozen) {
+        if (const auto prior = m_populationHistory.find(key); prior != m_populationHistory.end())
+            prior->second = true;
         record.state = RegionState::Active;
         record.cadence_shift = 0;
         record.cadence_phase = 0;
@@ -694,6 +700,9 @@ struct ActiveRegionLedger::ScheduleScratch {
         mutable std::uint64_t proximity;
         int rank;
         std::uint64_t order_proximity;
+        // Stable map nodes. A cold index resolves each decision once. A successful
+        // first activation fills the pointer without rebuilding the priority row.
+        mutable bool* pending_activation = nullptr;
     };
     struct PriorityLess {
         std::uint64_t* comparisons;
@@ -760,6 +769,9 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
     result.prior_ticks.clear();
     result.transitions.clear();
     result.evicted.clear();
+    result.activations.clear();
+    if (m_collectActivations)
+        result.activations.reserve(kActivationBudget);
     // A failed preparation can leave unpublished nodes indexed. Remove their
     // rows before releasing storage; committed record nodes keep stable addresses.
     for (const auto& [key, record] : scratch.added) {
@@ -867,13 +879,25 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
         const auto rank = Rank(r);
         const auto order_proximity = nearby ? visit_epoch : r.last_proximity;
         if (cached->second == rows.end()) {
-            cached->second = rows.insert({key, &r, proximity, rank, order_proximity}).first;
+            const auto history = m_populationHistory.find(key);
+            auto* pending = history == m_populationHistory.end() ? nullptr : &history->second;
+            cached->second =
+                rows.insert({key, &r, proximity, rank, order_proximity, pending}).first;
         } else if (cached->second->rank != rank ||
                    cached->second->order_proximity != order_proximity) {
             auto node = rows.extract(cached->second);
             node.value().rank = rank;
             node.value().order_proximity = order_proximity;
             cached->second = rows.insert(std::move(node)).position;
+        }
+        // Select in the existing signed-key merge, independently of rank or input
+        // order. A weather or energy owner alone is not a game activation.
+        if (m_collectActivations && result.activations.size() < kActivationBudget &&
+            (nearby || r.visited || r.edited || r.pinned) &&
+            (nearby || r.wake_pending || r.state == RegionState::Active)) {
+            const auto* pending = cached->second->pending_activation;
+            if (!pending || *pending || r.state == RegionState::Frozen)
+                result.activations.push_back(key);
         }
         cached->second->proximity = proximity;
         ++cached;
@@ -983,6 +1007,10 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
             r.cadence_phase = phase(key, r.cadence_shift);
             result.transitions.push_back({key, previous, r.state});
         }
+        // A direct thaw can fall beyond the delivery budget. Preserve it across saves.
+        if (previous == RegionState::Frozen && r.state == RegionState::Active &&
+            row.pending_activation)
+            *row.pending_activation = true;
         r.wake_pending = false;
         r.last_decision = clock.tick();
         if (r.state != RegionState::Frozen &&
@@ -1029,6 +1057,8 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
         const auto record = m_records.find(key);
         if (inspect_frozen_history(record->second))
             --m_frozenHistoryCount;
+        if (const auto prior = m_populationHistory.find(key); prior != m_populationHistory.end())
+            prior->second = true;
         scratch.erase(key);
         m_records.erase(record);
     }
@@ -1044,6 +1074,10 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
     }
     result.due.resize(retained);
     result.prior_ticks.resize(retained);
+    std::erase_if(result.activations, [this](RegionKey key) {
+        const auto owner = m_records.find(key);
+        return owner == m_records.end() || owner->second.state != RegionState::Active;
+    });
     result.evicted.swap(scratch.evictions);
     result.ledger_records = m_records.size();
     if (!same_visits) {
@@ -1108,6 +1142,43 @@ std::string ActiveRegionLedger::payload(bool observational) const {
     }
     return bytes;
 }
+void ActiveRegionLedger::commit_activation(RegionKey key,
+                                           std::uint64_t next_id,
+                                           const std::function<void()>& enqueue) {
+    if (m_creatureContent.empty() || m_records.at(key).state != RegionState::Active)
+        throw std::invalid_argument("Unbound or inactive population owner");
+    const auto [it, first] = m_populationHistory.try_emplace(key, false);
+    const auto before = m_nextPersistentId;
+    try {
+        if (!first && (!it->second || next_id != before))
+            throw std::invalid_argument("Duplicate population decision");
+        if (m_populationHistory.size() > kMaxRegions || !reserve_persistent_ids(next_id))
+            throw std::length_error("Regional population exceeds ledger capacity");
+        enqueue();
+        it->second = false;
+        if (m_scheduleScratch) {
+            const auto row = m_scheduleScratch->by_key.find(key);
+            if (row != m_scheduleScratch->by_key.end() &&
+                row->second != m_scheduleScratch->rows.end())
+                row->second->pending_activation = &it->second;
+        }
+    } catch (...) {
+        m_nextPersistentId = before;
+        if (first)
+            m_populationHistory.erase(it);
+        throw;
+    }
+}
+
+void ActiveRegionLedger::append_population(std::string& bytes) const {
+    Append(bytes, m_populationHistory.size(), 4);
+    for (const auto& [key, pending] : m_populationHistory) {
+        Append(bytes, static_cast<std::uint32_t>(key.x), 4);
+        Append(bytes, static_cast<std::uint32_t>(key.z), 4);
+        Append(bytes, pending, 1);
+    }
+}
+
 bool ActiveRegionLedger::bind_creature_content(std::string_view content) {
     if (!m_creatureContent.empty())
         return content == m_creatureContent;
@@ -1139,6 +1210,10 @@ std::string ActiveRegionLedger::canonical_bytes() const {
     std::string bytes = "active_regions:v1:" + payload(false);
     if (!m_creatureContent.empty())
         bytes += "|distant-v1:" + m_creatureContent;
+    if (!m_populationHistory.empty()) {
+        bytes += "|population:v1:";
+        append_population(bytes);
+    }
     if (m_nextPersistentId != 1)
         bytes += "|next_id:" + std::to_string(m_nextPersistentId);
     if (!m_completedWork.empty()) {
@@ -1307,6 +1382,11 @@ std::string ActiveRegionLedger::encode() const {
                 Append(tlvs, stamp, 8);
             }
         }
+        if (!m_populationHistory.empty()) {
+            Append(tlvs, 8, 2);
+            Append(tlvs, 4 + 9 * m_populationHistory.size(), 4);
+            append_population(tlvs);
+        }
         Append(bytes, tlvs.size(), 4);
         bytes += tlvs;
     }
@@ -1441,7 +1521,8 @@ bool ActiveRegionLedger::decode(std::string_view bytes,
                 // Foliage completion stamps (type 7) arrived with version 3, so a
                 // version 4 creature ledger may carry them too.
                 if ((have_previous && type <= previous_type) ||
-                    ((type < 1 || type > 6) && !(type == 7 && version >= 3)))
+                    ((type < 1 || type > 6) && !(type == 7 && version >= 3) &&
+                     !(type == 8 && version == kCreatureContentVersion)))
                     return false;
                 have_previous = true;
                 previous_type = type;
@@ -1459,6 +1540,28 @@ bool ActiveRegionLedger::decode(std::string_view bytes,
                 if (type == 3) {
                     if (version != kCreatureContentVersion || !result.bind_creature_content(value))
                         return false;
+                    continue;
+                }
+                if (type == 8) {
+                    if (length < 4 || result.m_creatureContent.empty())
+                        return false;
+                    Reader history(value);
+                    const auto decisions = history.read(4);
+                    if (!decisions || decisions > kMaxRegions || length != 4 + 9 * decisions)
+                        return false;
+                    for (std::uint64_t entry = 0; entry < decisions; ++entry) {
+                        const auto coordinate = [&history] {
+                            return std::bit_cast<std::int32_t>(
+                                static_cast<std::uint32_t>(history.read(4)));
+                        };
+                        const RegionKey key{coordinate(), coordinate()};
+                        const auto pending = history.read(1);
+                        auto& rows = result.m_populationHistory;
+                        if (!ValidKey(key) || pending > 1 ||
+                            (!rows.empty() && key <= rows.rbegin()->first))
+                            return false;
+                        rows.emplace_hint(rows.end(), key, pending != 0);
+                    }
                     continue;
                 }
                 if (type == 7) {

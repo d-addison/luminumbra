@@ -28,6 +28,37 @@ def mesh(materials=(), uv=True, index=0):
               polygons=[NS(material_index=index)])
 
 
+class ObjectSlotExport(unittest.TestCase):
+    def setUp(self):
+        self.probe = load("slot_probe", Path(__file__).with_name("native_object_slot_probe.py"))
+        self.primitive = {"material": 0, "indices": 0}
+        self.document = {
+            "meshes": [{"primitives": [self.primitive]}],
+            "materials": [{"name": self.probe.MATERIAL,
+                           "extras": {"luminumbra.material_id": self.probe.MATERIAL_ID}}],
+            "accessors": [{"count": 24}],
+        }
+
+    def test_requires_subdivision_and_used_material(self):
+        self.assertEqual(self.probe.check_binding(self.document), 8)
+        self.document["accessors"][0]["count"] = 6
+        with self.assertRaisesRegex(ValueError, "subdivision"):
+            self.probe.check_binding(self.document)
+        self.document["meshes"].clear()
+        with self.assertRaisesRegex(ValueError, "subdivision"):
+            self.probe.check_binding(self.document)
+
+    def test_material_listing_alone_or_matching_name_is_insufficient(self):
+        for index in (None, -1, 1):
+            self.primitive["material"] = index
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, "primitive"):
+                self.probe.check_binding(self.document)
+        self.primitive["material"] = 0
+        self.document["materials"][0]["extras"].clear()
+        with self.assertRaisesRegex(ValueError, "wrong object-slot"):
+            self.probe.check_binding(self.document)
+
+
 class EvaluatedContracts(unittest.TestCase):
     def setUp(self):
         self.graph = object()
@@ -86,6 +117,19 @@ class EvaluatedContracts(unittest.TestCase):
         self.evaluated_mesh.materials = (None, self.replacement)
         self.evaluated_mesh.polygons[0].material_index = 1
         self.assertEqual(self.asset.evaluated_static_materials(self.collection), {self.replacement})
+
+    def test_probe_rejects_direct_evaluated_binding_even_if_export_would_match(self):
+        probe = load("slot_probe", Path(__file__).with_name("native_object_slot_probe.py"))
+        self.original.name = probe.MATERIAL
+        self.original.get.return_value = probe.MATERIAL_ID
+        self.obj.material_slots[0].link = "OBJECT"
+        self.obj.data.materials = [None]
+        self.evaluated_mesh.materials = [None]
+        facts = probe.inspect_slot(self.bpy, self.asset, self.collection)
+        self.assertEqual(facts["resolved"], probe.MATERIAL)
+        self.evaluated_mesh.materials = [self.original]
+        with self.assertRaisesRegex(ValueError, "empty evaluated"):
+            probe.inspect_slot(self.bpy, self.asset, self.collection)
 
     def test_modifier_removed_uv_is_refused_and_mesh_released(self):
         self.evaluated_mesh.uv_layers = []

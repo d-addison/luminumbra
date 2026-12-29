@@ -19,10 +19,10 @@ The rows match `UiInputIntegration.CallbackMatrix` in `test/client/ui_input_serv
 | Console | Developer | Developer | Developer | Developer | No |
 | ImGui text | Developer | Developer | Developer | Developer | No |
 | Tools | Developer | Developer | Developer | Developer | No |
-| Photo | PhotoTools | Unfocused | PhotoTools | PhotoTools | Yes |
+| Free camera | FreeCamera | Unfocused | FreeCamera | FreeCamera | Yes |
 | Unfocused | Ignore | Unfocused | Unfocused | Unfocused | No |
 
-Binding capture has priority over shortcuts. Text entry suppresses printable toggle chords and ordinary developer and window shortcuts. A nonprinting console toggle such as F1 remains available. Consuming a shortcut masks its key from gameplay polling until release. Photo controls can move the camera and operate the shutter without feeding body movement or jump.
+Binding capture has priority over shortcuts. Text entry suppresses printable toggle chords and ordinary developer and window shortcuts. A nonprinting console toggle such as F1 remains available. Consuming a shortcut masks its key from gameplay polling until release. Free camera controls move the view and take a screenshot without feeding body movement or jump.
 
 The host samples the controller once. D-pad, A, right bumper and B correspond to arrows, Enter, Tab and Back. A held button cannot confirm a newly opened menu. Escape and B address the top interaction. A changed focus revision invalidates any gameplay frame sampled before that change.
 

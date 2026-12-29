@@ -596,10 +596,11 @@ def _lookup(mapping: Any, name: str) -> Any:
 
 
 # Upper bound on distinct taint nodes resolved per workflow. Memoization keeps real
-# workflows well below it (windows-build.yml needs about 2050, in roughly 50 ms);
+# workflows well below it (windows-build.yml needs 2760, in roughly 160 ms);
 # exceeding it is reported as a finding, never ignored. The repository test keeps every
-# workflow under half of it so growth is caught with a clear message first.
-MAX_TAINT_VISITS = 5000
+# workflow under half of it so growth is caught with a clear message first: 2760 visits
+# need at least 5520, and 6000 leaves windows-build.yml about 240 more.
+MAX_TAINT_VISITS = 6000
 BUDGET_ATOM = "unresolved analysis work budget exceeded"
 
 _OUTPUT_FILE = r'(?:"?\$\{?GITHUB_OUTPUT\}?"?|"?\$env:GITHUB_OUTPUT"?)'

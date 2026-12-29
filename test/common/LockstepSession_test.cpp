@@ -3018,9 +3018,10 @@ TEST(LockstepSessionTest, LegacyHelloWithoutPresetIdentityIsRefused) {
     hello.protocol_version = 2;
     hello.system_config_identity = Luminumbra::world::GameSession{}.SystemConfigIdentity();
     auto frame = net::EncodeHello(hello);
-    // Version 2 ended after system_config_identity, without a preset hash field
-    // or the version 4 admission fields (three u32s and four u64s).
-    frame.resize(frame.size() - (3 * 4 + 4 * 8) - 4);
+    // Version 2 ended after system_config_identity, without a preset hash field,
+    // the version 4 admission fields (three u32s and four u64s) or the 16-byte
+    // version 5 compatibility block.
+    frame.resize(frame.size() - 16 - (3 * 4 + 4 * 8) - 4);
     const auto size = static_cast<std::uint32_t>(frame.size() - 5);
     for (unsigned i = 0; i < 4; ++i)
         frame[1u + i] = static_cast<std::uint8_t>((size >> (8u * i)) & 0xffu);
@@ -3030,7 +3031,7 @@ TEST(LockstepSessionTest, LegacyHelloWithoutPresetIdentityIsRefused) {
 
 TEST(LockstepSessionTest, LegacyVersionThreeHelloIsRefusedBeforeInputScheduling) {
     // Genuine v3 wire layout: all three strings, ending at preset_content_hash.
-    // This fixture is independent of the v4 encoder and has no admission fields.
+    // This fixture is independent of the live encoder and has no admission fields.
     const std::vector<std::uint8_t> frame{
         0x01, 42,  0,   0,   0,                // Hello tag and exact payload length
         'L',  'S', 'T', 'P', '1',              // magic

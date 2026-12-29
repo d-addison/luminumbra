@@ -6,6 +6,7 @@
 #include "rendering/Shader.h"
 #include "rendering/rhi/gl/Resources.h"
 #include "rhi_migration_capture.h"
+#include "rhi_program_probe.h"
 
 #include <array>
 #include <fstream>
@@ -404,7 +405,7 @@ void main() { color = vec4(tint, texelFetch(source, ivec2(0), 0).r); })";
     EXPECT_EQ(active, GL_TEXTURE0);
     EXPECT_EQ(array, 0);
     EXPECT_EQ(static_cast<unsigned>(bound_target), fbo);
-    EXPECT_EQ(static_cast<unsigned>(program), shader.Id());
+    EXPECT_EQ(static_cast<unsigned>(program), RenderProbe::Program(shader.handle()));
     EXPECT_EQ(func, GL_GREATER);
     EXPECT_TRUE(glIsEnabled(GL_DEPTH_TEST));
     EXPECT_FALSE(glIsEnabled(GL_CULL_FACE));

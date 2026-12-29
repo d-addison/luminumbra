@@ -1,5 +1,5 @@
 {
-  "_comment": "Curated core soundscape for the zen photography game, generated via ElevenLabs sound-generation. Each entry's `out` is relative to assets/audio/ and matches the path a .bank.json already references, so generated files wire up automatically. Run tools/audio/generate_sfx.ps1 with ELEVENLABS_API_KEY set. mp3 from the API is converted to the target extension (ogg/wav) via ffmpeg.",
+  "_comment": "Curated core soundscape for the survival and exploration game, generated via ElevenLabs sound-generation. Each entry's `out` is relative to assets/audio/ and matches the path a .bank.json already references, so generated files wire up automatically. Run tools/audio/generate_sfx.ps1 with ELEVENLABS_API_KEY set. mp3 from the API is converted to the target extension (ogg/wav) via ffmpeg.",
   "model_id": "eleven_text_to_sound_v2",
   "default_prompt_influence": 0.4,
   "sounds": [
@@ -44,10 +44,6 @@
     { "out": "sfx/farm/water.mp3", "duration": 1.2, "prompt": "a gentle watering-can pour, soft trickling water onto soil, calm, natural foley" },
     { "out": "sfx/farm/fertilize.mp3", "duration": 0.9, "prompt": "a soft scatter of dry granular fertilizer onto soil, a gentle sprinkle, natural" },
     { "out": "sfx/farm/harvest.mp3", "duration": 0.6, "prompt": "a soft snip and pluck of a ripe plant being harvested, a gentle leafy rustle and pop, natural" },
-    { "out": "sfx/ui/discovery.mp3", "duration": 2.0, "prompt": "a warm magical discovery chime, a gentle rising shimmer revealing something new, wondrous and soft, pleasant" },
-    { "out": "sfx/ui/objective_complete.mp3", "duration": 1.6, "prompt": "a soft uplifting success chime, a short warm two-or-three note resolve for a completed goal, gentle, satisfying" },
-    { "out": "sfx/ui/codex_open.mp3", "duration": 0.8, "prompt": "a soft leather-bound journal opening, a gentle paper-and-leather page flip, warm and quiet, short" },
-    { "out": "sfx/ui/codex_close.mp3", "duration": 0.7, "prompt": "a soft journal closing, a gentle muffled book-cover thump and page settle, warm, short" },
     { "out": "sfx/creatures/ashen_corvid/call_1.mp3", "duration": 1.2, "prompt": "a single harsh crow caw, a raven-like corvid call, natural bird, slightly hoarse, one call" },
     { "out": "sfx/creatures/dusk_heron/call_1.mp3", "duration": 1.4, "prompt": "a single hoarse heron squawk, a wading bird's harsh rasping croak, natural, one call" },
     { "out": "sfx/creatures/ember_skink/call_1.mp3", "duration": 0.9, "prompt": "a small reptile's short warm hiss and dry chirr, a little lizard chirrup, natural, one call" },

@@ -290,8 +290,9 @@ jobs:
     runs-on: ubuntu-24.04
     # Promotion runs cannot restore devel-scoped caches. The cold build hit the
     # 60-minute cap at 6.5% cache hits, and so did main's own run at 65%, because both
-    # also validate the release packages; reserve twice that budget for main.
-    timeout-minutes: ${{ (github.ref_name == 'main' || github.base_ref == 'main') && 120 || 60 }}
+    # also validate the release packages; reserve twice that budget for main. An
+    # integration batch (int/ branch) changes most files, so it is a cold build too.
+    timeout-minutes: ${{ (github.ref_name == 'main' || github.base_ref == 'main' || startsWith(github.head_ref, 'int/')) && 120 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -299,7 +300,7 @@ jobs:
         shard: [1, 2, 3]
     env:
       CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
-      CI_JOB_TIMEOUT: ${{ (github.ref_name == 'main' || github.base_ref == 'main') && 120 || 60 }}
+      CI_JOB_TIMEOUT: ${{ (github.ref_name == 'main' || github.base_ref == 'main' || startsWith(github.head_ref, 'int/')) && 120 || 60 }}
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
       CCACHE_COMPILERCHECK: content
@@ -664,7 +665,7 @@ jobs:
           # performance tests; their release/perf lanes remain uninstrumented.
           cmake --build build/gns-probe --parallel 4 --target \
             luminumbra_common luminumbra_server_app luminumbra_client_app luminumbra_client_qa_app \
-            profiler_enabled_compile profiler_disabled_compile
+            profiler_enabled_compile profiler_disabled_compile net_sockets_transport_test
           # Fail loudly if the shared body was not actually part of that build,
           # so this job cannot silently degrade back into proving nothing.
           find build/gns-probe -name 'NetSocketsTransport.cpp.o' -print -quit \
@@ -673,6 +674,13 @@ jobs:
             | grep -q . || { echo "Gns.cpp was not compiled"; exit 1; }
       - name: Check profiler build and source contracts
         run: ctest --test-dir build/gns-probe --no-tests=error -R '^ProfilerSourceContract$' --output-on-failure
+      # The socket unit tests use a fake SDK. The loopback pair is the only run of
+      # the real GNS library; the fault and load matrix (#85) is not covered here.
+      - name: Test the shared socket transport
+        run: ctest --test-dir build/gns-probe --no-tests=error -R '^NetSockets' --output-on-failure
+      - name: Replicate between two processes over GNS loopback
+        timeout-minutes: 8
+        run: python3 -I -B tools/ci/gns_loopback.py --server build/gns-probe/bin/luminumbra_server_app --log-dir build/gns-probe/gns-loopback
 
   diligent-rhi:
     name: Diligent RHI / software GL
@@ -1210,7 +1218,7 @@ jobs:
             --job-started-epoch "$CI_JOB_STARTED_EPOCH" --summary-file "$GITHUB_STEP_SUMMARY"
 
   tidy-shard:
-    name: Static analysis / clang-tidy shard ${{ matrix.shard }}/8
+    name: Static analysis / clang-tidy shard ${{ matrix.shard }}/11
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.needs_native != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ubuntu-24.04
@@ -1224,7 +1232,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     defaults:
       run:
         shell: python3 -I -B tools/ci/image/runner.py run {0}
@@ -1264,19 +1272,19 @@ jobs:
         if: github.event_name == 'pull_request'
         with:
           path: .tidy-cache
-          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of8-${{ github.sha }}
-          restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of8-
+          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of11-${{ github.sha }}
+          restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of11-
       - name: Run blocking clang-tidy gate
         env:
           TIDY_CACHE_MODE: ${{ github.event_name == 'pull_request' && 'readwrite' || 'writeonly' }}
-        run: scripts/tidy.sh --build-dir build/tidy --jobs 4 --shard ${{ matrix.shard }}/8 --cache-dir .tidy-cache --cache-mode "$TIDY_CACHE_MODE"
+        run: scripts/tidy.sh --build-dir build/tidy --jobs 4 --shard ${{ matrix.shard }}/11 --cache-dir .tidy-cache --cache-mode "$TIDY_CACHE_MODE"
       - name: Save clang-tidy result cache
         if: ${{ !cancelled() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.tidy-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .tidy-cache
-          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of8-${{ github.sha }}
+          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of11-${{ github.sha }}
 
   tidy:
     # Report the required result on uncancelled ready runs, including routed skips.

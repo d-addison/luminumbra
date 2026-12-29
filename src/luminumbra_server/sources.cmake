@@ -2,12 +2,25 @@
 # The server links luminumbra_common ONLY: no OpenGL, GLFW, miniaudio, imgui,
 # or RmlUi anywhere under src/luminumbra_server/ (enforced by the
 # ServerHeadlessHygiene ctest and the HeadlessServerTick validator mode).
+# Modes and connection handling that need no game session.
+set(SERVER_ENGINE_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/modes/AetherBench.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/modes/RuntimeTcpSlot.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/modes/ServerDiscovery.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/modes/ServerModes.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/modes/WeatherBench.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/modes/WindBench.cpp"
+)
+
 set(SERVER_APP_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/../startup/RuntimeEntry.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/main_server.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/BalancedBodies.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/ServerWorldRunner.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ServerWorldSession.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/SessionGuest.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/modes/NetSession.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/TerrainEditRoster.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/modes/AetherBench.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Gns.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Heavy.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Lockstep.cpp"
@@ -18,14 +31,12 @@ set(SERVER_APP_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/modes/NetTcp.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Replay.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Replicate.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/modes/RuntimeTcpSlot.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Server.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/PopulatedContinuation.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/modes/SessionModes.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Smoke.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/SmokeArtifact.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Steam.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/modes/WeatherBench.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/modes/WindBench.cpp"
 )
 
 # The implementation retains Jolt's ISA; only RuntimeEntry.cpp owns main.

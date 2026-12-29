@@ -699,8 +699,11 @@ class Validator:
         extras = material.get("extras")
         extras = extras if isinstance(extras, dict) else {}
         for key in sorted(extras):
-            if key.startswith("luminumbra_") and key not in (EMISSION_SIDECAR_KEY, self.finish.CLASS_KEY):
+            if key.startswith("luminumbra_") and key not in (
+                    EMISSION_SIDECAR_KEY, self.finish.CLASS_KEY, self.finish.GRAIN_KEY):
                 self.add("material.extras_unknown", f"{label}: unknown sidecar field {key!r}")
+        if self.finish.GRAIN_KEY in extras and extras[self.finish.GRAIN_KEY] not in self.finish.GRAINS:
+            self.add("material.grain", f"{label}: {self.finish.GRAIN_KEY} must be one of {self.finish.GRAINS}")
         layer = self.finish.TABLE["emission"]
         low, high, default = layer["strength"]
         extensions = material.get("extensions", {})

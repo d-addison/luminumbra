@@ -8,7 +8,7 @@
   "ticks": 90,
   "checkpoints": 3,
   "historical": {
-    "authority_rules_revision": 20,
+    "authority_rules_revision": 21,
     "seed": "424242",
     "surface_radius": 4,
     "collision_radius": 2,
@@ -17,7 +17,7 @@
     "release_world_hash": "045f7c2f0645bcce"
   },
   "shipping": {
-    "authority_rules_revision": 25,
+    "authority_rules_revision": 26,
     "seed": "1337",
     "surface_radius": 1,
     "collision_radius": 1,

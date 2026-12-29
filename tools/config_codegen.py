@@ -54,10 +54,9 @@ GEN_SHADER_CONSTANTS_PATH = os.path.join(ROOT, "res", "shaders", "config_constan
 # Config params migrated to the GENERATED shared-constant header ( / ).
 # Each entry names a params[].enum in ConfigSchema.json and the C++ constant identifier to
 # emit; the value is the schema DEFAULT (never re-typed here, so it cannot drift). START
-# small — render.moonlight strength/color — proving the pipeline end-to-end; append as more
+# small — render.moonlight color — proving the pipeline end-to-end; append as more
 # hand-duplicated C++/shader constants migrate to their single authored home.
 CONSTANT_MIGRATIONS = [
-    {"param": "MoonlightStrength", "name": "kMoonlightStrength"},
     {"param": "MoonlightColor", "name": "kMoonlightColor"},
 ]
 
@@ -279,7 +278,7 @@ def emit_constants_header(schema: dict) -> str:
 
 
 def _shader_name(cpp_name: str) -> str:
-    """Convert kMoonlightStrength to LUMIN_MOONLIGHT_STRENGTH."""
+    """Convert kMoonlightColor to LUMIN_MOONLIGHT_COLOR."""
     stem = cpp_name[1:] if cpp_name.startswith("k") else cpp_name
     return "LUMIN_" + re.sub(r"(?<!^)(?=[A-Z])", "_", stem).upper()
 

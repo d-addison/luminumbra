@@ -4,10 +4,8 @@
 //  (3) gamepad actions obey the keyboard ownership router: a capturing surface blocks
 //      them, and nothing held or pressed through a capture ever replays when it closes;
 //  (4) the GLFW backend's axis conversion matches the backend contract;
-//  (5) a controller can close the Codex while it owns input, by a fresh press only, and
-//      nothing else passes while gameplay is blocked;
-//  (6) a GLFW slot re-assigned to another pad between two polls is a new connection;
-//  (7) GameInput v4 button masks, axes and connection changes obey the same contract.
+//  (5) a GLFW slot re-assigned to another pad between two polls is a new connection;
+//  (6) GameInput v4 button masks, axes and connection changes obey the same contract.
 #include "app/UiInputRouter.h"
 #include "input/GameInputGamepadBackend.h"
 #include "input/GamepadGate.h"
@@ -170,22 +168,22 @@ TEST(GamepadInputFrame, TriggersAreDigitalWithHysteresisAndAnalog) {
     Rig rig;
     rig.backend.Axis(GamepadAxis::RightTrigger, 0.5f);
     GamepadFrame frame = rig.Poll();
-    EXPECT_FALSE(Pressed(frame, InputAction::Shutter));
+    EXPECT_FALSE(Pressed(frame, InputAction::Screenshot));
     EXPECT_GT(frame.right_trigger, 0.0f);
     rig.backend.Axis(GamepadAxis::RightTrigger, 0.9f);
     frame = rig.Poll();
-    EXPECT_TRUE(Pressed(frame, InputAction::Shutter));
-    EXPECT_TRUE(Held(frame, InputAction::Shutter));
+    EXPECT_TRUE(Pressed(frame, InputAction::Screenshot));
+    EXPECT_TRUE(Held(frame, InputAction::Screenshot));
     // Inside the hysteresis band the trigger stays down without a second press.
     rig.backend.Axis(GamepadAxis::RightTrigger, 0.5f);
     frame = rig.Poll();
-    EXPECT_TRUE(Held(frame, InputAction::Shutter));
-    EXPECT_FALSE(Pressed(frame, InputAction::Shutter));
+    EXPECT_TRUE(Held(frame, InputAction::Screenshot));
+    EXPECT_FALSE(Pressed(frame, InputAction::Screenshot));
     rig.backend.Axis(GamepadAxis::RightTrigger, 0.1f);
     frame = rig.Poll();
-    EXPECT_FALSE(Held(frame, InputAction::Shutter));
+    EXPECT_FALSE(Held(frame, InputAction::Screenshot));
     rig.backend.Axis(GamepadAxis::RightTrigger, 0.9f);
-    EXPECT_TRUE(Pressed(rig.Poll(), InputAction::Shutter));
+    EXPECT_TRUE(Pressed(rig.Poll(), InputAction::Screenshot));
 }
 
 TEST(GamepadInputFrame, PressedIsEdgeTriggeredAndHeldIsLevel) {
@@ -457,41 +455,6 @@ TEST(GamepadOneShot, ConnectionEventsAreStillReportedWhileGated) {
     EXPECT_TRUE(Quiet(frame));
 }
 
-UiInputOwnership CodexOwnsInput() {
-    UiInputOwnership ownership = InWorld();
-    ownership.rml_interaction = true;
-    return ownership;
-}
-
-GamepadFrame PollWithCodexOpen(Rig& rig) {
-    return rig.pad.Poll(MakeGamepadGate(rig.router, true));
-}
-
-TEST(GamepadDismiss, FreshTogglePressClosesTheCodexWhileItOwnsInput) {
-    Rig rig;
-    // The press that opens the Codex arrives through the normal gameplay path.
-    rig.backend.Press(GamepadButton::DpadDown);
-    ASSERT_TRUE(Pressed(rig.Poll(), InputAction::ToggleCodex));
-
-    rig.Own(CodexOwnsInput());
-    ASSERT_FALSE(rig.router.GameplayAllowed());
-    // Still held from opening it: not a fresh press, so it must not close it again.
-    GamepadFrame frame = PollWithCodexOpen(rig);
-    EXPECT_FALSE(frame.dismiss_screen);
-    EXPECT_TRUE(Quiet(frame));
-
-    rig.backend.Release(GamepadButton::DpadDown);
-    EXPECT_FALSE(PollWithCodexOpen(rig).dismiss_screen);
-
-    rig.backend.Press(GamepadButton::DpadDown);
-    frame = PollWithCodexOpen(rig);
-    EXPECT_TRUE(frame.dismiss_screen);
-    // Dismissal never lets an action through.
-    EXPECT_TRUE(Quiet(frame));
-    // Holding it is one dismissal, not one per poll.
-    EXPECT_FALSE(PollWithCodexOpen(rig).dismiss_screen);
-}
-
 TEST(GamepadNavigation, HeldButtonsDoNotActivateNewMenusOrReopenGameplay) {
     Rig rig;
     rig.backend.Press(GamepadButton::A);
@@ -514,131 +477,6 @@ TEST(GamepadNavigation, HeldButtonsDoNotActivateNewMenusOrReopenGameplay) {
     rig.backend.Press(GamepadButton::B);
     EXPECT_TRUE(Pressed(rig.Poll(), InputAction::Crouch));
     EXPECT_TRUE(rig.pad.NavigationPresses().none());
-}
-
-TEST(GamepadDismiss, BackCannotDismissACoveredOrUnfocusedScreen) {
-    for (const auto flag : {&UiInputOwnership::console_open,
-                            &UiInputOwnership::binding_capture,
-                            &UiInputOwnership::interactive_panel,
-                            &UiInputOwnership::window_focused}) {
-        Rig rig;
-        auto covered = CodexOwnsInput();
-        covered.*flag = !(covered.*flag);
-        rig.Own(covered);
-        rig.backend.Press(GamepadButton::B);
-        EXPECT_FALSE(PollWithCodexOpen(rig).dismiss_screen);
-        rig.Own(CodexOwnsInput());
-        EXPECT_FALSE(PollWithCodexOpen(rig).dismiss_screen);
-        rig.backend.Release(GamepadButton::B);
-        PollWithCodexOpen(rig);
-        rig.backend.Press(GamepadButton::B);
-        EXPECT_TRUE(PollWithCodexOpen(rig).dismiss_screen);
-    }
-}
-
-TEST(GamepadDismiss, BackButtonAlsoClosesTheCodex) {
-    Rig rig;
-    rig.Own(CodexOwnsInput());
-    rig.backend.Press(GamepadButton::B);
-    const GamepadFrame frame = PollWithCodexOpen(rig);
-    EXPECT_TRUE(frame.dismiss_screen);
-    EXPECT_TRUE(Quiet(frame));
-}
-
-TEST(GamepadDismiss, EveryOtherButtonStaysSuppressedWhileTheCodexOwnsInput) {
-    const std::set<GamepadButton> dismiss = {GamepadButton::B, GamepadButton::DpadDown};
-    for (std::size_t i = 0; i < kGamepadButtonCount; ++i) {
-        const auto button = static_cast<GamepadButton>(i);
-        if (dismiss.count(button))
-            continue;
-        Rig rig;
-        rig.Own(CodexOwnsInput());
-        rig.backend.Press(button);
-        const GamepadFrame frame = PollWithCodexOpen(rig);
-        EXPECT_FALSE(frame.dismiss_screen) << "button " << i;
-        EXPECT_TRUE(Quiet(frame)) << "button " << i;
-    }
-    Rig rig;
-    rig.Own(CodexOwnsInput());
-    rig.backend.Axis(GamepadAxis::LeftY, 1.0f);
-    rig.backend.Axis(GamepadAxis::RightX, 1.0f);
-    rig.backend.Axis(GamepadAxis::RightTrigger, 1.0f);
-    const GamepadFrame frame = PollWithCodexOpen(rig);
-    EXPECT_FALSE(frame.dismiss_screen);
-    EXPECT_TRUE(Quiet(frame));
-}
-
-TEST(GamepadDismiss, FollowsTheCodexToggleBinding) {
-    Rig rig;
-    rig.pad.Bindings().Bind(InputAction::ToggleCodex, GamepadButton::Y);
-    rig.Own(CodexOwnsInput());
-    rig.backend.Press(GamepadButton::DpadDown);
-    EXPECT_FALSE(PollWithCodexOpen(rig).dismiss_screen);
-    rig.backend.Release(GamepadButton::DpadDown);
-    PollWithCodexOpen(rig);
-    rig.backend.Press(GamepadButton::Y);
-    EXPECT_TRUE(PollWithCodexOpen(rig).dismiss_screen);
-}
-
-TEST(GamepadDismiss, ReboundChordRequiresItsModifierAndAFreshButton) {
-    Rig rig;
-    rig.pad.Bindings().Bind(InputAction::ToggleCodex, GamepadButton::Y, GamepadButton::LeftBumper);
-    rig.Own(CodexOwnsInput());
-    rig.backend.Press(GamepadButton::Y);
-    EXPECT_FALSE(PollWithCodexOpen(rig).dismiss_screen);
-    rig.backend.Press(GamepadButton::LeftBumper);
-    EXPECT_FALSE(PollWithCodexOpen(rig).dismiss_screen);
-    rig.backend.Release(GamepadButton::Y);
-    PollWithCodexOpen(rig);
-    rig.backend.Press(GamepadButton::Y);
-    EXPECT_TRUE(PollWithCodexOpen(rig).dismiss_screen);
-}
-
-TEST(GamepadDismiss, OnlyWhenTheHostReportsADismissibleScreenAndGameplayIsBlocked) {
-    Rig rig;
-    // Gameplay blocked by something else (a capture): no dismissal even on a fresh press.
-    UiInputOwnership capture = InWorld();
-    capture.binding_capture = true;
-    rig.Own(capture);
-    rig.backend.Press(GamepadButton::DpadDown);
-    GamepadFrame frame = rig.Poll();
-    EXPECT_FALSE(frame.dismiss_screen);
-    EXPECT_TRUE(Quiet(frame));
-
-    // Gameplay allowed: the press is the ordinary toggle, never a dismissal.
-    Rig open_rig;
-    open_rig.backend.Press(GamepadButton::DpadDown);
-    frame = open_rig.pad.Poll(MakeGamepadGate(open_rig.router, true));
-    EXPECT_FALSE(frame.dismiss_screen);
-    EXPECT_TRUE(Pressed(frame, InputAction::ToggleCodex));
-}
-
-TEST(GamepadDismiss, AButtonHeldWhenThePadAppearsNeverDismisses) {
-    FakeBackend backend;
-    GamepadInput pad(backend);
-    UiInputRouter router;
-    router.SetOwnership(CodexOwnsInput());
-    backend.Connect();
-    backend.Press(GamepadButton::B);
-    const GamepadFrame frame = pad.Poll(MakeGamepadGate(router, true));
-    EXPECT_TRUE(frame.connected_event);
-    EXPECT_FALSE(frame.dismiss_screen);
-}
-
-TEST(GamepadDismiss, TheClosingPressDoesNotReopenTheCodex) {
-    Rig rig;
-    rig.Own(CodexOwnsInput());
-    rig.backend.Press(GamepadButton::DpadDown);
-    ASSERT_TRUE(PollWithCodexOpen(rig).dismiss_screen);
-    // The host closes the Codex; ownership returns to gameplay with the button still down.
-    rig.Own(InWorld());
-    GamepadFrame frame = rig.Poll();
-    EXPECT_FALSE(Pressed(frame, InputAction::ToggleCodex));
-    EXPECT_TRUE(Quiet(frame));
-    rig.backend.Release(GamepadButton::DpadDown);
-    rig.Poll();
-    rig.backend.Press(GamepadButton::DpadDown);
-    EXPECT_TRUE(Pressed(rig.Poll(), InputAction::ToggleCodex));
 }
 
 // A scripted GLFW slot table: the backend reads it through the injected reader, so no

@@ -46,4 +46,12 @@ struct GlowFixture {
         return Rendering::AdmitEmission(kit, profile, bank, levels);
     }
 };
+
+// Same pendant in the survey fixture and the fixed-exposure route readback.
+inline GlowFixture CaveGlow() {
+    GlowFixture fixture;
+    fixture.profile["linear_rgb"] = {.7, .9, 1.};
+    fixture.profile["intensity"] = 5;
+    return fixture;
+}
 } // namespace Luminumbra::TestSupport

@@ -46,8 +46,10 @@ void main()
     vec4 base_world = u_model * vec4(a_pos, 1.0);
     vec2 base_xz = base_world.xz;
 
-    vec3 curr_world = base_world.xyz + water_wave_displacement(base_xz, u_time, u_wave_scale);
-    vec3 prev_world = base_world.xyz + water_wave_displacement(base_xz, u_prev_time, u_wave_scale);
+    // Same film fade as water.vert (see the mesher's normal X).
+    float wave_scale = u_wave_scale * (1.0 - clamp(a_normal.x, 0.0, 1.0));
+    vec3 curr_world = base_world.xyz + water_wave_displacement(base_xz, u_time, wave_scale);
+    vec3 prev_world = base_world.xyz + water_wave_displacement(base_xz, u_prev_time, wave_scale);
 
     vs_out.world_pos = curr_world;
     vs_out.prev_wave_world_pos = prev_world;

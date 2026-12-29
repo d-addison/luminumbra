@@ -13,6 +13,7 @@
 // Owner tokens and group spans are opaque integers supplied by the caller; this
 // header deliberately knows nothing about typed actor identities.
 
+#include "RockSolids.h"
 #include "TerrainLayers.h"
 
 #include <glm/glm.hpp>
@@ -42,6 +43,8 @@ inline constexpr std::size_t kGatherTriangleBudget = 4096;
 inline constexpr float kGatherMargin = 1.0f / 256.0f;
 // Host anchors that the session reserves for the scheduler carry this bit.
 inline constexpr std::uint64_t kHostAnchorTokenBit = std::uint64_t{1} << 63;
+// Provider bit reserved for kit rocks. The game's own solids may not carry it.
+inline constexpr std::uint32_t kRockProvider = std::uint32_t{1} << 31;
 
 using OwnerToken = std::uint64_t;
 
@@ -121,6 +124,7 @@ struct ViewColumn {
     std::int32_t z = 0;
     std::array<float, kColumnSamples> heights{}; // [z * 17 + x], absolute Y
     TerrainLayerPtr layers;
+    ColumnRocksPtr rocks; // null unless a kit places rocks here
 };
 
 enum class TraversalTag : std::uint8_t {
@@ -262,6 +266,8 @@ inline void fold_float(std::uint64_t& hash, float value) {
         }
         if (column.layers)
             detail::fold(hash, column.layers->digest);
+        if (column.rocks)
+            detail::fold(hash, column.rocks->digest);
     }
     return hash;
 }

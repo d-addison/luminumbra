@@ -14,7 +14,24 @@ ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = json.loads(
     (ROOT / "src/luminumbra_common/core/ConfigSchema.json").read_text(encoding="utf-8")
 )
-SHIPPED = json.loads((ROOT / "data/common/systems.json").read_text(encoding="utf-8-sig"))
+ENGINE = json.loads((ROOT / "data/common/systems.json").read_text(encoding="utf-8-sig"))
+GAME = json.loads((ROOT / "data/common/game/systems.json").read_text(encoding="utf-8"))
+
+
+def layered(engine, game):
+    """The composed game's document: the game's fields over the engine's."""
+    result = copy.deepcopy(engine)
+    for section in ("sim", "render"):
+        for name, entry in game.get(section, {}).items():
+            if name.startswith("_"):
+                continue
+            target = result.setdefault(section, {}).setdefault(name, {"enabled": True})
+            target.update({field: value for field, value in entry.items() if field != "params"})
+            target.setdefault("params", {}).update(entry.get("params", {}))
+    return result
+
+
+SHIPPED = layered(ENGINE, GAME)
 
 
 def canonical_bytes(document, *, finite_hydrology=True, rain_scale_mm=25,
@@ -23,7 +40,7 @@ def canonical_bytes(document, *, finite_hydrology=True, rain_scale_mm=25,
                     regional_cadence=True):
     if authority_rules_revision is None:
         active = document.get("sim", {}).get("active_regions", {}).get("enabled", True)
-        authority_rules_revision = 25 if active else 20
+        authority_rules_revision = 26 if active else 21
     result = bytearray(b"system-config:v3:" if authority_rules_revision == 3 else b"system-config:v4:")
     for key_id, key in enumerate(SCHEMA["keys"]):
         if key["section"] != "sim" and key["enum"] != "RenderCircadian":
@@ -116,7 +133,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
                     document.setdefault("sim", {}).setdefault("active_regions", {})[
                         "enabled"] = regions
                     expected.extend(identity(document, authority_rules_revision=revision)
-                                    for revision in (3, 25 if regions else 20))
+                                    for revision in (3, 26 if regions else 21))
                 self.assertEqual(re.findall(r'"([0-9a-f]{16})"', literals), expected)
 
     def test_cpp_frozen_session_vectors_match_independent_encoding(self):
@@ -130,8 +147,33 @@ class SystemConfigIdentityTest(unittest.TestCase):
                             {"region_work_limit": (1 << 64) - 2},
                             {"region_hold_ticks": 31}, {"region_reduced_shift": 2}):
                 expected.extend(identity(document, authority_rules_revision=revision, **options)
-                                for revision in (3, 25 if regions else 20))
+                                for revision in (3, 26 if regions else 21))
         self.assertEqual(re.findall(r'"([0-9a-f]{16})"', table), expected)
+
+    def test_game_rules_left_the_engine_file_without_changing_the_identity(self):
+        game_only = {"sim": {"ecology", "wildlife_foliage", "thirst", "scavenging",
+                             "reproduction", "foraging"},
+                     "render": {"creature_spawn", "foraging_colony"}}
+        keys = {(key["section"], key["json_name"]) for key in SCHEMA["keys"]}
+        for section, names in game_only.items():
+            named = {name for name in GAME[section] if not name.startswith("_")}
+            self.assertEqual(named, names)
+            self.assertFalse(names & ENGINE[section].keys())
+            for name in names:
+                self.assertIn((section, name), keys)
+                # Turning a system off stays with the engine's file, which opt-outs edit.
+                self.assertNotIn("enabled", GAME[section][name])
+        # Every key is still stated by one of the two files, with its compiled default value.
+        self.assertEqual({(section, name) for section in game_only for name in SHIPPED[section]
+                          if not name.startswith("_")}, keys)
+        owners = {key["enum"]: key for key in SCHEMA["keys"]}
+        for param in SCHEMA["params"]:
+            key = owners[param["owner"]]
+            stated = SHIPPED[key["section"]][key["json_name"]].get("params", {})
+            if param["json_name"] in stated:
+                self.assertEqual(stated[param["json_name"]], param["default"], param["enum"])
+        self.assertEqual(canonical_bytes(ENGINE), canonical_bytes(SHIPPED))
+        self.assertEqual(identity(SHIPPED), "e036440a9367a6d2")
 
     def test_literal_ctest_names_are_unique_in_each_registration_directory(self):
         # Check each first-party registration directory separately: CTest names
@@ -224,12 +266,12 @@ class SystemConfigIdentityTest(unittest.TestCase):
 
     def test_authority_rules_revision_is_bound(self):
         self.assertEqual(len(canonical_bytes(SHIPPED, authority_rules_revision=3)), 297)
-        self.assertEqual(canonical_bytes(SHIPPED)[297:301], struct.pack("<I", 25))
+        self.assertEqual(canonical_bytes(SHIPPED)[297:301], struct.pack("<I", 26))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=1))
         self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=2))
         header = (ROOT / "src/luminumbra_common/core/SystemConfig.h").read_text(encoding="utf-8")
-        self.assertIn("kAuthorityRulesRevision = 25;", header)
-        self.assertIn("kNonRegionalAuthorityRulesRevision = 20;", header)
+        self.assertIn("kAuthorityRulesRevision = 26;", header)
+        self.assertIn("kNonRegionalAuthorityRulesRevision = 21;", header)
         self.assertIn("kWaterScheduleEnvelopeAuthorityRulesRevision = 13;", header)
         self.assertEqual(identity(SHIPPED, authority_rules_revision=12), "8f3c209a22e1ba6c")
         disabled = {"sim": {"active_regions": {"enabled": False}}}
@@ -261,13 +303,19 @@ class SystemConfigIdentityTest(unittest.TestCase):
                 self.assertNotEqual(identity(document), previous)
                 # Both profiles move; only the revision word differs from revision 17.
                 old = canonical_bytes(document, authority_rules_revision=17)
-                current = 25 if document is SHIPPED else 20
+                current = 26 if document is SHIPPED else 21
                 self.assertEqual(canonical_bytes(document),
                                  old[:297] + struct.pack("<I", current) + old[301:])
         self.assertEqual(identity(SHIPPED, authority_rules_revision=20), "85ad75eb0241b724")
         self.assertEqual(identity(SHIPPED, authority_rules_revision=21), "150e44861315f399")
+        self.assertEqual(identity(disabled, authority_rules_revision=20), "777187cfc7a26889")
+        self.assertNotEqual(identity(disabled), "777187cfc7a26889")
         self.assertEqual(identity(SHIPPED, authority_rules_revision=22), "20d5aab174fec48e")
         self.assertEqual(identity(SHIPPED, authority_rules_revision=23), "0a43814eb2168d0b")
+        self.assertEqual(identity(SHIPPED, authority_rules_revision=25), "8beb22a82a91d65d")
+        self.assertEqual(identity(disabled, authority_rules_revision=20), "777187cfc7a26889")
+        self.assertNotEqual(identity(SHIPPED), "8beb22a82a91d65d")
+        self.assertNotEqual(identity(disabled), "777187cfc7a26889")
         self.assertEqual(identity(disabled, authority_rules_revision=18), "da1805258fa4487b")
         self.assertEqual(identity(disabled, authority_rules_revision=19), "b796dfbcb733780a")
         self.assertEqual(identity(SHIPPED, authority_rules_revision=18), "c77b015c7d1db61a")
@@ -299,7 +347,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
         self.assertEqual(identity(disabled, calendar=calendar, authority_rules_revision=17),
                          "00ada289355652b6")
         current = identity(disabled, calendar=calendar)
-        self.assertEqual(current, "c2fa782446b278e3")
+        self.assertEqual(current, "c2ca3c23875e0eb2")
         source = (ROOT / "test/common/ReplayModeAdmission_test.cpp").read_text(encoding="utf-8")
         self.assertIn('"' + current + '"', source.split(
             "DisabledRegionsPreserveHelloAndReplayIdentityBytes)", 1)[1].split("\n}", 1)[0])
@@ -307,7 +355,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
     def test_activation_revision_is_shared_by_identity_and_replay_capture(self):
         header = (ROOT / "src/luminumbra_common/core/SystemConfig.h").read_text(encoding="utf-8")
         source = (ROOT / "src/luminumbra_common/core/SystemConfig.cpp").read_text(encoding="utf-8")
-        replay = (ROOT / "src/luminumbra_common/replay/ReplayStream.cpp").read_text(encoding="utf-8")
+        replay = (ROOT / "src/luminumbra_common/replay/SessionReplay.cpp").read_text(encoding="utf-8")
         self.assertRegex(header, r"kRegionalActivationAuthorityRulesRevision\s*=\s*9;")
         self.assertIn("kPreActivationAuthorityRulesRevision = 8;", header)
         selector = source.split("SimulationIdentityValues::EffectiveAuthorityRulesRevision() const {", 1)[1].split("}", 1)[0]
@@ -322,7 +370,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
                                     canonical_bytes(config, authority_rules_revision=8))
         disabled = {"sim": {"active_regions": {"enabled": False}}}
         self.assertNotEqual(identity(disabled), "bafe22eabc5fc385")
-        self.assertEqual(canonical_bytes(disabled)[297:301], struct.pack("<I", 20))
+        self.assertEqual(canonical_bytes(disabled)[297:301], struct.pack("<I", 21))
 
     def test_regional_cadence_authority_identity(self):
         source = (ROOT / "src/luminumbra_common/core/SystemConfig.cpp").read_text(encoding="utf-8")
@@ -335,10 +383,10 @@ class SystemConfigIdentityTest(unittest.TestCase):
         self.assertEqual(identity(SHIPPED, authority_rules_revision=22), "20d5aab174fec48e")
         self.assertEqual(identity(SHIPPED, authority_rules_revision=23), "0a43814eb2168d0b")
         self.assertEqual(identity(SHIPPED, authority_rules_revision=24), "51ac3566060bf9a8")
-        self.assertEqual(identity(SHIPPED), "8beb22a82a91d65d")
+        self.assertEqual(identity(SHIPPED), "e036440a9367a6d2")
         disabled = {"sim": {"active_regions": {"enabled": False}}}
         self.assertEqual(len(canonical_bytes(disabled)), 339)
-        self.assertEqual(identity(disabled), "777187cfc7a26889")
+        self.assertEqual(identity(disabled), "d1a78ca3525730e8")
         for name, config in applied_setting_variants():
             with self.subTest(setting=name):
                 for regions in (False, True):
@@ -356,7 +404,8 @@ class SystemConfigIdentityTest(unittest.TestCase):
         self.assertEqual(identity(historical, authority_rules_revision=3), '74f285c5fa387d66')
         self.assertEqual(identity(historical, authority_rules_revision=5), "a73bf062e167d55c")
         self.assertEqual(identity(historical, authority_rules_revision=17), "0bb22949f8386508")
-        self.assertEqual(identity(historical), "c1990d0be08c03cd")
+        self.assertEqual(identity(historical, authority_rules_revision=20), "c1990d0be08c03cd")
+        self.assertEqual(identity(historical), "515b38a7a47f06ac")
         self.assertEqual(canonical_bytes(SHIPPED, authority_rules_revision=3)[17:],
                          canonical_bytes(SHIPPED, authority_rules_revision=5)[17:297])
         source = (ROOT / "src/luminumbra_common/core/SystemConfig.cpp").read_text(encoding="utf-8")
@@ -412,7 +461,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
     def test_presentation_does_not_change_identity(self):
         changed = copy.deepcopy(SHIPPED)
         changed["render"]["moonlight"]["enabled"] = False
-        changed["render"]["moonlight"]["params"]["strength"] = 0.75
+        changed["render"]["moonlight"]["params"]["color"] = [0.1, 0.2, 0.3]
         changed["user"] = {"video": {"fov": 90}}
         self.assertEqual(identity(changed), identity(SHIPPED))
 

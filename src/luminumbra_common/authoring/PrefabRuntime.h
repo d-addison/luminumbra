@@ -25,6 +25,7 @@ struct PrefabMesh {
     std::uint32_t vertex_count = 0;
     std::uint32_t index_count = 0;
     bool has_wear = false; // LMS3: four wear bytes per vertex follow the indices.
+    bool has_wind = false; // LMS5: four wind bytes per vertex follow the indices.
 };
 
 struct PrefabTexture {

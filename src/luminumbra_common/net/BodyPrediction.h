@@ -76,10 +76,15 @@ struct BodyCorrectionResult {
     std::size_t reinserted = 0;
 };
 
+// Several baselines can arrive in one pump; the ring keeps each comparison visible.
+inline constexpr std::size_t kPredictionErrorRing = 16;
+
 struct PredictionCounts {
     body::WorkCounter history;
     body::WorkCounter replay;
     std::uint64_t comparisons = 0;
+    // Signed pre-correction error of comparison n (from zero) at n % size.
+    std::array<std::array<std::int64_t, 3>, kPredictionErrorRing> recent_error_mm{};
     std::uint64_t resets = 0;
     std::size_t state_bytes = 0;
     std::size_t oldest_pre_bytes = 0;
@@ -103,6 +108,10 @@ public:
     Reconcile(std::uint64_t server_tick, std::span<const std::uint8_t> canonical, bool full);
     void NoteResults(std::span<const body::EdgeReceipt> receipts);
     void Suspend(PredictionStatus reason);
+    // The owner returned to its avatar under a newer session epoch. Drops all recorded
+    // input and history of the older one, and waits for a full correction of the new
+    // one. False, without any change, unless the epoch is newer.
+    bool BeginSession(std::uint32_t session_epoch);
     [[nodiscard]] bool suspended() const {
         return m_suspended;
     }

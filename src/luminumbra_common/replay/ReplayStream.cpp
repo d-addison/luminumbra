@@ -47,88 +47,10 @@
 #include "persistence/SaveTransaction.h"
 #include "persistence/WorldSaveService.h"
 #include "systems/WeatherSystem.h"
-#include "world/GameSession.h"
+#include "world/AuthorityBootDescriptor.h"
 #include "world/SurfaceWorkBudget.h"
 
 namespace Luminumbra::Replay {
-const BodyReplayBoot* BodyBootOf(const world::GameSession& session) {
-    return session.GetRegistry().ctx().find<BodyReplayBoot>();
-}
-
-bool InstallBodyReplay(world::GameSession& session,
-                       const BodyReplayBoot& boot,
-                       bool reverse_storage) {
-    if (session.GetSimulationTickCount() || session.BodyParticipationActive() ||
-        BodyBootOf(session) || session.GetWeatherSchedule() || EncodeBodyBoot(boot).empty() ||
-        boot.identity.rules_revision !=
-            session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision())
-        return false;
-    const auto spawn = session.GetMetadata().spawnPoint;
-    std::array<std::int64_t, 3> origin{};
-    for (int i = 0; i < 3; ++i)
-        if (!body::MetresToMm(
-                spawn[i], body::kSweepWorldRangeMm / 2, origin[static_cast<std::size_t>(i)]))
-            return false;
-    auto members = boot.roster;
-    if (reverse_storage)
-        std::ranges::reverse(members);
-    for (const auto& member : members) {
-        auto entry = detail::SpawnBody(boot, member, origin);
-        if (!session.AddBodyParticipant(std::move(entry))) {
-            for (const auto& added : members)
-                session.RemoveBodyParticipant(added.key);
-            return false;
-        }
-    }
-    session.GetRegistry().ctx().emplace<BodyReplayBoot>(boot);
-    session.GetRegistry().ctx().emplace<BodyReplayWork>();
-    return true;
-}
-
-BodyTickStatus ConsumeBodyTick(world::GameSession& session,
-                               BodyTickRecord& record,
-                               const std::function<bool()>& step,
-                               std::string& error) {
-    const auto* boot = BodyBootOf(session);
-    auto& roster = session.BodyRoster();
-    error = "body roster or tick";
-    if (!boot || !record.tick || record.tick != session.GetSimulationTickCount() + 1)
-        return BodyTickStatus::Refused;
-    auto& work = session.GetRegistry().ctx().get<BodyReplayWork>();
-    if (!work.Begin(*boot, record.tick, record.sources.size()) ||
-        roster.size() != boot->roster.size() || record.sources.size() != roster.size() ||
-        !record.WithinLimits())
-        return BodyTickStatus::Refused;
-    auto staged = roster;
-    auto consumed = record;
-    if (!detail::StageBodyInputs(
-            *boot, session.GetMetadata().resolvedSeed, staged, consumed, work, error))
-        return BodyTickStatus::Refused;
-    std::swap(roster, staged);
-    if (!step()) {
-        std::swap(roster, staged);
-        return BodyTickStatus::Retry;
-    }
-    const auto& result = session.LastBodyStep();
-    error = "body publication";
-    if (result.status != body::StepStatus::Published || result.tick != record.tick ||
-        result.published.size() != roster.size()) {
-        std::swap(roster, staged);
-        return BodyTickStatus::Refused;
-    }
-    for (const auto& input : consumed.sources) {
-        const auto* entry = roster.Find(input.key);
-        if (!entry || entry->ledger.state().tick != record.tick ||
-            entry->ledger.state().ledger.carry.gap_run != input.gap_run) {
-            std::swap(roster, staged);
-            return BodyTickStatus::Refused;
-        }
-    }
-    record = std::move(consumed);
-    error.clear();
-    return BodyTickStatus::Consumed;
-}
-
 std::string_view UnsupportedScheduledWorkload(const world::AuthorityBootDescriptor& workload) {
     // Static: GCC 13 -O1 (ASan) misreports the inlined destructor of a local default as
     // maybe-uninitialized and -Werror stops the build.
@@ -148,87 +70,6 @@ std::string_view UnsupportedScheduledWorkload(const world::AuthorityBootDescript
     if (workload.parked_bytes_limit != defaults.parked_bytes_limit)
         return "parked bytes limit";
     return {};
-}
-
-world::AuthorityBootDescriptor CaptureReplayBoot(const world::GameSession& session,
-                                                 std::uint32_t seed,
-                                                 const world::WorldCalendar& calendar,
-                                                 world::AuthorityBootDescriptor boot) {
-    const auto values = session.EffectiveIdentityValues();
-    boot.authority_rules_revision = values.EffectiveAuthorityRulesRevision();
-    boot.resolved_world_seed = seed;
-    boot.system_config_identity = session.SystemConfigIdentity(calendar);
-    static_assert(boot.system_gates.size() == values.enabled.size());
-    static_assert(boot.scalar_bits.size() == values.scalars.size());
-    // Fixed registry slots: at most 25 gates and 46 scalar/vector settings.
-    for (std::size_t i = 0; i < boot.system_gates.size(); ++i) {
-        boot.system_gates[i] = static_cast<std::uint8_t>(values.enabled[i]);
-    }
-    for (std::size_t i = 0; i < boot.scalar_bits.size(); ++i) {
-        boot.scalar_bits[i] = std::bit_cast<std::uint64_t>(values.scalars[i]);
-        for (std::size_t axis = 0; axis < 3; ++axis) {
-            boot.vector_bits[i][axis] =
-                std::bit_cast<std::uint32_t>(values.vectors[i][static_cast<int>(axis)]);
-        }
-    }
-    boot.finite_hydrology = values.finite_hydrology_enabled;
-    boot.weather_rain_scale_mm = values.weather_rain_scale_mm;
-    boot.region_work_limit = values.region_work_limit;
-    boot.region_hold_ticks = values.region_hold_ticks;
-    boot.region_reduced_shift = values.region_reduced_shift;
-    boot.day_length_ticks = calendar.dayLengthTicks;
-    boot.days_per_year = calendar.daysPerYear;
-    boot.daylight_numerator = calendar.daylightNumerator;
-    boot.daylight_denominator = calendar.daylightDenominator;
-    boot.lunar_cycle_days = calendar.lunarCycleDays;
-    return boot;
-}
-
-ReplayHeader CaptureReplayHeader(const world::GameSession& session,
-                                 std::uint32_t surface_radius,
-                                 std::uint32_t collision_radius,
-                                 world::AuthorityBootDescriptor workload) {
-    if (session.GetSimulationTickCount() != 0 ||
-        !World::SurfaceRadiiSupported(surface_radius, collision_radius) ||
-        session.PresetContentHash().empty()) {
-        throw std::invalid_argument("Replay requires a fresh boot at tick zero");
-    }
-    ReplayHeader header;
-    const auto* bodies = BodyBootOf(session);
-    if (session.BodyParticipationActive() || bodies || workload.bodies) {
-        if (!bodies || bodies->roster.size() != session.BodyRoster().size() ||
-            (workload.bodies && *workload.bodies != *bodies) ||
-            std::ranges::any_of(bodies->roster, [&](const auto& spawn) {
-                return !session.BodyRoster().Find(spawn.key);
-            }))
-            throw std::invalid_argument("Unpinned body replay roster");
-        workload.bodies = *bodies;
-    }
-    header.version = workload.bodies ? kLrec1BodyVersion : kLrec1BootVersion;
-    header.seed_string = session.GetMetadata().seed;
-    header.seed = kResolvedSeedTag | session.GetMetadata().resolvedSeed;
-    header.preset = session.GetMetadata().worldType;
-    header.preset_hash = std::strtoull(Fnv1a64Hex(header.preset).c_str(), nullptr, 16);
-    header.surface_radius = surface_radius;
-    header.collision_radius = collision_radius;
-    header.engine_version = std::string(luminumbra::core::GetEngineVersionString());
-    header.system_config_identity = session.SystemConfigIdentity();
-    header.preset_content_hash = session.PresetContentHash();
-    if (const auto* schedule = session.GetWeatherSchedule()) {
-        if (const auto unsupported = UnsupportedScheduledWorkload(workload); !unsupported.empty()) {
-            throw std::invalid_argument("Scheduled weather recordings cannot record " +
-                                        std::string(unsupported) +
-                                        ": the schedule-only replay header cannot reconstruct it");
-        }
-        header.version = kLrec1WeatherVersion;
-        header.weather_schedule = schedule->canonical_bytes();
-    } else {
-        header.authority_boot = CaptureReplayBoot(session,
-                                                  session.GetMetadata().resolvedSeed,
-                                                  session.GetRenderCalendar(),
-                                                  std::move(workload));
-    }
-    return header;
 }
 
 struct ReplayFinalization::State {
@@ -695,7 +536,8 @@ bool HeaderEncodingValid(const ReplayHeader& header) {
     // legacy version stamping while refusing schedule payload downgrades.
     if (!ValidBootHeader(header) || scheduled != !header.weather_schedule.empty() ||
         scheduled !=
-            header.system_config_identity.starts_with(Systems::WeatherSchedule::kIdentityPrefix)) {
+            header.system_config_identity.starts_with(Systems::WeatherSchedule::kIdentityPrefix) ||
+        !luminumbra::mods::ValidPackageIdentities(header.packages)) {
         return false;
     }
     if (!scheduled) {
@@ -714,6 +556,12 @@ std::size_t HeaderStringBudget(const ReplayHeader& header) {
     }
     if (WeatherVersion(header.version)) {
         remaining -= 4;
+    }
+    if (!header.packages.empty()) {
+        remaining -= sizeof(header.version) + 4;
+        for (const auto& package : header.packages) {
+            remaining -= 4 + package.id.size() + sizeof(package.digest);
+        }
     }
     return remaining;
 }
@@ -748,6 +596,9 @@ bool HeaderWithinBudget(const ReplayHeader& header) {
 //   [26..33] preset_hash u64
 //   [34..37] surface_radius u32
 //   [38..41] collision_radius u32
+//   Version 11 inserts here: inner version u16 (3 to 10), package count u32, and for each
+//   package its id as a length-prefixed string and its digest u64. What follows is as in the
+//   inner version.
 //   then length-prefixed strings: seed_string, preset, start_world_hash,
 //   engine_version, system_config_identity, preset_content_hash (v3).
 //   Versions 5/6 append u32 descriptor byte length + AUBD descriptor bytes.
@@ -774,13 +625,21 @@ AcquireReplayPublication(const fs::path& destination) {
 void AppendHeader(std::vector<std::uint8_t>& out, const ReplayHeader& h) {
     out.insert(out.end(), kLrec1Magic, kLrec1Magic + sizeof(kLrec1Magic));
     PutU8(out, 0); // reserved
-    PutU16(out, h.version);
+    PutU16(out, h.packages.empty() ? h.version : kLrec1PackagesVersion);
     PutU16(out, h.tick_rate_hz);
     PutU64(out, 0); // tick_count backpatch slot -- finalized in Finalize
     PutU64(out, h.seed);
     PutU64(out, h.preset_hash);
     PutU32(out, h.surface_radius);
     PutU32(out, h.collision_radius);
+    if (!h.packages.empty()) {
+        PutU16(out, h.version);
+        PutU32(out, static_cast<std::uint32_t>(h.packages.size()));
+        for (const auto& package : h.packages) {
+            PutString(out, package.id);
+            PutU64(out, package.digest);
+        }
+    }
     PutString(out, h.seed_string);
     PutString(out, h.preset);
     PutString(out, h.start_world_hash);
@@ -801,6 +660,28 @@ void AppendHeader(std::vector<std::uint8_t>& out, const ReplayHeader& h) {
 }
 
 template<typename Reader>
+bool ParsePackages(Reader& c, ReplayHeader& h, std::string& error) {
+    using luminumbra::mods::PackageIdentity;
+    error = "invalid package list in LREC1 header";
+    std::uint32_t count = 0;
+    if (!c.GetU16(h.version) || !c.GetU32(count) || count == 0 ||
+        count > PackageIdentity::kMaxCount) {
+        return false;
+    }
+    if (!SupportedVersion(h.version)) {
+        error = "unsupported LREC1 version";
+        return false;
+    }
+    h.packages.resize(count);
+    for (auto& package : h.packages) {
+        if (!c.GetField(package.id, PackageIdentity::kMaxIdBytes) || !c.GetU64(package.digest)) {
+            return false;
+        }
+    }
+    return luminumbra::mods::ValidPackageIdentities(h.packages);
+}
+
+template<typename Reader>
 bool ParseHeader(Reader& c, ReplayHeader& h, std::uint64_t& header_tick_count, std::string& error) {
     error = "invalid or truncated LREC1 header";
     char magic[sizeof(kLrec1Magic)] = {0};
@@ -816,11 +697,12 @@ bool ParseHeader(Reader& c, ReplayHeader& h, std::uint64_t& header_tick_count, s
     // Refuse a version mismatch LOUDLY (the header's binding contract): a future/unknown LREC1
     // version would have a different record layout, so parsing it under today's assumptions
     // would silently mis-decode into garbage. Reject instead (Factorio breaks silently; we don't).
-    if (!SupportedVersion(h.version)) {
+    const bool packages = h.version == kLrec1PackagesVersion;
+    if (!packages && !SupportedVersion(h.version)) {
         error = "unsupported LREC1 version";
         return false;
     }
-    if ((HasBootDescriptor(h.version) || WeatherVersion(h.version)) && reserved != 0) {
+    if ((packages || HasBootDescriptor(h.version) || WeatherVersion(h.version)) && reserved != 0) {
         error = "nonzero LREC1 reserved byte";
         return false;
     }
@@ -838,6 +720,9 @@ bool ParseHeader(Reader& c, ReplayHeader& h, std::uint64_t& header_tick_count, s
         return false;
     if (!World::SurfaceRadiiSupported(h.surface_radius, h.collision_radius))
         return false;
+    if (packages && !ParsePackages(c, h, error))
+        return false;
+    error = "invalid or truncated LREC1 header";
     if (!c.GetString(h.seed_string))
         return false;
     if (!c.GetString(h.preset))

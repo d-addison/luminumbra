@@ -103,8 +103,9 @@ the corresponding fallback.
 
 Integrate **NRD first** once traced shadows supply a noisy signal. Validate
 depth, normals, motion vectors and [history resets](@ref motion-history) before
-extending denoising to reflections and GI. Add **DLSS Ray Reconstruction later**
-as an optional alternative on supported NVIDIA devices. The table gives
+extending denoising to reflections and GI. Add
+[DLSS Ray Reconstruction](@ref dlss-ray-reconstruction) later as an
+optional alternative on supported NVIDIA devices. The table gives
 integration order. Run one reconstruction path per signal. If Ray Reconstruction
 is unavailable, use NRD. If neither can resolve a signal, use its raster fallback.
 

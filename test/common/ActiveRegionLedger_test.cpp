@@ -1762,6 +1762,65 @@ TEST(ActiveRegionLedgerTest, V4RequiresOneImmutableCanonicalCreatureBinding) {
     EXPECT_EQ(restored.encode(), combined.encode());
 }
 
+TEST(ActiveRegionLedgerTest, ActivationHistorySurvivesEvictionAndFailedDeliveryPreparation) {
+    ActiveRegionLedger ledger;
+    ASSERT_TRUE(ledger.bind_creature_content(std::string(48, 'a')));
+    ledger.collect_activations(true);
+    ledger.activate_owned(kFar, WorldClock{});
+    EXPECT_TRUE(ledger.schedule(WorldClock(1)).activations.empty());
+    ledger.pin(kFar, true, WorldClock(1));
+    const std::vector<RegionKey> expected{kFar};
+    ASSERT_EQ(ledger.schedule(WorldClock(2)).activations, expected);
+    const auto before = ledger.canonical_bytes();
+    EXPECT_THROW(ledger.commit_activation(kFar, 3, [] { throw std::runtime_error("refused"); }),
+                 std::runtime_error);
+    EXPECT_EQ(ledger.canonical_bytes(), before);
+    EXPECT_EQ(ledger.next_persistent_id(), 1u);
+    ledger.commit_activation(kFar, 1, [] {});
+    EXPECT_NE(ledger.canonical_bytes(), before);
+    EXPECT_TRUE(ledger.schedule(WorldClock(3)).activations.empty());
+    ledger.pin(kFar, false, WorldClock(3));
+    constexpr auto idle = ActiveRegionLedger::kIdleEvictionTicks + 3;
+    ledger.schedule(WorldClock(idle), {}, {}, {}, [](RegionKey) { return false; });
+    ASSERT_TRUE(ledger.records().empty());
+    auto restored = Reload(ledger);
+    EXPECT_EQ(ledger.canonical_bytes(), restored.canonical_bytes());
+    ASSERT_TRUE(restored.population_decided(kFar));
+    restored.collect_activations(true);
+    restored.mark_edited(kFar, WorldClock(idle));
+    ASSERT_EQ(restored.schedule(WorldClock(idle + 1)).activations, expected);
+    EXPECT_THROW(restored.commit_activation(kFar, 2, [] {}), std::invalid_argument);
+    restored.commit_activation(kFar, 1, [] {});
+    EXPECT_TRUE(restored.schedule(WorldClock(idle + 2)).activations.empty());
+    EXPECT_EQ(restored.next_persistent_id(), 1u);
+
+    // The final byte of the last history row is a strict pending flag.
+    auto corrupt = restored.encode();
+    corrupt.at(corrupt.size() - 9) = 2;
+    Seal(corrupt);
+    ExpectRefused(corrupt, ActiveRegionLedger::kCorruptMessage);
+}
+
+TEST(ActiveRegionLedgerTest, PendingDirectThawDeliversOnceAcrossSaveWithoutReseeding) {
+    auto ledger = Distant({0, 1, 1});
+    ASSERT_TRUE(ledger.bind_creature_content(std::string(48, 'a')));
+    ledger.collect_activations(true);
+    const std::vector<RegionKey> expected{kFar};
+    ASSERT_EQ(Step(ledger, 2, 0).activations, expected);
+    ledger.commit_activation(kFar, 2, [] {});
+    ASSERT_TRUE(Step(ledger, 3, 1).activations.empty());
+    ASSERT_TRUE(Step(ledger, 4, 1).activations.empty());
+    ASSERT_EQ(ledger.records().at(kFar).state, RegionState::Frozen);
+    ledger.mark_edited(kFar, WorldClock(4));
+    ASSERT_EQ(Step(ledger, 5, 1).activations, expected);
+    auto resumed = Reload(ledger);
+    resumed.collect_activations(true);
+    ASSERT_EQ(Step(resumed, 6, 0).activations, expected);
+    EXPECT_TRUE(resumed.population_decided(kFar));
+    resumed.commit_activation(kFar, 2, [] {});
+    EXPECT_TRUE(Step(resumed, 7, 0).activations.empty());
+}
+
 TEST(ActiveRegionLedgerTest, V4CreatureLedgerCarriesFoliageCompletions) {
     const std::string identity(48, 'b');
     auto ledger = PendingResumeLedger(7, 7);

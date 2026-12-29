@@ -23,6 +23,7 @@
 // SEED OFFSET REGISTRY: wind+11, weather+12/13, aether+14, plant+15 taken; CREATURE
 // REPRODUCTION CLAIMS +16. Recorded here and at the GameSession wire site.
 
+#include "CreatureBehaviours.h"
 #include "CreatureTickAdmission.h"
 #include "DecompositionSystem.h"
 #include "DistantPolicy.h"
@@ -145,7 +146,7 @@ inline NewbornCarcassCleanupStats CleanupNewbornCarcasses(entt::registry& reg) {
         }
         // The session's on_destroy hook releases the avatar and frozen collision
         // body while the entity and all other components still exist. Render and
-        // mate indexes are rebuilt from live views; codex stores species IDs only.
+        // mate indexes are rebuilt from live views.
         reg.remove<Comp::CreaturePhysicsComponent>(entity);
         reg.destroy(entity);
         ++stats.removed;
@@ -308,6 +309,8 @@ struct CreatureBirth {
     bool female;
     std::uint16_t species_id;
     std::uint64_t identity = 0;
+    bool herd = false; // the mother has the herd behaviours
+    bool nocturnal = false;
 };
 
 inline entt::entity CreateCreatureOffspring(entt::registry& reg,
@@ -325,10 +328,12 @@ inline entt::entity CreateCreatureOffspring(entt::registry& reg,
 
     auto& cr = reg.emplace<Comp::CreatureComponent>(child);
     cr.is_predator = false;
-    cr.species_id = b.species_id; // inherit codex species from the mother
+    cr.species_id = b.species_id; // inherit the species from the mother
     cr.hunger = 0.5f;
     cr.stamina = 1.0f;
     cr.move_speed = b.genome.move_speed;
+    if (b.herd)
+        InstallCreatureBehaviours(reg, child, cr.is_predator, b.nocturnal);
 
     reg.emplace<Comp::MortalComponent>(child).lifespan_ticks = tuning.lifespan_ticks;
     // Reuse the ambient carcass/scavenger/decomposition flow for every newborn.
@@ -552,7 +557,10 @@ RunMatingResolveOnTick(entt::registry& reg,
         b.y = (tf.position.y + mtf.position.y) * 0.5f;
         b.z = (tf.position.z + mtf.position.z) * 0.5f + tuning.spawn_radius;
         b.generation = (gn.generation > mgn.generation ? gn.generation : mgn.generation) + 1u;
-        b.species_id = cr.species_id; // offspring inherit the mother's codex species identity
+        b.species_id = cr.species_id; // offspring inherit the mother's species identity
+        b.herd = reg.all_of<Comp::AlarmComponent>(e);
+        if (const auto* clock = reg.try_get<Comp::CircadianComponent>(e))
+            b.nocturnal = clock->nocturnal != 0;
         if (policy) {
             const auto key = ::Luminumbra::world::ActiveRegionLedger::region_at({b.x, b.y, b.z});
             if (!policy->TryAdd(durable_counts, b.species_id, key.x, key.z)) {

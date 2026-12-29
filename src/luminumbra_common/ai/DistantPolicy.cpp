@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -213,6 +214,12 @@ Json DistantPolicy::Document() const {
                    {{"max_creatures", m_limits.max_creatures},
                     {"max_per_species", m_limits.max_per_species},
                     {"max_per_region", m_limits.max_per_region}}}};
+    if (m_founders) {
+        auto& founders = document["population"]["founders"];
+        founders = Json::array();
+        for (const auto species : *m_founders)
+            founders.push_back(m_entries.at(species).name);
+    }
     // Preserve the canonical bytes of policies without plant overrides.
     for (const auto& [id, entry] : m_plants) {
         (void)id;
@@ -227,7 +234,9 @@ std::string DistantPolicy::CanonicalBytes() const {
     return Document().dump();
 }
 
-DistantPolicy DistantPolicy::Resolve(const Json* document, const Snapshot& inventory) {
+DistantPolicy DistantPolicy::Resolve(const Json* document,
+                                     const Snapshot& inventory,
+                                     const std::string& species_root) {
     DistantPolicy candidate;
     const auto species = SpeciesIndex(inventory);
     if (!document)
@@ -260,17 +269,31 @@ DistantPolicy DistantPolicy::Resolve(const Json* document, const Snapshot& inven
             }
         }
         const auto& limits = document->at("population");
-        Keys(limits, {"max_creatures", "max_per_species", "max_per_region"});
+        Keys(limits, {"max_creatures", "max_per_species", "max_per_region", "founders"});
         const auto total = Integer(limits.at("max_creatures"), kMaxCreatures, 1);
         candidate.m_limits = {total,
                               Integer(limits.at("max_per_species"), total, 1),
                               Integer(limits.at("max_per_region"), total, 1)};
+        if (limits.contains("founders")) {
+            const auto& names = limits.at("founders");
+            Require(names.is_array() && names.size() <= kMaxFounders,
+                    "Invalid regional founder list");
+            auto& founders = candidate.m_founders.emplace();
+            DistantPopulation empty_region;
+            for (const auto& name : names) {
+                const auto found = species.find(name.get<std::string>());
+                Require(found != species.end() &&
+                            candidate.TryAdd(empty_region, found->second, 0, 0),
+                        "Unknown, excluded or over-limit regional founder");
+                founders.push_back(found->second);
+            }
+        }
         candidate.m_authored = true;
     }
     Json manifest = Json::array();
     for (const auto& row : inventory.manifest)
-        if (!row.empty() && (row.front() == "common/creatures/species" ||
-                             row.front().starts_with("common/creatures/species/")))
+        if (!row.empty() && !species_root.empty() &&
+            (row.front() == species_root || row.front().starts_with(species_root + "/")))
             manifest.push_back(row);
     auto canonical = candidate.Document();
     const auto population = canonical.at("population").dump();
@@ -297,16 +320,27 @@ bool DistantPolicy::Parse(std::string_view bytes,
 }
 
 Luminumbra::world::TerrainPresetLoadResult
-DistantPolicy::LoadSessionPreset(const Json& source,
-                                 const fs::path& data_root,
+DistantPolicy::LoadSessionPreset(const nlohmann::json& source,
+                                 const std::filesystem::path& data_root,
                                  bool active_regions,
                                  std::shared_ptr<const DistantPolicy>& policy,
                                  const std::stop_token& stop) {
+    return LoadSessionPreset(source, data_root, active_regions, policy, stop, {});
+}
+
+Luminumbra::world::TerrainPresetLoadResult
+DistantPolicy::LoadSessionPreset(const nlohmann::json& source,
+                                 const std::filesystem::path& data_root,
+                                 bool active_regions,
+                                 std::shared_ptr<const DistantPolicy>& policy,
+                                 const std::stop_token& stop,
+                                 const Luminumbra::world::WorldgenContentRoots& roots) {
     using namespace Luminumbra;
     if (!active_regions) {
         policy.reset();
         return world::LoadTerrainPresetFromJson(source,
                                                 data_root,
+                                                roots,
                                                 "<memory>",
                                                 World::ReadWorldgenSymlinkStatus,
                                                 World::ReadWorldgenFile,
@@ -314,7 +348,12 @@ DistantPolicy::LoadSessionPreset(const Json& source,
     }
 
     const auto common = data_root / "common";
-    const auto species_dir = common / "creatures/species";
+    // The loader reports normalized folders; a trailing separator names the same one.
+    auto species_folder = Filesystem::LexicallyNormalPath(Filesystem::PathFromUtf8(roots.species));
+    if (!species_folder.empty() && !species_folder.has_filename())
+        species_folder = species_folder.parent_path();
+    const auto species_root = Filesystem::GenericUtf8PathString(species_folder);
+    const auto species_dir = data_root / species_folder;
     const auto& inputs = Filesystem::capture_content_paths();
     std::size_t remaining = kMaxInventoryBytes;
     std::size_t count = 0;
@@ -329,7 +368,7 @@ DistantPolicy::LoadSessionPreset(const Json& source,
         return true;
     };
     auto preset = world::LoadTerrainPresetFromJson(
-        source, data_root, "<memory>", World::ReadWorldgenSymlinkStatus, read, stop);
+        source, data_root, roots, "<memory>", World::ReadWorldgenSymlinkStatus, read, stop);
     if (!preset.ok)
         return preset;
     try {
@@ -344,11 +383,11 @@ DistantPolicy::LoadSessionPreset(const Json& source,
             std::string bytes;
             Require(inputs.read_file(path, bytes, kMaxDocumentBytes), "Unreadable distant policy");
             const auto document = StrictDocument(bytes);
-            *candidate = Resolve(&document, inventory);
+            *candidate = Resolve(&document, inventory, species_root);
             preset.preset_content_hash += kTag;
             preset.preset_content_hash += candidate->Identity();
         } else {
-            *candidate = Resolve(nullptr, inventory);
+            *candidate = Resolve(nullptr, inventory, species_root);
         }
         policy = std::move(candidate);
     } catch (const std::exception& failure) {
@@ -376,4 +415,19 @@ const char* ContentMismatch(std::string_view local, std::string_view peer) {
     }
     return "preset content hash mismatch";
 }
+std::map<std::string, std::uint16_t>
+DistantPolicy::SpeciesIndex(const Luminumbra::World::WorldgenDependencySnapshot& inventory) {
+    const auto rows = World::CapturedSpeciesRows(inventory);
+    if (!rows || rows->size() > kMaxSpecies)
+        throw std::invalid_argument("Missing or oversized species inventory");
+    std::map<std::string, std::uint16_t> index;
+    std::set<std::uint16_t> ids;
+    for (const auto& species : *rows) {
+        if (!ids.insert(species.species_id).second ||
+            !index.emplace(species.name, species.species_id).second)
+            throw std::invalid_argument("Duplicate creature species or colliding species ID");
+    }
+    return index;
+}
+
 } // namespace luminumbra::ai

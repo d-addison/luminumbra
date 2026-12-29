@@ -285,6 +285,13 @@ public:
                           const Client::App::WorldContentKit* kit = nullptr,
                           const World::EcotopeResult* ecotopes = nullptr,
                           const std::filesystem::path& bindings_path = {});
+    const GroundCover* cover() const {
+        return m_cover.get();
+    }
+    // Every candidate of a column on the rendered ground, with its version, once the
+    // column's build finished. Null before that and on the CPU fallback.
+    const std::vector<glm::vec4>* finished_ground_samples(const FoliageScatterInput& chunk,
+                                                          FoliageGroundVersion& version) const;
     std::size_t archetype_count() const {
         return m_cover ? m_cover->cards.size() : 0;
     }
@@ -414,7 +421,7 @@ public:
                            const glm::vec3& camera_pos,
                            Preparation preparation = Preparation::Deferred);
 
-    // Draws the live foliage instances into the lit HDR target (ctx.lit_scene).
+    // Draws the live foliage instances into the lit HDR target (ctx.fullscreen.scene.target).
     // Reads scene depth for occlusion. No-op (returns 0) when no instances or
     // disabled. -T17: reads frame state from the RenderContext seam
     // (sun/ambient/moon/cloud/time/lit_scene) instead of RenderPipeline; RETURNS

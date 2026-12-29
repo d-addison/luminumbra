@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <string>
+#include <utility>
 
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/net/NetSocketsTransport.h"
@@ -14,6 +16,20 @@ const std::shared_ptr<spdlog::logger>& Log::GetCoreLogger() {
 
 namespace {
 using namespace Luminumbra::Net;
+
+TEST(NetSocketsConnectionTest, ListensOnTheRequestedAddress) {
+    auto& sockets = *SteamNetworkingSockets();
+    for (const auto& [host, bound] : {std::pair<std::string, std::string>{"127.0.0.1", "127.0.0.1"},
+                                      {"192.168.1.20", "192.168.1.20"},
+                                      {"0.0.0.0", ""}}) {
+        SCOPED_TRACE(host);
+        sockets = FakeNetworkingSockets{};
+        NetSocketsBackend backend{nullptr, nullptr, nullptr, true};
+        NetSocketsTransport connection(backend, "bind");
+        ASSERT_TRUE(connection.Listen(1, host));
+        EXPECT_EQ(sockets.listen_address, bound);
+    }
+}
 
 TEST(NetSocketsConnectionTest, FailedAttemptsDisconnectAndReleaseImmediately) {
     for (const bool is_host : {false, true}) {

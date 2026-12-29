@@ -79,6 +79,10 @@ public:
     const KitResidency& Residency() const {
         return residency;
     }
+    // One placeable LOD in part space, tagged with its level. Throws when the kit was
+    // refused, or when the compiled generation does not match the pinned GLB.
+    [[nodiscard]] std::shared_ptr<const Rendering::StaticDrawSnapshot>
+    LoadLod(const std::string& key, const std::string& part, std::size_t level) const;
     void Select(const std::string& key,
                 const std::string& part,
                 std::size_t level = 0,

@@ -181,6 +181,13 @@ bool install_debug_output() {
 #endif
 }
 
+void uninstall_debug_output() {
+#ifdef GL_VERSION_4_3
+    if (InstalledState().exchange(false, std::memory_order_acq_rel))
+        glDebugMessageCallback(nullptr, nullptr);
+#endif
+}
+
 bool debug_output_installed() {
     return InstalledState().load(std::memory_order_acquire);
 }

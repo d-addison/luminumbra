@@ -490,8 +490,8 @@ float starRandom(uint seed) {
     return float(seed >> 8u) * (1.0 / 16777216.0);
 }
 
-// Keep the twilight sky through -18 degrees. As the sun sinks to -20,
-// spread the moonlit column and compensate stars seen through it.
+// Zero through twilight to -18 degrees and one from -20: compensates deep-night
+// stars seen through the moonlit column.
 float deepNightWeight() {
     return smoothstep(0.31, 0.333, -u_sunCosZenith);
 }
@@ -515,7 +515,7 @@ vec3 renderStars(vec3 viewDir, float nightIntensity) {
     // Recover contrast lost against diffuse moonlight in the half-resolution
     // dome. Taper the boost to zero at half radiance so already bright cores
     // stay below the speck budget. Keep the same radial support and zenith.
-    float column = 1.0 - smoothstep(0.10, 0.45, viewDir.y);
+    float column = 1.0 - smoothstep(0.10, 0.65, viewDir.y);
     float faint = max(0.0, 1.0 - 2.0 * totalStars);
     float contrast = 1.0 + 2.0 * faint * faint * u_moonSkyLight * deepNightWeight() * column;
     return starColor * totalStars * contrast;
@@ -666,18 +666,14 @@ vec3 nightSkyFloor(vec3 viewDir) {
     const vec3 nightHorizon = vec3(0.010, 0.020, 0.050);
     const vec3 nightZenith = vec3(0.004, 0.009, 0.028);
     vec3 base = mix(nightHorizon, nightZenith, smoothstep(-0.35, 0.6, viewDir.y));
-    // Diffuse moonlight through the lower atmosphere. Extinction at grazing
-    // angles leaves the horizon floor intact, then the scattering column thins
-    // toward the zenith. Keep this azimuth-independent so a low moon cannot
-    // light up one side of the horizon. Twilight replaces it as the sun rises.
-    float twilightColumn = smoothstep(0.012, 0.065, viewDir.y)
-                         * (1.0 - smoothstep(0.12, 0.45, viewDir.y));
-    // A wider rise meeting the falloff directly removes the flat shelf. Keep
-    // the mean radiance over the low grove view and the last sky row stable.
-    float nightColumn = smoothstep(0.005, 0.085, viewDir.y)
-                      * (1.0 - smoothstep(0.085, 0.45, viewDir.y));
-    float scattering = mix(twilightColumn, nightColumn, deepNightWeight());
-    vec3 moonlight = vec3(0.048, 0.0624, 0.1104) * u_moonSkyLight;
+    // Moonlight scattered by the lower atmosphere. The column is deepest at the
+    // horizon and thins evenly toward the zenith: a column that starts above the
+    // horizon leaves a dark band under a pale one (issue #2640). Keep it
+    // azimuth-independent so a low moon cannot light up one side of the horizon.
+    // The scattered hue deepens with height. Twilight replaces it as the sun rises.
+    float scattering = 1.0 - smoothstep(0.0, 0.72, viewDir.y);
+    vec3 moonlight = mix(vec3(0.0406, 0.0530, 0.0941), vec3(0.0307, 0.0475, 0.0990),
+                         smoothstep(0.0, 0.6, viewDir.y)) * u_moonSkyLight;
     return base * u_nightSkyGain + moonlight * scattering * (1.0 - u_skyTwilight);
 }
 

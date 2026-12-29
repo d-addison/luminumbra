@@ -172,6 +172,18 @@ FromSupportFrame(const SweepCandidate& candidate, const Frame& frame, const Vec3
     return frame.origin + RotateYaw(RotationOf(frame.yaw), local);
 }
 
+[[nodiscard]] bool MovingSolid(const SweepCandidate& candidate) {
+    return candidate.kind == CandidateKind::Box &&
+           (candidate.delta_mm != std::array<std::int32_t, 3>{} || candidate.delta_yaw != 0);
+}
+
+// How far a solid carries a point of its surface from `from` to the tick's end.
+[[nodiscard]] Vec3i
+SurfaceTravel(const SweepCandidate& solid, const Vec3i& point, std::uint32_t from) {
+    const Vec3i local = ToSupportFrame(solid, FrameAt(solid, from), point);
+    return FromSupportFrame(solid, FrameAt(solid, kToiOne), local) - point;
+}
+
 bool LayerContact(const SweepTarget& target) {
     return target.kind == CandidateKind::Triangle &&
            target.geometry.kind == GeometryKind::TerrainFace &&
@@ -182,6 +194,7 @@ struct StepAttempt {
     bool accepted = false;
     Vec3i landing;
     Vec3i consumed; // horizontal displacement used by the across cast
+    SweepTarget target;
 };
 
 // Up, across and down casts at the world pose of `window`, then a probe just
@@ -268,6 +281,46 @@ struct StepAttempt {
     out.accepted = true;
     out.landing = landing;
     out.consumed = across;
+    out.target = land.target;
+    return SweepFault::None;
+}
+
+// Whether a walkable contact is an edge: the surface just past it along the
+// motion is walkable and its normal is more than one degree from the
+// contact's. Spends one probe.
+[[nodiscard]] SweepFault LowEdge(std::span<const SweepCandidate> view,
+                                 const SweepHit& hit,
+                                 const Vec3i& flat,
+                                 std::uint32_t window,
+                                 WorkBudget& budget,
+                                 bool& edge) {
+    edge = false;
+    const std::int64_t length = Length(flat);
+    if (length == 0) {
+        return SweepFault::None;
+    }
+    const std::int64_t reach = kStepProbeLeadMm + kPerchToleranceMm;
+    ProbeHit past;
+    if (const auto fault = ProbeDown(view,
+                                     hit.point_mm[0] + RoundDiv(flat.x * kStepProbeLeadMm, length),
+                                     hit.point_mm[2] + RoundDiv(flat.z * kStepProbeLeadMm, length),
+                                     hit.point_mm[1] + reach,
+                                     hit.point_mm[1] - reach,
+                                     window,
+                                     budget,
+                                     past);
+        fault != SweepFault::None) {
+        return fault;
+    }
+    if (past.hit && WalkableContact(past.target, past.normal)) {
+        // The sine tells small angles apart, which the cosine of two rounded
+        // unit normals (length 32767) does not.
+        constexpr std::int64_t kSameFace = 18'738'234; // 32767^2 * sin(1 degree)
+        const Vec3i a = FromNormal(hit.normal);
+        const Vec3i b = FromNormal(past.normal);
+        const Vec3i cross{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+        edge = Dot(cross, cross) > kSameFace * kSameFace;
+    }
     return SweepFault::None;
 }
 
@@ -400,6 +453,8 @@ SweepFault IntegrateAndConstrain(BodyState& state,
     }
 
     const Vec3i start = pos;
+    // A solid that moves can reach a body that does not, so one pass is due.
+    bool pass_due = std::any_of(view.begin(), view.end(), MovingSolid);
     std::int64_t yaw = state.yaw;
     std::int64_t yaw_left = static_cast<std::int64_t>(request.delta_yaw) + carry_yaw;
     std::uint32_t window = 0;
@@ -409,7 +464,8 @@ SweepFault IntegrateAndConstrain(BodyState& state,
     const Vec3i wanted = velocity;
     SweepFault fault = SweepFault::None;
 
-    while (remaining != Vec3i{} || yaw_left != 0) {
+    while (pass_due || remaining != Vec3i{} || yaw_left != 0) {
+        pass_due = false;
         if (!WorkBudget::take(budget.passes, kSweepPassBudget)) {
             fault = SweepFault::PassBudget;
             break;
@@ -466,10 +522,35 @@ SweepFault IntegrateAndConstrain(BodyState& state,
         yaw_left = 0;
         window += static_cast<std::uint32_t>(AtFraction(kToiOne - window, hit->toi));
 
+        const Vec3i n = FromNormal(hit->normal);
+        const auto* solid = FindCandidate(view, hit->target);
+        const Vec3i surface = solid != nullptr && MovingSolid(*solid)
+                                  ? SurfaceTravel(*solid, FromArray(hit->point_mm), window)
+                                  : Vec3i{};
+        const bool advancing = Dot(surface, n) > 0;
         const bool walkable = WalkableContact(hit->target, hit->normal);
         const Vec3i flat{remaining.x, 0, remaining.z};
-        if (!walkable && was_grounded && flat != Vec3i{} && !result.stepped &&
+        bool step_due = was_grounded && flat != Vec3i{} && !result.stepped &&
+                        hit->target.kind != CandidateKind::BodyShape;
+        // A slope is followed. A low edge under the rounded capsule also has a
+        // walkable normal, but the ground past it does not lean that way: it is
+        // a step like any higher one.
+        if (walkable && was_grounded && !result.stepped &&
             hit->target.kind != CandidateKind::BodyShape) {
+            const Vec3i heading = flat != Vec3i{} ? flat : Vec3i{velocity.x, 0, velocity.z};
+            bool edge = false;
+            if (const auto f = LowEdge(view, *hit, heading, window, budget, edge);
+                f != SweepFault::None) {
+                fault = f;
+                break;
+            }
+            // The tick ends at the edge: the next one takes the step.
+            if (edge && flat == Vec3i{} && remaining == Vec3i{} && !advancing) {
+                break;
+            }
+            step_due = step_due && edge;
+        }
+        if (step_due) {
             StepAttempt attempt;
             auto step_profile = profile;
             if (LayerContact(hit->target) && profile.step_up_mm == kStepUpMm)
@@ -480,7 +561,9 @@ SweepFault IntegrateAndConstrain(BodyState& state,
                 fault = f;
                 break;
             }
-            if (attempt.accepted) {
+            // The step's casts hold solids still. Past an advancing one only a
+            // step onto it is real.
+            if (attempt.accepted && (!advancing || attempt.target == hit->target)) {
                 result.stepped = true;
                 pos = attempt.landing;
                 remaining = remaining - attempt.consumed;
@@ -488,13 +571,25 @@ SweepFault IntegrateAndConstrain(BodyState& state,
                 continue;
             }
         }
-        const Vec3i n = FromNormal(hit->normal);
         if (!walkable && n.y > 0) {
             remaining = ClipSteep(remaining, n);
             velocity = ClipSteep(velocity, n);
         } else {
             remaining = ClipInto(remaining, n);
             velocity = ClipInto(velocity, n);
+        }
+        // An advancing solid takes the body along its normal for the rest of
+        // the tick. A surface met earlier wins, so a body is never pushed
+        // through a wall. The push moves the body and leaves its velocity.
+        if (advancing) {
+            const Vec3i pushed = ClipInto(remaining - surface, n) + surface;
+            bool free = true;
+            for (std::size_t i = 0; i < clips; ++i) {
+                free = free && (touched[i] == hit->target || Dot(pushed, normals[i]) >= 0);
+            }
+            if (free) {
+                remaining = pushed;
+            }
         }
         for (std::size_t i = 0; i < clips; ++i) {
             if (Dot(remaining, normals[i]) < 0 || Dot(velocity, normals[i]) < 0) {

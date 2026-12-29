@@ -23,6 +23,20 @@ inline int ClampSettleFrames(int requested, int default_frames) {
     return std::clamp(requested, default_frames, std::max(default_frames, kMaxSettleFrames));
 }
 
+// The live clock rewrites the time of day every frame. The capture applies its own
+// value while it drifts, for the moon camera, and for any explicit start time, also
+// with a zero step. Otherwise a timelapse shows the live clock.
+inline bool PinsTimeOfDay(int frames, float day_step, bool moon, bool explicit_start) {
+    return frames > 0 && (day_step > 0.0f || moon || explicit_start);
+}
+
+// Settled snow pinned for a capture. Absent means the live accumulation decides.
+inline std::optional<float> SettledSnow(bool requested, int percent) {
+    if (!requested)
+        return std::nullopt;
+    return static_cast<float>(std::clamp(percent, 0, 100)) * 0.01f;
+}
+
 // Empty, malformed or non-finite input keeps the default (nullopt).
 inline std::optional<float> ParsePanDegrees(const std::string& text) {
     float parsed = 0.0f;

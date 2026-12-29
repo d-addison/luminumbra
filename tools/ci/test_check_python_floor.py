@@ -2,6 +2,7 @@
 """Tests for the Python floor check (#1968)."""
 
 import contextlib
+import functools
 import importlib.util
 import io
 from pathlib import Path
@@ -46,6 +47,12 @@ class LauncherTests(unittest.TestCase):
 
 def scan(source, floor=FLOOR):
     return MODULE.scan_source(textwrap.dedent(source), floor, "case.py")
+
+
+@functools.cache
+def scan_tree():
+    """Scan the repository once: it parses about 700 files, and two tests read the result."""
+    return MODULE.scan(ROOT)
 
 
 class FloorSourceTests(unittest.TestCase):
@@ -429,7 +436,7 @@ class GuardFormTests(unittest.TestCase):
 
 class TreeTests(unittest.TestCase):
     def test_the_current_tree_is_clean(self):
-        findings, scanned = MODULE.scan(ROOT)
+        findings, scanned = scan_tree()
         self.assertEqual(findings, [])
         self.assertGreater(scanned, 100)
 
@@ -627,7 +634,8 @@ class PythonFloorTests(unittest.TestCase):
 
     def test_repository_and_floor_source_of_truth(self):
         self.assertEqual(floor.python_floor(), (3, 10))
-        self.assertEqual(floor.scan(floor.ROOT)[0], [])
+        self.assertEqual(floor.ROOT, ROOT)
+        self.assertEqual(scan_tree()[0], [])
         result = subprocess.run([sys.executable, "-I", "-B", str(Path(floor.__file__)), "--print-floor"],
                                 capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "3.10"))

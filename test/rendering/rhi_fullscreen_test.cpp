@@ -9,6 +9,7 @@
 #include "rendering/passes/GodRaysPass.h"
 #include "rendering/rhi/GraphicsDevice.h"
 #include "rendering/rhi/gl/Compute.h"
+#include "rhi_program_probe.h"
 
 #include <gtest/gtest.h>
 
@@ -26,7 +27,7 @@ Pixels capture(GLuint target, const char* label) {
     Pixels result{};
     ComputeTest::ReadTexture(target, 0, GL_RGBA, GL_UNSIGNED_BYTE, result.data(), sizeof(result));
     // Persist the entire small readback in the test XML for parent/candidate comparisons.
-    constexpr char digits[] = "0123456789abcdef";
+    constexpr auto digits = std::to_array("0123456789abcdef");
     std::string hex;
     for (auto byte : result) {
         hex.push_back(digits[byte >> 4]);
@@ -40,8 +41,8 @@ void expect_exit_state(bool depth, bool blend, GLenum src, GLenum dst) {
     EXPECT_EQ(glIsEnabled(GL_DEPTH_TEST) == GL_TRUE, depth);
     EXPECT_EQ(glIsEnabled(GL_BLEND) == GL_TRUE, blend);
     GLint value = 0;
-    constexpr GLenum cleared_bindings[] = {
-        GL_DRAW_FRAMEBUFFER_BINDING, GL_READ_FRAMEBUFFER_BINDING, GL_VERTEX_ARRAY_BINDING};
+    constexpr auto cleared_bindings = std::to_array<GLenum>(
+        {GL_DRAW_FRAMEBUFFER_BINDING, GL_READ_FRAMEBUFFER_BINDING, GL_VERTEX_ARRAY_BINDING});
     for (GLenum name : cleared_bindings) {
         glGetIntegerv(name, &value);
         EXPECT_EQ(value, 0);
@@ -84,7 +85,8 @@ TEST(RhiFullscreen, RejectsInvalidBindingsBeforeMutatingState) {
     const auto texture = Resources::import_texture(registry, "source", image);
     GLuint target = 0;
     glCreateFramebuffers(1, &target);
-    Rhi::SampledTexture inputs[] = {{"u_scene", texture}, {"u_sceneDepth", texture}};
+    auto inputs =
+        std::to_array<Rhi::SampledTexture>({{"u_scene", texture}, {"u_sceneDepth", texture}});
     Rhi::Draw draw{rays.shader()->handle(),
                    registry,
                    Resources::import_target(registry, "target", target),
@@ -100,7 +102,11 @@ TEST(RhiFullscreen, RejectsInvalidBindingsBeforeMutatingState) {
     // Even a live name with the right layout cannot authorize another device.
     Rhi::ResourceTable foreign_programs;
     const auto saved = draw.program;
-    draw.program = foreign_programs.insert<Rhi::ResourceKind::Program>(rays.shader()->Id());
+    const auto name = RenderProbe::Program(saved);
+    ASSERT_NE(name, 0u);
+    draw.program = foreign_programs.insert<Rhi::ResourceKind::Program>(name);
+    ASSERT_TRUE(draw.program);
+    EXPECT_EQ(RenderProbe::Program(draw.program), 0u);
     EXPECT_FALSE(encoder.draw_fullscreen(draw));
     draw.program = {};
     EXPECT_FALSE(encoder.draw_fullscreen(draw));
@@ -109,6 +115,7 @@ TEST(RhiFullscreen, RejectsInvalidBindingsBeforeMutatingState) {
     ASSERT_TRUE(rays.shader()->Reload());
     ASSERT_TRUE(rays.shader()->Reload());
     EXPECT_NE(draw.program, rays.shader()->handle());
+    EXPECT_EQ(RenderProbe::Program(saved), 0u);
     EXPECT_FALSE(encoder.draw_fullscreen(draw));
     draw.program = rays.shader()->handle();
     inputs[1].name = "u_scene";
@@ -120,11 +127,11 @@ TEST(RhiFullscreen, RejectsInvalidBindingsBeforeMutatingState) {
     draw.textures = draw.textures.first(1);
     EXPECT_FALSE(encoder.draw_fullscreen(draw));
     // Correct bindings for another program must not validate against this shader.
-    const Rhi::SampledTexture other[] = {
-        {"gDepth", texture},
-        {"u_skyViewLut", texture},
-        {"u_transmittanceLut", texture},
-        {"u_froxelIntegrated", {}, Rhi::ViewDimension::Volume3D, true}};
+    const auto other = std::to_array<Rhi::SampledTexture>(
+        {{"gDepth", texture},
+         {"u_skyViewLut", texture},
+         {"u_transmittanceLut", texture},
+         {"u_froxelIntegrated", {}, Rhi::ViewDimension::Volume3D, true}});
     draw.textures = other;
     EXPECT_FALSE(encoder.draw_fullscreen(draw));
     draw.textures = inputs;
@@ -162,13 +169,14 @@ TEST(RhiFullscreen, ActivePassesPreservePixelsStateAndBorrowedResources) {
     luminumbra_shieldrt::HiddenGlContext gl("fullscreen");
     ASSERT_TRUE(gl.ready()) << gl.error();
     RecordProperty("renderer", luminumbra_shieldrt::GlString(GL_RENDERER));
-    constexpr float vertices[] = {-1, -1, 0, 0, 0, 1, -1, 0, 1, 0, -1, 1, 0, 0, 1, 1, 1, 0, 1, 1};
+    constexpr auto vertices =
+        std::to_array<float>({-1, -1, 0, 0, 0, 1, -1, 0, 1, 0, -1, 1, 0, 0, 1, 1, 1, 0, 1, 1});
     GLuint quad = 0, buffer = 0, fbo = 0;
     glGenVertexArrays(1, &quad);
     glBindVertexArray(quad);
     glGenBuffers(1, &buffer);
     glBindBuffer(GL_ARRAY_BUFFER, buffer);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices.data(), GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), nullptr);
     glEnableVertexAttribArray(1);
@@ -217,8 +225,8 @@ TEST(RhiFullscreen, ActivePassesPreservePixelsStateAndBorrowedResources) {
     aerial.init_shader(LUMINUMBRA_SOURCE_ROOT);
     ASSERT_TRUE(rays.shader() && rays.shader()->IsValid());
     ASSERT_TRUE(aerial.shader() && aerial.shader()->IsValid());
-    const auto rays_program = rays.shader()->Id();
-    const auto aerial_program = aerial.shader()->Id();
+    const auto rays_program = RenderProbe::Program(rays.shader()->handle());
+    const auto aerial_program = RenderProbe::Program(aerial.shader()->handle());
     rays.execute(ctx);
     aerial.execute(ctx);
     EXPECT_EQ(capture(target, "disabled"), Pixels{});
@@ -312,8 +320,9 @@ TEST(RhiFullscreen, ActivePassesPreservePixelsStateAndBorrowedResources) {
     EXPECT_FALSE(glIsProgram(rays_program));
     EXPECT_FALSE(glIsProgram(aerial_program));
     registry.reset();
-    for (auto texture : textures)
+    for (auto texture : textures) {
         EXPECT_TRUE(glIsTexture(texture));
+    }
     EXPECT_TRUE(glIsFramebuffer(fbo));
     EXPECT_TRUE(glIsVertexArray(quad));
     glDeleteFramebuffers(1, &fbo);

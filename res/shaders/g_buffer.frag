@@ -1,4 +1,5 @@
 #version 450 core
+#include "leaf_light.glsl"
 #include "lod_fade.glsl"
 #include "prop_variation.glsl"
 #include "specular_aa.glsl"
@@ -108,6 +109,8 @@ layout(binding = 6) uniform sampler2DArray u_staticSurface;
 uniform int u_staticSurfaceLayer = -1;
 // LMS4 material, alpha test, base texture and emission mask respectively.
 uniform int u_kitFlags = 0;
+// Kit tree page: transmitted tint and share. Zero for every other draw.
+uniform vec4 u_leafLight = vec4(1.0, 1.0, 1.0, 0.0);
 uniform vec4 u_kitBaseFactor;
 uniform vec4 u_kitEmission; // linear RGB and independent HDR intensity
 uniform float u_kitCutoff;
@@ -122,6 +125,8 @@ uniform int u_skinnedNormalLayer = -1;
 // renders exactly as authored; only multiplies the skinned albedo sample below, so no
 // other (terrain/static) path is affected.
 uniform vec3 u_albedo_tint = vec3(1.0);
+// Fur or feathers on a creature: world direction they lie along, and strength.
+uniform vec4 u_coat = vec4(0.0);
 uniform int u_alphaTest = 0; // 0 opaque, 1 texture-luma cutout, 2 procedural leaf silhouette, 3 authored alpha cutoff.
 
 // macro ROCK-on-steep-faces overlay is a TERRAIN-only macro-variation
@@ -227,6 +232,7 @@ in VS_OUT {
     flat vec3 PropVariation;
     flat vec3 PropStory;
     flat vec4 PropMarks;
+    flat vec2 PropFire;
     vec3 Tint;         // per-instance albedo tint (1,1,1 = no-op)
     vec3 PrevWorldPos; //  TAAU: world pos with PREVIOUS-frame wind sway (== WorldPos for static)
     vec3 FarRelativeWorldPos; // ladder-only, unbiased and never view-rotated
@@ -778,6 +784,7 @@ void main()
     // Only authored tangent-space normal maps widen roughness for specular AA.
     bool normalMapped = false;
     float normalLength = 1.0;
+    float leafShare = 0.0;
     if (proceduralLeaf || u_leafSurface == 1) {
         // The same leaf reflectance at every mesh LOD avoids a bright green
         // distance band. Keep ground textures and their normal maps off leaves.
@@ -813,6 +820,7 @@ void main()
             if (u_kitEmission.a > 0.0) gAuthoredSurface = vec4(emission, 1.0);
         } else if (u_alphaTest == 3 && baseColor.a < 0.5) discard;
         albedo = baseColor.rgb * u_albedo_tint;
+        leafShare = u_leafLight.a * fs_in.FarRelativeWorldPos.x * baseColor.a;
         if (u_staticSurfaceLayer >= 0) {
 #ifdef LUMIN_DIAG_SURFACE
             diagnosticRecordMip(diagnosticUvMips.z);
@@ -943,6 +951,7 @@ void main()
     vec2 encoded_normal = encode_octahedral(viewN);
     float material_id_normalized = float(fs_in.MaterialID) / 255.0;
     gNormalMaterial = vec4(encoded_normal * 0.5 + 0.5, 0.0, material_id_normalized);
+    writeLeafLight(u_leafLight.rgb, leafShare, gNormalMaterial, gAuthoredSurface);
 
     // A cutout leaf is one flat card about 4 cm wide. Neither its normal map nor the
     // derivatives inside its triangle see the other leaves sharing a distant pixel, so
@@ -966,8 +975,29 @@ void main()
     float propSide = u_staticDoubleSided == 1 && !gl_FrontFacing ? -1.0 : 1.0;
     propDeposits(fs_in.WorldPos, propSide * normalize(fs_in.WorldNormal).y, ao, metallic,
                  fs_in.PropStory, fs_in.PropMarks, albedo, roughness);
+    vec3 ember = propFire(fs_in.WorldPos, fs_in.PropFire, albedo, roughness, metallic);
+    if (ember.r > 0.0) gAuthoredSurface = vec4(gAuthoredSurface.rgb + ember, max(gAuthoredSurface.a, 1.0));
     if (lodMasked()) discard;
-    gAlbedoRoughness = vec4(albedo * fs_in.Tint, roughness);
+    albedo *= fs_in.Tint;
+    // Leaf cards keep their own colour; trunks, rocks and walls take on the soil.
+    if (u_alphaTest == 0 &&
+        propContact(fs_in.WorldPos, propSide * normalize(fs_in.WorldNormal).y, albedo, roughness,
+                    metallic, worldN) > 0.0)
+        gNormalMaterial.xy = encode_octahedral(normalize(u_normalViewMatrix * worldN)) * 0.5 + 0.5;
+    if (u_coat.w > 0.0) {
+        // Kit finish 9: octahedral axis across the hairs plus strength. Subsurface
+        // and this kind use even tags, so all eight strength bits stay exact.
+        vec3 coatNormal = normalize(worldN);
+        vec3 lie = u_coat.xyz - coatNormal * dot(coatNormal, u_coat.xyz);
+        float strength = u_coat.w * smoothstep(0.05, 0.35, length(lie));
+        uint bits = uint(round(clamp(strength, 0.0, 1.0) * 255.0));
+        if (bits > 0u) {
+            vec3 across = normalize(cross(coatNormal, lie));
+            gNormalMaterial.ba = encode_octahedral(normalize(u_normalViewMatrix * across)) * 0.5 + 0.5;
+            gAuthoredSurface.a = float(2560u + 2u * bits);
+        }
+    }
+    gAlbedoRoughness = vec4(albedo, roughness);
     if (fs_in.MaterialID != 200u) {
         vec4 weights = fs_in.GroundWeights + vec4(fs_in.DeepslateWeight, 0.0, 0.0, 0.0);
         float side = (proceduralLeaf || u_staticDoubleSided == 1) && !gl_FrontFacing ? -1.0 : 1.0;

@@ -98,7 +98,7 @@ nlohmann::json MeasurePerfLevers(Render render) {
         for (std::size_t arm = 0; arm <= ids.size(); ++arm) {
             const std::string off =
                 arm == 0 ? "" : std::string(ids[(round + arm - 1) % ids.size()]);
-            const auto switches = PerfLeverSwitches::Parse(off);
+            const auto switches = PerfLeverSwitches::ForTimingArm(off);
             if (!switches.Error().empty())
                 throw std::logic_error(switches.Error());
             auto frames = nlohmann::json::array();

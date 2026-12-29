@@ -31,7 +31,7 @@ Automated temporal evidence: **no separate motion claim**.
 Implementation dependencies:
 
 - S1: Immutable scenario packets, capture validation and explicit approval records.
-- S5: Actual UI states and disposable public save/photo fixtures.
+- S5: Actual UI states and disposable public save fixtures.
 
 Capture: **existing_subset**. One default page image each at 800 x 600, written to the build-defined artifact directory. Missing GL may skip. This does not cover the required interactions or variants.
 
@@ -89,7 +89,7 @@ Automated temporal evidence: **required**.
 Implementation dependencies:
 
 - S1: Immutable scenario packets, capture validation and explicit approval records.
-- S5: Actual UI states and disposable public save/photo fixtures.
+- S5: Actual UI states and disposable public save fixtures.
 
 Capture: **existing_subset**. One default page image each at 800 x 600, written to the build-defined artifact directory. Missing GL may skip. This does not cover the required interactions or variants.
 
@@ -147,7 +147,7 @@ Automated temporal evidence: **required**.
 Implementation dependencies:
 
 - S1: Immutable scenario packets, capture validation and explicit approval records.
-- S5: Actual UI states and disposable public save/photo fixtures.
+- S5: Actual UI states and disposable public save fixtures.
 
 Capture: **existing_subset**. One default page image each at 800 x 600, written to the build-defined artifact directory. Missing GL may skip. This does not cover the required interactions or variants.
 
@@ -201,7 +201,7 @@ Automated temporal evidence: **required**.
 Implementation dependencies:
 
 - S1: Immutable scenario packets, capture validation and explicit approval records.
-- S5: Actual UI states and disposable public save/photo fixtures.
+- S5: Actual UI states and disposable public save fixtures.
 
 Capture: **missing**. No reviewed command retaining the complete required image/temporal packet has been established. Supporting source tests do not fill this gap.
 
@@ -250,7 +250,7 @@ Automated temporal evidence: **required**.
 Implementation dependencies:
 
 - S1: Immutable scenario packets, capture validation and explicit approval records.
-- S5: Actual UI states and disposable public save/photo fixtures.
+- S5: Actual UI states and disposable public save fixtures.
 
 Capture: **missing**. No reviewed command retaining the complete required image/temporal packet has been established. Supporting source tests do not fill this gap.
 
@@ -267,100 +267,6 @@ Retained evidence:
 - None qualified for this catalog row.
 
 Next action: Capture real paused gameplay and action/focus states; preserve visible world context and verify resume/settings/save transitions. Native acceptance not produced for v0.3.0 is deferred to v0.3.1.
-
-## U06
-
-**Photo mode**
-
-Show a usable photographic composition workflow with legible camera controls and genuine output.
-
-Origin: original. Priority: P2. Execution: **not_captured**. Approval: **pending**.
-
-Fixture: Control overlay and clean saved image, exposure/FOV/filter variants, before/after actual framebuffer; wire to photo-mode tests and emitted file identity.
-
-Source links:
-
-- [data/ui/photo_mode.rml](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/data/ui/photo_mode.rml)
-- [test/ui/ui_smoke_test.cpp](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/test/ui/ui_smoke_test.cpp)
-- [test/ui/ui_page_load_test.cpp](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/test/ui/ui_page_load_test.cpp)
-
-Required variants:
-
-- control-overlay
-- clean-output
-- exposure
-- fov
-- filter
-
-Automated temporal evidence: **required**.
-
-Implementation dependencies:
-
-- S1: Immutable scenario packets, capture validation and explicit approval records.
-- S5: Actual UI states and disposable public save/photo fixtures.
-
-Capture: **missing**. No reviewed command retaining the complete required image/temporal packet has been established. Supporting source tests do not fill this gap.
-
-Acceptance checks:
-
-- Show a usable photographic composition workflow with legible camera controls and genuine output.
-- Control overlay and clean saved image, exposure/FOV/filter variants, before/after actual framebuffer; wire to photo-mode tests and emitted file identity.
-- Meet the shared packet contract and preserve independent regression checks; each listed variant is required.
-
-Source reconciliation at `945ecd295835a838eed0169ff709e7aabc134fa1`: Authored page and load assertions exist. Dedicated retained screenshots for every required interaction/state are missing.
-
-Retained evidence:
-
-- None qualified for this catalog row.
-
-Next action: Trace actual photo-output path, capture control overlay and resulting clean image with camera/exposure settings; verify file and pixel identity. Native acceptance not produced for v0.3.0 is deferred to v0.3.1.
-
-## U07
-
-**Gallery**
-
-Make browsing actual captured photos attractive and readable with sensible empty/failure states.
-
-Origin: original. Priority: P2. Execution: **not_captured**. Approval: **pending**.
-
-Fixture: Empty/populated/selected/back navigation, thumbnails tied to actual full images; loading/missing states if implemented.
-
-Source links:
-
-- [data/ui/gallery.rml](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/data/ui/gallery.rml)
-- [test/ui/ui_smoke_test.cpp](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/test/ui/ui_smoke_test.cpp)
-- [test/ui/ui_page_load_test.cpp](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/test/ui/ui_page_load_test.cpp)
-
-Required variants:
-
-- empty
-- populated
-- selected
-- back
-- missing-image
-
-Automated temporal evidence: **required**.
-
-Implementation dependencies:
-
-- S1: Immutable scenario packets, capture validation and explicit approval records.
-- S5: Actual UI states and disposable public save/photo fixtures.
-
-Capture: **missing**. No reviewed command retaining the complete required image/temporal packet has been established. Supporting source tests do not fill this gap.
-
-Acceptance checks:
-
-- Make browsing actual captured photos attractive and readable with sensible empty/failure states.
-- Empty/populated/selected/back navigation, thumbnails tied to actual full images; loading/missing states if implemented.
-- Meet the shared packet contract and preserve independent regression checks; each listed variant is required.
-
-Source reconciliation at `945ecd295835a838eed0169ff709e7aabc134fa1`: Authored page and load assertions exist. Dedicated retained screenshots for every required interaction/state are missing.
-
-Retained evidence:
-
-- None qualified for this catalog row.
-
-Next action: Populate gallery only from captured public fixtures, record empty/populated/selected states and tie each thumbnail to full original. Native acceptance not produced for v0.3.0 is deferred to v0.3.1.
 
 ## U08
 
@@ -391,7 +297,7 @@ Automated temporal evidence: **required**.
 Implementation dependencies:
 
 - S1: Immutable scenario packets, capture validation and explicit approval records.
-- S5: Actual UI states and disposable public save/photo fixtures.
+- S5: Actual UI states and disposable public save fixtures.
 
 Capture: **missing**. No reviewed command retaining the complete required image/temporal packet has been established. Supporting source tests do not fill this gap.
 
@@ -408,53 +314,6 @@ Retained evidence:
 - None qualified for this catalog row.
 
 Next action: Enumerate implemented HUD states, then capture bright/dark/busy contexts with triggering game state and readable scale variants. Native acceptance not produced for v0.3.0 is deferred to v0.3.1.
-
-## U09
-
-**Codex**
-
-Show well-organized readable discovery content and meaningful locked/unlocked states.
-
-Origin: original. Priority: P2. Execution: **not_captured**. Approval: **pending**.
-
-Fixture: Populated and undiscovered states, actual species/content identity, scrolling/focus and opening/closing behavior.
-
-Source links:
-
-- [data/ui/codex.rml](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/data/ui/codex.rml)
-- [test/ui/ui_smoke_test.cpp](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/test/ui/ui_smoke_test.cpp)
-- [test/ui/ui_page_load_test.cpp](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/test/ui/ui_page_load_test.cpp)
-
-Required variants:
-
-- undiscovered
-- discovered
-- scroll
-- focus
-- open-close
-
-Automated temporal evidence: **required**.
-
-Implementation dependencies:
-
-- S1: Immutable scenario packets, capture validation and explicit approval records.
-- S5: Actual UI states and disposable public save/photo fixtures.
-
-Capture: **missing**. No reviewed command retaining the complete required image/temporal packet has been established. Supporting source tests do not fill this gap.
-
-Acceptance checks:
-
-- Show well-organized readable discovery content and meaningful locked/unlocked states.
-- Populated and undiscovered states, actual species/content identity, scrolling/focus and opening/closing behavior.
-- Meet the shared packet contract and preserve independent regression checks; each listed variant is required.
-
-Source reconciliation at `945ecd295835a838eed0169ff709e7aabc134fa1`: Authored page and load assertions exist. Dedicated retained screenshots for every required interaction/state are missing.
-
-Retained evidence:
-
-- None qualified for this catalog row.
-
-Next action: Capture actual undiscovered/discovered species entries and navigation/scroll state from public content; separate live data from decorative examples. Native acceptance not produced for v0.3.0 is deferred to v0.3.1.
 
 ## U10
 
@@ -486,7 +345,7 @@ Automated temporal evidence: **required**.
 Implementation dependencies:
 
 - S1: Immutable scenario packets, capture validation and explicit approval records.
-- S5: Actual UI states and disposable public save/photo fixtures.
+- S5: Actual UI states and disposable public save fixtures.
 
 Capture: **missing**. No reviewed command retaining the complete required image/temporal packet has been established. Supporting source tests do not fill this gap.
 

@@ -11,7 +11,7 @@ namespace Luminumbra::Client::App {
 enum class InputOwner {
     Gameplay,
     Developer,
-    PhotoTools,
+    FreeCamera,
     RmlUi,
     Unfocused
 };

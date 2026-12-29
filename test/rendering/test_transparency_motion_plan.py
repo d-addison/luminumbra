@@ -716,8 +716,10 @@ class TransparencyMotionPlanTests(unittest.TestCase):
         names = re.findall(r'prepare\("([a-z_]+)"\)', allocation)
         self.assertCountEqual(names, masks.keys() - {"format", "extent"})
         self.assertRegex(allocation, r"create_color\(\s*registry,\s*key,\s*extent,\s*ColorFormat::R8Unorm,")
-        self.assertRegex(resources, r"case ColorFormat::R8Unorm:\s*d.internal_format = GL_R8;\s*"
-                                    r"d.format = GL_RED;")
+        self.assertRegex(resources, r"case ColorFormat::R8Unorm:\s*d\.format = StorageFormat::R8Unorm;")
+        storage = (RENDER / "rhi/gl/ResourceStorage.cpp").read_text(encoding="utf-8")
+        self.assertRegex(storage, r"case StorageFormat::R8Unorm:\s*"
+                                  r"return \{GL_R8, GL_RED, GL_UNSIGNED_BYTE\};")
         producer = (RENDER / "RenderPipeline.cpp").read_text(encoding="utf-8")
         self.assertRegex(producer, r"prepare_transparency_masks\(\s*m_render_registry,\s*"
                                    r"\{m_internal_width, m_internal_height\}")

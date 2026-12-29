@@ -1,6 +1,8 @@
 #include "../ReadPixels.h"
+#include "../../GBuffer.h"
 #include "../../PixelIo.h"
 #include "../DiagnosticTargets.h"
+#include "../WindowHost.h"
 #include "ReadPixels.h"
 #include "Resources.h"
 
@@ -37,6 +39,30 @@ Gl::ScopedReadBuffer::ScopedReadBuffer(GLuint framebuffer, GLenum buffer) {
 Gl::ScopedReadBuffer::~ScopedReadBuffer() {
     glReadBuffer(static_cast<GLenum>(selector_));
     glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous_));
+}
+
+// All bundle members are single-level 2D images. Reject stale generations,
+// replaced attachments and mismatched extents before touching a destination.
+bool Gl::matches_attachment(GLuint target,
+                            GLenum attachment,
+                            GLuint image,
+                            DiagnosticExtent extent) {
+    if (!target || !image || !glIsFramebuffer(target) || !glIsTexture(image) ||
+        glCheckNamedFramebufferStatus(target, GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return false;
+    const auto property = [&](GLenum key) {
+        GLint value = 0;
+        glGetNamedFramebufferAttachmentParameteriv(target, attachment, key, &value);
+        return value;
+    };
+    if (property(GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) != GL_TEXTURE ||
+        static_cast<GLuint>(property(GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME)) != image ||
+        property(GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL) != 0)
+        return false;
+    GLint width = 0, height = 0;
+    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_WIDTH, &width);
+    glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_HEIGHT, &height);
+    return width == static_cast<GLint>(extent.width) && height == static_cast<GLint>(extent.height);
 }
 
 bool Gl::color_attachment(u32 fbo, u32 index, Extent& extent, u32& texture) {
@@ -265,6 +291,13 @@ bool read_backbuffer_rgb8(int width, int height, std::vector<unsigned char>& des
     return read_pixels(WindowBackBuffer{extent}, {0, 0, extent}, PixelFormat::RGB8, destination);
 }
 
+bool read_backbuffer_rgb8(const WindowHost& host,
+                          int width,
+                          int height,
+                          std::vector<unsigned char>& destination) {
+    return host.frame_matches(width, height) && read_backbuffer_rgb8(width, height, destination);
+}
+
 bool read_texture_rgba8(TextureSlice source, std::vector<unsigned char>& destination) {
     const auto image = Gl::Resources::name(source.resources, source.texture);
     Extent extent{};
@@ -288,6 +321,70 @@ bool read_capture_depth(const GBuffer& gbuffer, Extent extent, std::span<float> 
     const DiagnosticTargets unused_ids;
     DiagnosticSource source(gbuffer, unused_ids, {extent.width, extent.height});
     return source.read_aov(DiagnosticAov::Depth, destination);
+}
+
+namespace {
+bool attached(const GBuffer& gbuffer, Extent extent, std::size_t index, GLenum attachment) {
+    return gbuffer.owner &&
+           Gl::matches_attachment(Gl::Resources::name(*gbuffer.owner, gbuffer.target),
+                                  attachment,
+                                  Gl::Resources::name(*gbuffer.owner, gbuffer.images[index]),
+                                  {extent.width, extent.height});
+}
+
+template<typename T>
+bool read_plane(
+    const GBuffer& gbuffer, Extent extent, u32 index, PixelFormat format, std::vector<T>& pixels) {
+    const auto layout = transfer(format);
+    std::size_t bytes = 0;
+    if (!CapturePixelBytes(
+            static_cast<int>(extent.width), static_cast<int>(extent.height), layout.bytes, bytes) ||
+        !attached(gbuffer, extent, index, GL_COLOR_ATTACHMENT0 + index))
+        return false;
+    pixels.resize(bytes / sizeof(T));
+    return read_pixels(TextureSlice{*gbuffer.owner, gbuffer.images[index]},
+                       {0, 0, extent},
+                       format,
+                       std::as_writable_bytes(std::span(pixels)));
+}
+} // namespace
+
+bool read_capture_normals(const GBuffer& gbuffer, Extent extent, std::vector<unsigned char>& rgba) {
+    return read_plane(gbuffer, extent, 1, PixelFormat::RGBA8, rgba);
+}
+
+bool read_capture_surface(const GBuffer& gbuffer,
+                          Extent extent,
+                          std::vector<float>& positions,
+                          std::vector<unsigned char>& albedo) {
+    return read_plane(gbuffer, extent, 0, PixelFormat::RGB32F, positions) &&
+           read_plane(gbuffer, extent, 2, PixelFormat::RGB8, albedo);
+}
+
+std::optional<GBufferProbe>
+read_gbuffer_probe(const GBuffer& gbuffer, Extent extent, u32 x, u32 y) {
+    if (x >= extent.width || y >= extent.height ||
+        !attached(gbuffer, extent, 5, GL_DEPTH_ATTACHMENT) ||
+        !attached(gbuffer, extent, 0, GL_COLOR_ATTACHMENT0) ||
+        !attached(gbuffer, extent, 1, GL_COLOR_ATTACHMENT1) ||
+        !attached(gbuffer, extent, 2, GL_COLOR_ATTACHMENT2))
+        return std::nullopt;
+
+    const auto target = Gl::Resources::name(*gbuffer.owner, gbuffer.target);
+    const Gl::ScopedReadBuffer read(target, GL_COLOR_ATTACHMENT0);
+    const Gl::ScopedPack pack;
+    const auto column = static_cast<GLint>(x);
+    const auto row = static_cast<GLint>(y);
+    GBufferProbe probe;
+    glReadPixels(column, row, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &probe.depth);
+    glReadPixels(column, row, 1, 1, GL_RGB, GL_FLOAT, probe.position.data());
+    glReadBuffer(GL_COLOR_ATTACHMENT1);
+    glReadPixels(column, row, 1, 1, GL_RGBA, GL_FLOAT, probe.normal.data());
+    glReadBuffer(GL_COLOR_ATTACHMENT2);
+    glReadPixels(column, row, 1, 1, GL_RGB, GL_FLOAT, probe.albedo.data());
+    if (glGetError() != GL_NO_ERROR)
+        return std::nullopt;
+    return probe;
 }
 
 void clear_capture_frame() {

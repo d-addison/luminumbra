@@ -57,6 +57,13 @@ struct InspectorMetricSample {
 inline constexpr std::size_t kInspectorPanelLimit = 8;
 inline constexpr std::size_t kInspectorMetricLimit = 8;
 inline constexpr std::size_t kInspectorTextLimit = 80;
+inline constexpr std::size_t kInspectorModuleQuota = 2;
+inline bool ValidInspectionModule(std::string_view module) {
+    return !module.empty() && module.size() <= kInspectorTextLimit &&
+           module.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                    "0123456789_.-:") == std::string_view::npos;
+}
+
 using InspectorText = std::array<char, kInspectorTextLimit + 1>;
 
 struct InspectorMetricObservation {
@@ -74,6 +81,7 @@ struct InspectorPanelSnapshot {
     InspectorText title{};
     std::size_t metric_count = 0;
     std::array<InspectorMetricObservation, kInspectorMetricLimit> metrics{};
+    InspectorText module{}; // Empty for host registrations.
 };
 
 class InspectorRegistry;
@@ -104,6 +112,38 @@ public:
     Register(std::string_view id,
              std::string_view title,
              std::span<const InspectorMetricDefinition> definitions) {
+        return RegisterOwned({}, id, title, definitions);
+    }
+
+    std::optional<InspectorPanelHandle>
+    RegisterForModule(std::string_view module,
+                      std::string_view id,
+                      std::string_view title,
+                      std::span<const InspectorMetricDefinition> definitions) {
+        if (!ValidInspectionModule(module))
+            return std::nullopt;
+        return RegisterOwned(module, id, title, definitions);
+    }
+
+    std::size_t UnregisterModule(std::string_view module) {
+        if (!ValidInspectionModule(module))
+            return 0;
+        std::size_t removed = 0;
+        for (auto& panel : m_panels) {
+            if (panel.generation && module == panel.snapshot.module.data()) {
+                panel = {};
+                ++removed;
+            }
+        }
+        return removed;
+    }
+
+private:
+    std::optional<InspectorPanelHandle>
+    RegisterOwned(std::string_view module,
+                  std::string_view id,
+                  std::string_view title,
+                  std::span<const InspectorMetricDefinition> definitions) {
         if (!ValidText(id) || !ValidText(title) || definitions.empty() ||
             definitions.size() > kInspectorMetricLimit ||
             m_generation == (std::numeric_limits<std::uint64_t>::max)()) {
@@ -121,8 +161,12 @@ public:
                 }
             }
         }
+        std::size_t owned = 0;
         std::size_t free_slot = kInspectorPanelLimit;
         for (std::size_t index = 0; index < m_panels.size(); ++index) {
+            if (!module.empty() && module == m_panels[index].snapshot.module.data() &&
+                ++owned >= kInspectorModuleQuota)
+                return std::nullopt;
             if (m_panels[index].generation == 0 && free_slot == kInspectorPanelLimit) {
                 free_slot = index;
             } else if (std::string_view(m_panels[index].snapshot.id.data()) == id) {
@@ -133,6 +177,7 @@ public:
             return std::nullopt;
         }
         auto& panel = m_panels[free_slot];
+        CopyText(panel.snapshot.module, module);
         CopyText(panel.snapshot.id, id);
         CopyText(panel.snapshot.title, title);
         panel.snapshot.metric_count = definitions.size();
@@ -149,6 +194,7 @@ public:
         return InspectorPanelHandle{this, free_slot, panel.generation};
     }
 
+public:
     bool Publish(InspectorPanelHandle handle, std::span<const InspectorMetricSample> samples) {
         if (!Contains(handle) || samples.size() != m_panels[handle.slot].snapshot.metric_count) {
             return false;

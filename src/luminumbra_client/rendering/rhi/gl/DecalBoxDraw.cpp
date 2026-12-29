@@ -1,6 +1,7 @@
 #include "../DecalBoxDraw.h"
 #include "../../AttributedGl.h"
 #include "LegacyLabels.h"
+#include "Resources.h"
 
 #include <algorithm>
 #include <array>
@@ -156,9 +157,14 @@ void DecalBoxDraw::upload_receiver_table(std::span<const std::uint16_t> masks) {
 }
 
 bool DecalBoxDraw::begin(const GBuffer& gbuffer, std::uint32_t width, std::uint32_t height) {
-    if (!ready() || storage_->in_frame || gbuffer.fbo_id == 0 || gbuffer.position_texture == 0 ||
-        gbuffer.normal_texture == 0 || gbuffer.albedo_texture == 0 || gbuffer.depth_texture == 0 ||
-        width == 0 || height == 0)
+    const auto framebuffer = Gl::Resources::name(gbuffer.owner, gbuffer.target);
+    const auto position = Gl::Resources::name(gbuffer.owner, gbuffer.position());
+    const auto normal = Gl::Resources::name(gbuffer.owner, gbuffer.normal());
+    const auto albedo = Gl::Resources::name(gbuffer.owner, gbuffer.albedo());
+    const auto depth = Gl::Resources::name(gbuffer.owner, gbuffer.depth());
+    const auto authored = Gl::Resources::name(gbuffer.owner, gbuffer.authored());
+    if (!ready() || storage_->in_frame || (gbuffer.authored() && !authored) || framebuffer == 0 ||
+        position == 0 || normal == 0 || albedo == 0 || depth == 0 || width == 0 || height == 0)
         return false;
     auto& s = *storage_;
     if (s.normal_copy == 0 || s.copy_width != width || s.copy_height != height) {
@@ -174,7 +180,7 @@ bool DecalBoxDraw::begin(const GBuffer& gbuffer, std::uint32_t width, std::uint3
     }
     // Decals blend into the normal attachment, so the receiver normal is read from a copy taken
     // once per frame; a texture cannot be sampled while it is also being drawn to.
-    glCopyImageSubData(gbuffer.normal_texture,
+    glCopyImageSubData(normal,
                        GL_TEXTURE_2D,
                        0,
                        0,
@@ -190,7 +196,7 @@ bool DecalBoxDraw::begin(const GBuffer& gbuffer, std::uint32_t width, std::uint3
                        static_cast<GLsizei>(height),
                        1);
 
-    glBindFramebuffer(GL_FRAMEBUFFER, gbuffer.fbo_id);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     glDrawBuffers(static_cast<GLsizei>(kDrawBuffers.size()), kDrawBuffers.data());
     glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
     glDisable(GL_DEPTH_TEST);
@@ -198,10 +204,10 @@ bool DecalBoxDraw::begin(const GBuffer& gbuffer, std::uint32_t width, std::uint3
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
 
-    texture_unit(0, gbuffer.position_texture);
-    texture_unit(1, gbuffer.depth_texture);
+    texture_unit(0, position);
+    texture_unit(1, depth);
     texture_unit(2, s.normal_copy);
-    texture_unit(3, gbuffer.authored_texture != 0 ? gbuffer.authored_texture : s.blank);
+    texture_unit(3, authored != 0 ? authored : s.blank);
     texture_unit(4, s.atlas);
     texture_unit(5, s.receiver_table);
     glActiveTexture(GL_TEXTURE0);

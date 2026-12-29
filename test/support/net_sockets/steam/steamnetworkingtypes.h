@@ -2,6 +2,7 @@
 
 // Minimal public SDK surface for the isolated transport contract target.
 #include <cstdint>
+#include <string>
 
 using HSteamListenSocket = std::uint32_t;
 using HSteamNetConnection = std::uint32_t;
@@ -29,10 +30,13 @@ enum ESteamNetworkingConnectionState {
 };
 struct SteamNetworkingIPAddr {
     std::uint16_t m_port = 0;
+    std::string address; // empty for any interface
     void Clear() {
         m_port = 0;
+        address.clear();
     }
-    bool ParseString(const char*) {
+    bool ParseString(const char* text) {
+        address = text;
         return true;
     }
 };

@@ -1,3 +1,4 @@
+#include "../BalancedBodies.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
 #include "SmokeArtifact.h"
@@ -19,6 +20,8 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
     config.simulation_smoke = true;
     config.world_id.clear(); // determinism runs always boot fresh worlds
     config.world_name = std::string("Headless Smoke ") + run_label;
+    if (!Luminumbra::Server::UseDurableBodies(config))
+        return result;
 
     Luminumbra::Server::ThrowawaySaveDirGuard save_cleanup;
     Luminumbra::Server::ServerWorldRunner runner(std::move(config));
@@ -45,16 +48,23 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
     if (session->SimulationHostIntegrationEnabled() && runner.Avatars().empty() &&
         !options.regional_cadence_workload) {
         const auto& anchor = runner.SimulationSmokeAnchor();
-        if (!anchor || result.ticks.ticks_executed == 0 ||
-            session->SimulationSmokeWetRegionSeamPairs(*anchor) == 0) {
+        // A run that already stopped keeps its own reason.
+        if (!result.ticks.region_fault &&
+            (!anchor || result.ticks.ticks_executed == 0 ||
+             session->SimulationSmokeWetRegionSeamPairs(*anchor) == 0)) {
             result.ticks.region_fault = true;
             result.ticks.region_fault_message =
                 "Simulation smoke produced no wet region seam pairs";
         }
     }
     if (result.ticks.region_fault || result.ticks.ticks_executed != options.ticks) {
-        LUMINUMBRA_CORE_ERROR(
-            "Smoke {}: incomplete run at tick {}", run_label, result.ticks.ticks_executed);
+        LUMINUMBRA_CORE_ERROR("Smoke {}: incomplete run at tick {} of {}: {}",
+                              run_label,
+                              result.ticks.ticks_executed,
+                              options.ticks,
+                              result.ticks.region_fault_message.empty()
+                                  ? "tick preparation was refused until its retries ran out"
+                                  : result.ticks.region_fault_message);
         const fs::path incomplete_save_dir = runner.Session()->GetWorldSaveDir();
         runner.Shutdown(&result.shutdown_save);
         if (!incomplete_save_dir.empty()) {
@@ -66,10 +76,9 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
     //  avatar physics telemetry — confirm the server-authoritative avatar
     // characters SETTLED on the terrain (grounded; not fallen through the world).
     if (!runner.Avatars().empty()) {
-        auto* phys = runner.Session() ? runner.Session()->GetPhysicsSystem() : nullptr;
         int grounded = 0;
-        for (std::size_t i = 0; i < runner.Avatars().size(); ++i) {
-            if (phys && phys->is_avatar_grounded(i))
+        for (const auto& entry : session->BodyRoster().entries()) {
+            if (entry.ledger.state().support.support_id != 0)
                 ++grounded;
         }
         const auto& a0 = runner.Avatars().front();

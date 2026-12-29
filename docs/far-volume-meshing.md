@@ -52,7 +52,10 @@ The client converts the mesh to `FarTileVertex` after meshing. The 12-byte
 record contains three unsigned 16-bit local coordinates, two signed normalised
 bytes for an octahedral normal with Y as the pole, and the 32-bit material.
 The vertex attributes and the fragment shader's three-word buffer reads use
-the same layout. The source mesh, live chunks, legacy F1/F2 meshes, simulation,
+the same layout. Each attribute starts on a 32-bit word: position is fetched as
+four 16-bit values and the normal as the last two of four signed bytes, because
+drivers layered on D3D12 otherwise convert the whole pool on the CPU for every
+draw. The source mesh, live chunks, legacy F1/F2 meshes, simulation,
 save data and authority hashes retain their existing representations.
 
 For sample spacing S, X and Z use steps of S/256 and Y uses S/64. Rounding

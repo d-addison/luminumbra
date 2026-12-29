@@ -11,6 +11,7 @@
 
 #include "../support/UniqueTempPath.h"
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
@@ -18,6 +19,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #ifndef LUMINUMBRA_SOURCE_ROOT
@@ -238,6 +240,34 @@ TEST(StructurePlacementTest, AssembledRuinIsDeterministicAndUsesSockets) {
     std::printf("ruin assembled voxel hash (seed 0x1234567890ABCDEF): %016llx voxels=%zu\n",
                 static_cast<unsigned long long>(ComputeAssembledVoxelHash(a)),
                 a.size());
+}
+
+TEST(StructurePlacementTest, PiecesExpandToTheAssembledVoxels) {
+    for (const char* type : {"cairn", "ruin"}) {
+        const auto pool = LoadStructureTemplatePool(StructuresDir() / type, type);
+        ASSERT_TRUE(pool.ok());
+        const auto sites = SitesInArea(pool, kSeed, -1000, -1000, 1000, 1000);
+        ASSERT_FALSE(sites.empty());
+        for (const auto& site : sites) {
+            std::vector<Luminumbra::IVec3> expanded;
+            for (const auto& placed : AssembleStructurePieces(pool, site))
+                for (const auto& box : placed.piece->boxes)
+                    for (int y = 0; y < box.size.y; ++y)
+                        for (int z = 0; z < box.size.z; ++z)
+                            for (int x = 0; x < box.size.x; ++x)
+                                expanded.push_back(placed.origin + box.min +
+                                                   Luminumbra::IVec3(x, y, z));
+            std::vector<Luminumbra::IVec3> stamped;
+            for (const auto& voxel : AssembleStructure(pool, site))
+                stamped.push_back(voxel.position);
+            const auto order = [](const auto& a, const auto& b) {
+                return std::tie(a.x, a.y, a.z) < std::tie(b.x, b.y, b.z);
+            };
+            std::sort(expanded.begin(), expanded.end(), order);
+            std::sort(stamped.begin(), stamped.end(), order);
+            EXPECT_EQ(expanded, stamped) << type;
+        }
+    }
 }
 
 TEST(StructurePlacementTest, EnumerationAndCoordinateBoundsRefuseBeforeScanning) {

@@ -236,6 +236,22 @@ std::string_view LightingRefusalCodeName(LightingRefusalCode code) noexcept {
             return "insufficient_vram_for_high_tier";
         case LightingRefusalCode::MissingComputeSupport:
             return "missing_compute_support";
+        case LightingRefusalCode::MissingDenoiser:
+            return "missing_denoiser";
+        case LightingRefusalCode::MissingDlssRr:
+            return "missing_dlss_rr";
+        case LightingRefusalCode::MissingNrd:
+            return "missing_nrd";
+        case LightingRefusalCode::NoRaySignals:
+            return "no_ray_signals";
+        case LightingRefusalCode::InvalidValue:
+            return "invalid_value";
+        case LightingRefusalCode::OutOfRange:
+            return "out_of_range";
+        case LightingRefusalCode::RendererFeatureMissing:
+            return "renderer_feature_missing";
+        case LightingRefusalCode::DisabledByGraphicsSettings:
+            return "disabled_by_graphics_settings";
     }
     return "none";
 }
@@ -329,11 +345,14 @@ LightingTierPlan ResolveLightingTier(const HardwareCapabilities& caps,
 
     if (effective_tier == LightingTier::Low) {
         if (sanitized_request == LightingTier::Low) {
+            plan.local_shadows =
+                MakeUnrequestedEffect("Local shadows are disabled on the Low lighting tier.");
             plan.screen_space_reflections = MakeUnrequestedEffect(
                 "Screen-space reflections are disabled on the Low lighting tier.");
             plan.volumetric_lighting =
                 MakeUnrequestedEffect("Volumetric lighting is disabled on the Low lighting tier.");
         } else {
+            plan.local_shadows = MakeRefusedEffect(true, high_vram_refusal);
             plan.screen_space_reflections = MakeRefusedEffect(true, high_vram_refusal);
             RefusalDetail volumetric_refusal = high_vram_refusal;
             if (!caps.supports_compute) {
@@ -344,6 +363,7 @@ LightingTierPlan ResolveLightingTier(const HardwareCapabilities& caps,
             plan.volumetric_lighting = MakeRefusedEffect(true, volumetric_refusal);
         }
     } else {
+        plan.local_shadows = MakeActiveEffect();
         plan.screen_space_reflections = MakeActiveEffect();
         if (caps.supports_compute) {
             plan.volumetric_lighting = MakeActiveEffect();
@@ -401,6 +421,7 @@ bool VerifyTruthfulCapabilityReport(const LightingTierPlan& plan) noexcept {
     }
 
     if (!VerifyNonRtFeature(plan.cascaded_shadows) || !VerifyNonRtFeature(plan.screen_space_ao) ||
+        !VerifyNonRtFeature(plan.local_shadows) ||
         !VerifyNonRtFeature(plan.screen_space_reflections) ||
         !VerifyNonRtFeature(plan.volumetric_lighting)) {
         return false;

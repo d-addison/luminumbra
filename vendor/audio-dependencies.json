@@ -1,0 +1,37 @@
+{
+  "schema": "luminumbra.audio_dependencies.v1",
+  "libraries": [
+    {
+      "name": "Steam Audio",
+      "role": "reverb",
+      "obtained": "vendored",
+      "version": "4.8.1",
+      "commit": "0da18255cca520771f363ee01f100572b39a308e",
+      "source": "https://github.com/ValveSoftware/steam-audio",
+      "spdx": "Apache-2.0",
+      "redistribution": "Source and binary redistribution permitted, modified or not. Ship the licence text and mark modified files.",
+      "notices": [
+        "vendor/steam-audio/LICENSE.md"
+      ],
+      "path": "vendor/steam-audio",
+      "files": {
+        "vendor/steam-audio/LICENSE.md": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "vendor/steam-audio/README.md": "2b4f478219e12470a3b8b714ae4a8c9b72cf3a1a934603ccf741d9c55267429a",
+        "vendor/steam-audio/reverb_effect.cpp": "a75df129b0a62ec8b907d28d5203dc1eb34302921216c565925c17c51e7b5192",
+        "vendor/steam-audio/reverb_effect.h": "161649cf0001a98b59800ae24693ab2642492614fb6ccff4b59ef3185cf0bdc9"
+      }
+    },
+    {
+      "name": "miniaudio",
+      "role": "playback",
+      "obtained": "fetched",
+      "version": "0.11.22",
+      "commit": "350784a9467a79d0fa65802132668e5afbcf3777",
+      "source": "https://github.com/mackron/miniaudio",
+      "spdx": "Unlicense OR MIT-0",
+      "redistribution": "Public domain or MIT No Attribution, at the user's choice. No notice is required.",
+      "notices": []
+    }
+  ],
+  "data": []
+}

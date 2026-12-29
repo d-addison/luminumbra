@@ -46,7 +46,6 @@ public:
 
 private:
     RenderResourceRegistry* m_registry = nullptr;
-    Rhi::TextureHandle m_noise{};
     SSAOData m_ssao;
 };
 

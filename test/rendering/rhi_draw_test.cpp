@@ -1,5 +1,6 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "core/IsolationConfig.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/MotionFixtures.h"
 #include "rendering/PassShaderLayouts.h"
@@ -122,8 +123,8 @@ protected:
                               reinterpret_cast<void*>(3 * sizeof(float)));
         glBindVertexArray(0);
         lighting.init_lighting_fbo(registry, w, h);
-        lit = lighting.lighting_fbo().fbo_id;
-        color = lighting.lighting_fbo().color_texture;
+        lit = RenderProbe::Framebuffer(lighting.lighting_fbo());
+        color = RenderProbe::Name(lighting.lighting_fbo(), lighting.lighting_fbo().scene.color);
         glCreateTextures(GL_TEXTURE_2D, static_cast<GLsizei>(images.size()), images.data());
         const auto [depth, position, normal, motion, lut, preview] = images;
         glTextureStorage2D(depth, 1, GL_DEPTH_COMPONENT32F, w, h);
@@ -171,25 +172,19 @@ protected:
         ctx.sun.intensity = 1;
         ctx.sky_day_factor = 1;
         ctx.moon_direction = {0, 1, 0};
-        ctx.gbuffer_fbo = adopt_fbo(gbuffer);
-        ctx.gbuffer_position = {position};
-        ctx.gbuffer_normal = {normal};
-        ctx.gbuffer_albedo = {lut};
-        ctx.gbuffer_material = {normal};
-        ctx.gbuffer_depth = {depth};
-        ctx.motion_vectors = {motion};
-        ctx.screen_quad_vao = quad;
-        ctx.lit_scene = adopt_fbo(lit);
-        ctx.lit_scene_color = {color};
-        ctx.opaque_scene = {lighting.lighting_fbo().opaque_color_texture};
-        ctx.sky_view_lut = {lut};
-        ctx.transmittance_lut = {normal};
+        ctx.gbuffer_fbo =
+            RenderProbe::Resources::import_target(*ctx.registry, "gbuffer_fbo", gbuffer);
+        ctx.gbuffer_position = RenderProbe::Texture(ctx, "gbuffer_position", position);
+        ctx.gbuffer_normal = RenderProbe::Texture(ctx, "gbuffer_normal", normal);
+        ctx.gbuffer_albedo = RenderProbe::Texture(ctx, "gbuffer_albedo", lut);
+        ctx.gbuffer_material = RenderProbe::Texture(ctx, "gbuffer_material", normal);
+        ctx.motion_vectors = RenderProbe::Texture(ctx, "motion_vectors", motion);
         ctx.sky_view = Resources::import_texture(registry, "sky_view_lut", lut);
         ctx.transmittance = Resources::import_texture(registry, "transmittance_lut", normal);
         Resources::import_texture(registry, "gbuffer_depth", depth);
         ctx.fullscreen = Resources::fullscreen_inputs(registry, quad);
         ctx.offscreen_active = true;
-        ctx.offscreen_fbo = destination;
+        ctx.presentation = Resources::import_target(registry, "presentation", destination);
         ctx.offscreen_w = output_w;
         ctx.offscreen_h = output_h;
         ASSERT_EQ(glGetError(), GL_NO_ERROR);
@@ -241,25 +236,26 @@ TEST_F(RhiDraw, PresentationAndLookLut) {
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
     glEnable(GL_CULL_FACE);
-    post.execute(ctx, Resources::import_target(registry, "presentation", ctx.dest_fbo().id), false);
+    post.execute(ctx, ctx.presentation, false);
     const auto scaled =
         capture("scaled", destination, output_w, output_h, GL_RGBA, GL_UNSIGNED_BYTE);
     EXPECT_NE(scaled, std::string(scaled.size(), '0'));
-    post.execute(ctx, Resources::import_target(registry, "presentation", ctx.dest_fbo().id), true);
+    post.execute(ctx, ctx.presentation, true);
     const auto identity =
         capture("identity", destination, output_w, output_h, GL_RGBA, GL_UNSIGNED_BYTE);
     const float replacement[] = {0.8f, 0.1f, 0.3f, 1};
     glClearTexImage(Resources::name(registry, post.lut()), 0, GL_RGBA, GL_FLOAT, replacement);
-    post.execute(ctx, Resources::import_target(registry, "presentation", ctx.dest_fbo().id), true);
+    post.execute(ctx, ctx.presentation, true);
     EXPECT_NE(identity,
               capture("graded", destination, output_w, output_h, GL_RGBA, GL_UNSIGNED_BYTE));
     EXPECT_TRUE(glIsEnabled(GL_DEPTH_TEST));
     EXPECT_TRUE(glIsEnabled(GL_BLEND));
     EXPECT_TRUE(glIsEnabled(GL_CULL_FACE));
     ctx.offscreen_active = false;
+    ctx.presentation = {};
     ctx.screen_width = w;
     ctx.screen_height = h;
-    post.execute(ctx, Resources::import_target(registry, "presentation", ctx.dest_fbo().id), false);
+    post.execute(ctx, ctx.presentation, false);
     const auto screen = capture("screen", 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE);
     EXPECT_NE(screen, std::string(screen.size(), '0'));
 }
@@ -267,19 +263,25 @@ TEST_F(RhiDraw, PresentationAndLookLut) {
 TEST_F(RhiDraw, OcclusionAndBlur) {
     ao.init_shaders(LUMINUMBRA_SOURCE_ROOT);
     ao.init_ssao(registry, w, h);
+    ctx.occlusion = ao.ssao().targets;
     for (int quality : {0, 1, 2, 3}) {
         ctx.ssao_quality = quality;
         ctx.set_gbuffer_depth_contract(quality == 2, camera.GetProjectionMatrix(w, h), {});
         ao.execute_ssao(ctx);
         const auto& data = ao.ssao();
         const auto raw = capture("ao" + std::to_string(quality),
-                                 quality == 3 ? data.halfFBO : data.fbo,
+                                 quality == 3 ? RenderProbe::Name(data, data.targets.half_target)
+                                              : RenderProbe::Name(data, data.targets.raw_target),
                                  quality == 3 ? w / 2 : w,
                                  quality == 3 ? h / 2 : h,
                                  GL_RED);
         EXPECT_NE(raw, std::string(raw.size(), '0'));
         ao.execute_blur(ctx);
-        const auto blur = capture("blur" + std::to_string(quality), data.blurFBO, w, h, GL_RED);
+        const auto blur = capture("blur" + std::to_string(quality),
+                                  RenderProbe::Name(data, data.targets.blur_target),
+                                  w,
+                                  h,
+                                  GL_RED);
         EXPECT_NE(blur, std::string(blur.size(), '0'));
     }
 }
@@ -450,6 +452,7 @@ TEST_F(RhiDraw, RetiredBindings) {
     taau.init(registry, output_w, output_h);
     ao.init_shaders(LUMINUMBRA_SOURCE_ROOT);
     ao.init_ssao(registry, w, h);
+    ctx.occlusion = ao.ssao().targets;
     lighting.init_shader(LUMINUMBRA_SOURCE_ROOT);
     lighting.init_environment_brdf(registry);
     sky.init_shader(LUMINUMBRA_SOURCE_ROOT);
@@ -459,16 +462,14 @@ TEST_F(RhiDraw, RetiredBindings) {
     ctx.fullscreen.scene.target = Resources::import_target(registry, "present_source", lit);
     ASSERT_TRUE(registry.release(ctx.fullscreen.scene.target));
     ASSERT_TRUE(Resources::import_target(registry, "present_source", lit));
-    rejected("presentation", [&] {
-        post.execute(
-            ctx, Resources::import_target(registry, "presentation", ctx.dest_fbo().id), false);
-    });
+    rejected("presentation", [&] { post.execute(ctx, ctx.presentation, false); });
     ctx.fullscreen.scene.target = scene;
     const auto presentation = Resources::import_target(registry, "presentation", destination);
     ASSERT_TRUE(registry.release(presentation));
     ASSERT_TRUE(Resources::import_target(registry, "presentation", destination));
     rejected("retired preview", [&] { post.execute(ctx, presentation, false); });
     rejected("retired graded preview", [&] { post.execute(ctx, presentation, true); });
+    ctx.presentation = registry.fbo("presentation");
     ctx.sky_lut_ready = true;
     ASSERT_TRUE(registry.release(ctx.sky_view));
     ASSERT_TRUE(Resources::import_texture(registry, "sky_view_lut", images[4]));
@@ -477,10 +478,7 @@ TEST_F(RhiDraw, RetiredBindings) {
     ctx.sky_view = registry.texture("sky_view_lut");
     ctx.sky_lut_ready = false;
     retire_quad();
-    rejected("post", [&] {
-        post.execute(
-            ctx, Resources::import_target(registry, "presentation", ctx.dest_fbo().id), true);
-    });
+    rejected("post", [&] { post.execute(ctx, ctx.presentation, true); });
     rejected("occlusion", [&] { ao.execute_ssao(ctx); });
     rejected("blur", [&] { ao.execute_blur(ctx); });
     rejected("resolve", [&] { taau.execute(ctx); });

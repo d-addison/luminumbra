@@ -10,7 +10,7 @@
 
 #include "SkinnedMeshFormat.h"
 
-#include "../ai/CreatureTickAdmission.h"
+#include "../ai/TickAdmission.h"
 #include "../core/DeterministicMath.h"
 
 // Determinism note ( gate): this translation unit is compiled with
@@ -413,7 +413,7 @@ void AdvanceAndSample(AnimationPlayerComponent& player, double fixed_dt) {
 
 void SamplePosesOnTick(entt::registry& registry,
                        double fixed_dt,
-                       const ai::CreatureTickAdmission* admission) {
+                       const ai::TickAdmission* admission) {
     const auto view = registry.view<AnimationPlayerComponent>();
     for (const entt::entity entity : view) {
         AnimationPlayerComponent& player = view.get<AnimationPlayerComponent>(entity);

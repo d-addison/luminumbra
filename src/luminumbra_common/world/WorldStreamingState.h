@@ -26,6 +26,8 @@ public:
     bool erase_chunk(ChunkID id);
     bool erase_chunk(const IVec3& coords);
     void clear();
+    // Publish a fully decoded snapshot while retiring the old resident owners.
+    void replace_with(WorldStreamingState& staged);
 
     bool contains_chunk(ChunkID id) const;
     bool contains_chunk(const IVec3& coords) const;

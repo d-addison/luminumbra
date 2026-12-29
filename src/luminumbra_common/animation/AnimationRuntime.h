@@ -17,7 +17,7 @@
 #include "SkinnedMeshFormat.h"
 
 namespace luminumbra::ai {
-class CreatureTickAdmission;
+class TickAdmission;
 }
 
 namespace luminumbra::animation {
@@ -121,7 +121,7 @@ struct BodyOwnedPoseTag {};
 // its joint palette. Players tagged BodyOwnedPoseTag are left to the body step.
 void SamplePosesOnTick(entt::registry& registry,
                        double fixed_dt,
-                       const ai::CreatureTickAdmission* admission = nullptr);
+                       const ai::TickAdmission* admission = nullptr);
 
 // The single pose writer of a body-owned player: advances its clock by
 // fixed_dt, samples the pose, recomputes the palette and returns the pose

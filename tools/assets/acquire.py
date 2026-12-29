@@ -21,7 +21,7 @@ import uuid
 
 
 MAX_PACK_BYTES = 512 * 1024 * 1024
-MAX_FILES = 256
+MAX_FILES = 1024  # Also kMaxKitFiles in GameAssets.cpp. A kit has one file per part and LOD.
 
 
 def is_redirect(path: Path) -> bool:

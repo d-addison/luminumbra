@@ -78,6 +78,10 @@ RenderedAtlas RenderAtlas(const std::string& rootDir,
     bool first = true;
     for (std::size_t role = 0; role < Canopy::roles.size(); ++role) {
         const auto key = Canopy::Key(role);
+        if (tree && !tree->has(role)) {
+            parts[role].absent = true;
+            continue;
+        }
         const auto full = rootDir.empty() ? key : rootDir + "/" + key;
         if (!tree) {
             loaded[role] = MeshLoader::Read(ImpostorBakeMeshPath(full), true);
@@ -112,7 +116,10 @@ RenderedAtlas RenderAtlas(const std::string& rootDir,
                        tex->albedoLayer,
                        tex->normalLayer,
                        tex->alphaTest,
-                       tex->doubleSided};
+                       tex->doubleSided,
+                       false,
+                       {},
+                       tex->leafLight.a};
     }
     if (tree) {
         unionR = tree->radius;
@@ -140,13 +147,21 @@ RenderedAtlas RenderAtlas(const std::string& rootDir,
     }
 
     RenderResourceRegistry resources;
+    bool leafLight = false;
+    for (std::size_t role = 0; role < parts.size(); ++role) {
+        if (parts[role].absent)
+            continue;
+        parts[role].maps = Rhi::atlas_page(resources, role, materials.parts[role].mapNames);
+        leafLight |= parts[role].transmitted_light > 0;
+    }
     const Rhi::AtlasBake command{resources,
                                  Rhi::atlas_inputs(resources, materials),
                                  parts,
                                  n,
                                  tile,
                                  std::span(views).first(count),
-                                 out.rgba};
+                                 out.rgba,
+                                 leafLight};
     out.textures = Rhi::current_device().graphics().bake_atlas(command, out.err);
     if (!out.textures)
         return out;

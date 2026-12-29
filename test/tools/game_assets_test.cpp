@@ -189,4 +189,68 @@ TEST_F(GameAssets, RedirectedPackAncestorCannotVerifyOutsideContent) {
     fs::rename(outside, source);
     EXPECT_TRUE(VerifyGameAssets(root).empty());
 }
+TEST_F(GameAssets, KitPacksAreOptionalButNeverPartial) {
+    // No kit directory: the manifest is not even read.
+    EXPECT_TRUE(InstalledKitPacks(root).empty());
+    makePack();
+    const std::string location = "game-assets/kits/plants/2.1.0";
+    const auto pin = [&](const std::string& directory) {
+        write(fs::path(location) / "kit.json", "{}");
+        manifest["packs"]["plants-kit"] = {
+            {"version", "2.1.0"},
+            {"install_dir", directory},
+            {"required", true},
+            {"files",
+             {{{"path", "kit.json"},
+               {"size", 2},
+               {"sha256", AssetFileSha256(root / location / "kit.json")}}}}};
+        writeManifest();
+    };
+    pin(location);
+    // The tree pack is not a kit and stays out of the list.
+    const auto packs = InstalledKitPacks(root);
+    ASSERT_EQ(packs.size(), 1u);
+    EXPECT_EQ(packs[0].id, "plants-kit");
+    EXPECT_EQ(packs[0].directory, root / location);
+
+    write(fs::path(location) / "kit.json", "[]");
+    EXPECT_THROW(InstalledKitPacks(root), std::runtime_error);
+    write(fs::path(location) / "kit.json", "{}");
+    write(fs::path(location) / "extra.txt", "x");
+    EXPECT_THROW(InstalledKitPacks(root), std::runtime_error);
+    fs::remove(root / location / "extra.txt");
+    EXPECT_EQ(InstalledKitPacks(root).size(), 1u);
+
+    // A path that does not follow <name>/<version> is a bad pin, not an absent kit.
+    pin("game-assets/kits/plants/../plants/2.1.0");
+    EXPECT_THROW(InstalledKitPacks(root), std::runtime_error);
+    pin(location);
+    fs::remove_all(root / location);
+    EXPECT_TRUE(InstalledKitPacks(root).empty());
+}
+
+TEST_F(GameAssets, KitPackFileLimitIs1024) {
+    const std::string location = "game-assets/kits/plants/2.1.0";
+    auto files = nlohmann::json::array();
+    const auto add = [&](int index) {
+        const auto name = "p" + std::to_string(index);
+        write(fs::path(location) / name, "x");
+        files.push_back(
+            {{"path", name}, {"size", 1}, {"sha256", AssetFileSha256(root / location / name)}});
+    };
+    const auto pin = [&] {
+        manifest["packs"]["plants-kit"] = {
+            {"version", "2.1.0"}, {"install_dir", location}, {"files", files}};
+        writeManifest();
+    };
+    makePack();
+    for (int index = 0; index < 1024; ++index)
+        add(index);
+    pin();
+    EXPECT_EQ(InstalledKitPacks(root).size(), 1u);
+    add(1024);
+    pin();
+    EXPECT_THROW(InstalledKitPacks(root), std::runtime_error);
+}
+
 } // namespace

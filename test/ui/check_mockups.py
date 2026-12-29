@@ -15,18 +15,17 @@ VIEWS = ("main_menu world_selection world_creation settings_graphics settings_ac
 
 MATRIX = ("main_menu world_selection world_creation preview progress overwrite delete "
           "settings_display settings_graphics settings_audio settings_controls "
-          "settings_accessibility pause hud gallery photo_mode verdict codex toast error "
+          "settings_accessibility pause hud toast error "
           "loading developer").split()
 SIZES = ((800, 600), (1280, 720), (1920, 1080), (2560, 1440))
 PANELS = set(("folio library creation-panel preview-section settings-panel pause-panel "
-              "gallery-container verdict-panel codex-panel modal notification photo-readout "
-              "hud-corner hud-objective hud-tutorial hud-farming").split())
+              "modal notification "
+              "hud-corner hud-texture hud-farming").split())
 ANCHORS = {
     "main_menu": "new_world_btn", "world_selection": "load_selected_btn",
     "world_creation": "world_name", "preview": "customize_body", "progress": "progress_bar",
     "overwrite": "confirm_overwrite_btn", "delete": "confirm_delete_preset_btn",
-    "hud": "farm_inv", "pause": "resume_btn", "gallery": "gallery_grid",
-    "photo_mode": "ro_ev", "verdict": "verdict_note", "codex": "codex_list",
+    "hud": "farm_inv", "pause": "resume_btn",
     "error": "notification_text", "toast": "notification_text",
     **{f"settings_{page}": f"page_{page}" for page in
        ("display", "graphics", "audio", "controls", "accessibility")},
@@ -140,9 +139,6 @@ def check_layout(data, theme, report, matrix=False):
             for control in ("setting_theme_id", "setting_text_scale", "setting_reduced_motion"):
                 if not ids.get(control, {}).get("interactive"):
                     report("skin", f"missing {control}")
-        if screen in ("verdict", "codex") and not any(
-                "rating" in n["classes"].split() for n in nodes if n["tag"] == "img"):
-            report("skin", "missing rating icons")
 
     def overlaps(a, b):
         return all(min(a[d] + a[k], b[d] + b[k]) - max(a[d], b[d]) > 2

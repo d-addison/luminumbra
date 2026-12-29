@@ -12,6 +12,9 @@ compile_commands.json
 
 # Generated assets
 data/**/*.lmesh
+# Compiled meshes that normal play loads ship from the source tree, so they are
+# tracked. asset_processor_round_trip_test rebuilds each one and compares bytes.
+!data/models/creatures/grovestrider/grovestrider.lmesh
 
 # Runtime and local state
 imgui.ini

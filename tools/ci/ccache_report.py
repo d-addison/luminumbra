@@ -115,7 +115,7 @@ def summarize(counters: Mapping[str, int]) -> dict:
 
 
 def parse_log(lines: Iterable[str]) -> dict:
-    """Attribute unsupported options and PCH failures to the input file.
+    """Attribute unsupported options, PCH and preprocessing failures to the input file.
 
     Events can precede the source. Keep a source slot per invocation and resolve
     events after reading it; a start marker separates invocations reusing a PID.
@@ -125,6 +125,7 @@ def parse_log(lines: Iterable[str]) -> dict:
     events: list[tuple[str | None, list[str]]] = []
     options: dict[str, list[str]] = {}
     pch_inputs: list[str] = []
+    failed: list[list[str]] = []
     for line in lines:
         match = _LOG_LINE.match(line.rstrip("\r\n"))
         if not match:
@@ -143,12 +144,17 @@ def parse_log(lines: Iterable[str]) -> dict:
             continue
         if message == "Result: could_not_use_precompiled_header":
             events.append((None, inputs.setdefault(pid, ["?"])))
+        elif message == "Result: preprocessor_error":
+            failed.append(inputs.setdefault(pid, ["?"]))
     for option, source in events:
         if option is None:
             pch_inputs.append(source[0])
         else:
             options.setdefault(option, []).append(source[0])
-    return {"unsupported_options": options, "pch_inputs": pch_inputs}
+    parsed = {"unsupported_options": options, "pch_inputs": pch_inputs}
+    if failed:
+        parsed["preprocessor_inputs"] = [source[0] for source in failed]
+    return parsed
 
 
 def render_markdown(label: str, summary: Mapping, log: Mapping | None, max_percent: float,
@@ -188,6 +194,11 @@ def render_markdown(label: str, summary: Mapping, log: Mapping | None, max_perce
         if log["pch_inputs"]:
             examples = ", ".join(f"`{source}`" for source in log["pch_inputs"][:sample_limit])
             out.append(f"Could not use precompiled header: {len(log['pch_inputs'])} calls, e.g. {examples}")
+            out.append("")
+        if log.get("preprocessor_inputs"):
+            sources = log["preprocessor_inputs"]
+            examples = ", ".join(f"`{source}`" for source in sources[:sample_limit])
+            out.append(f"Preprocessing failed: {len(sources)} calls, e.g. {examples}")
             out.append("")
     return "\n".join(out)
 

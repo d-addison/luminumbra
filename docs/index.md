@@ -27,6 +27,7 @@ publication order remains a deterministic function of simulation inputs.
 - [Architecture](architecture.md) — layer ownership and dependency boundaries.
 - [Development and testing](development.md) — toolchains, CMake presets, test tiers, and local validation.
 - [Known limitations](known-limitations.md) — honest inventory of current engine boundaries.
+- [Player guide](@ref player-guide), [server host guide](@ref server-host-guide), [modder guide](@ref modder-guide) — what works today and what is planned.
 - [Generated roadmap](roadmap-generated.md) — milestone dependency graph (`tools/roadmap/generate_roadmap.py`).
 
 ### World, Terrain & Distant Simulation
@@ -35,6 +36,8 @@ publication order remains a deterministic function of simulation inputs.
 - [Distant world and distant simulation contract](distant-world.md) — 16 km volumetric far representation, active regions, and performance contract.
 - [Pristine terrain pages and the 16 km ladder](@ref far-pristine-pages) — count-bounded cave depth extensions.
 - [Far authority overlay](far-authority-overlay.md) — `FSV1` byte layout, limits, and refusal table for edit-baked far bricks.
+- [Far-range audit](@ref far-range-audit) — limits beyond 16 km and a proposed order of work.
+- [DirectStorage comparison](@ref directstorage-comparison) — unmeasured paper study of streaming I/O.
 
 ### Rendering, Authoring & Verification
 - [Rendering backend proposal](@ref rendering-backend-proposal) — production API comparison and staged OpenGL migration parity gates.
@@ -77,5 +80,5 @@ build/debug/bin/luminumbra_client_app --no-audio
 build/debug/bin/luminumbra_server_app --smoke --root . --preset default --seed 1337 --ticks 90 --autosave-ticks 30
 ```
 
-Luminumbra builds its engine and applications together from one tree (`v0.3.2` released,
-`v0.3.3` in preparation); a stable installed third-party SDK/ABI is planned for later milestones.
+Luminumbra builds its engine and applications together from one tree (`v0.3.3` released,
+`v0.4.0` in preparation); a stable installed third-party SDK/ABI is planned for later milestones.

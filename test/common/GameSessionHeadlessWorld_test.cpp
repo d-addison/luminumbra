@@ -141,9 +141,11 @@ using Luminumbra::world::WorldConfigValidationResult;
 
 using Luminumbra::TestSupport::AdoptRegionGoldenChunk;
 using Luminumbra::TestSupport::ClockTestPlant;
+using Luminumbra::TestSupport::ExpectExploredLand;
 using Luminumbra::TestSupport::ExpectSameWorldHash;
 using Luminumbra::TestSupport::HeadlessRoot;
 using Luminumbra::TestSupport::ReadClockTestFile;
+using Luminumbra::TestSupport::SavedMemberWithoutExploredLand;
 using Luminumbra::TestSupport::SessionWorldHash;
 using Luminumbra::TestSupport::SessionWorldSubHashes;
 using Luminumbra::TestSupport::SourcePresetPath;
@@ -2040,7 +2042,7 @@ TEST_P(SavedWorldPresetTest, UnmarkedLegacySaveUsesFrozenPresetAndEmbedsItOnResa
     WriteSavedPresetTestJson(save / "world_info.json",
                              {{"container_version", 2},
                               {"terrainGenerationRevision", 1},
-                              {"authorityRulesRevision", 25},
+                              {"authorityRulesRevision", 26},
                               {"worldType", "default"}});
     ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(save, [] { return true; }));
     const auto before = SavedPresetTestDiskBytes(Root().path());
@@ -4319,7 +4321,7 @@ TEST(GameSessionHeadlessWorldTest, ExplicitlyDisabledKeepsLegacyMetadataBytesAnd
         {"terrainMesherRevision", 1},
         {"renderCalendar", WorldClock(0, Luminumbra::world::WorldCalendar{}).calendar_metadata()},
         {"terrainGenerationRevision", 1},
-        {"authorityRulesRevision", 25},
+        {"authorityRulesRevision", 26},
         {"presetFormat", 1},
         {"presetIdentity",
          P::StableChecksum(
@@ -8217,6 +8219,7 @@ TEST(GameSessionHeadlessWorldTest, PopulatedEvolutionBoundsAuthorityPreparationA
     const auto depth_before = flowing->water_depth_mm;
     std::uint64_t max_water_inputs = 0, max_capture_inputs = 0;
     bool observed_flow = false;
+    session.SetSimBudgetTelemetryEnabled(true);
     for (std::uint64_t tick = 0; tick < ticks; ++tick) {
         SCOPED_TRACE(tick);
         const auto snapshots = world->authority_snapshot_resident_visits();
@@ -8241,6 +8244,18 @@ TEST(GameSessionHeadlessWorldTest, PopulatedEvolutionBoundsAuthorityPreparationA
     }
     const auto resident_tick_visits =
         world->authority_snapshot_resident_visits() - resident_visits_before_ticks;
+    // Region phases are attributed on every tick instead of leaking into a neighbouring stage.
+    const auto& budget = session.GetSimBudgetTelemetry();
+    using luminumbra::simulation::SimRegionStage;
+    for (const auto stage : {SimRegionStage::RegionSchedule, SimRegionStage::FieldPages}) {
+        SCOPED_TRACE(static_cast<int>(stage));
+        EXPECT_EQ(budget.Summarize(stage).samples, ticks);
+    }
+    EXPECT_GT(budget.Summarize(SimRegionStage::RegionSchedule).work_total, 0u);
+    // This profile drives its water from the test above, so the session has no water phase.
+    // RegionalWaterSession.BudgetMeasuresEveryRegionPhaseOnEveryTick covers a session that has one.
+    EXPECT_EQ(budget.Summarize(SimRegionStage::RegionalWater).samples, 0u);
+    session.SetSimBudgetTelemetryEnabled(false);
     EXPECT_TRUE(observed_flow);
     EXPECT_NE(flowing->water_depth_mm, depth_before);
     EXPECT_GT(max_water_inputs, 0u);
@@ -10366,7 +10381,7 @@ void WriteSessionFieldInput(const GameSession& session,
     ledger.mark_edited(kFieldOwner, session.GetWorldClock());
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 25}};
+                               {"authorityRulesRevision", 26}};
     session.GetWorldClock().write_metadata(metadata);
     // Field pages are indexed-envelope members, so the fixture is committed through a transaction.
     P::WorldSaveService::SaveFactsScope facts(directory);
@@ -10766,7 +10781,7 @@ void LoadScheduledFieldFixture(GameSession& session,
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 25}};
+                               {"authorityRulesRevision", 26}};
     WorldClock(ledger.tick()).write_metadata(metadata);
     {
         P::WorldSaveService::SaveFactsScope facts(input);
@@ -11549,6 +11564,48 @@ TEST(GameSessionHeadlessWorldTest, EnteringRegionSeedsAtAbsoluteEpoch) {
     ASSERT_FALSE(session.GetRegionSchedulerFault());
     EXPECT_EQ(session.GetFieldPages().serialize(), fields.serialize());
     EXPECT_EQ(session.GetActiveRegionLedger().completed_work(), work);
+}
+
+TEST(GameSessionHeadlessWorldTest, ScheduledFieldTicksReusePagesAndSeedTargets) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    const RegionKey frozen{1, 0};
+    auto ledger = ScheduledFieldLedger(
+        31, {{kFieldOwner, RegionState::Active}, {frozen, RegionState::Frozen}});
+    FieldPageState fields;
+    ASSERT_TRUE(fields.activate_region(kFieldOwner, 1337, 0));
+    ASSERT_TRUE(fields.activate_region(frozen, 1337, 0));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+    std::uint64_t allocations = 0, target_cells = 0, field_steps = 0;
+    session.SetSimBudgetTelemetryEnabled(true);
+    // Every tick stays inside one seed epoch (32..39), so targets are generated once.
+    for (std::uint64_t tick = 32; tick < 40; ++tick) {
+        SCOPED_TRACE(tick);
+        ledger = session.GetActiveRegionLedger();
+        const auto schedule =
+            ledger.schedule(WorldClock(tick), std::span<const Luminumbra::Vec3>{});
+        const auto work = StepExpectedAmbient(fields, ledger, schedule.due, tick);
+        field_steps += work.empty() ? 0u : 1u;
+        TickOnce(session);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        EXPECT_EQ(session.GetFieldPages().pages(), fields.pages());
+        const auto& buffers = session.GetScheduledFieldBuffers();
+        if (tick == 32) {
+            allocations = buffers.page_allocations;
+            target_cells = buffers.target_cells;
+            ASSERT_GT(allocations, 0u);
+            ASSERT_GT(target_cells, 0u);
+        }
+        EXPECT_EQ(buffers.page_allocations, allocations);
+        EXPECT_EQ(buffers.target_cells, target_cells);
+    }
+    EXPECT_GT(field_steps, 1u);
+    EXPECT_GT(session.GetSimBudgetTelemetry()
+                  .Summarize(luminumbra::simulation::SimRegionStage::FieldPages)
+                  .work_total,
+              0u);
 }
 
 TEST(GameSessionHeadlessWorldTest, RefusedActivationPublishesNoPagesOrWork) {
@@ -14946,7 +15003,7 @@ void CheckLegacyEnergyCapacityAdmission(bool oversized) {
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 25}};
+                               {"authorityRulesRevision", 26}};
     WorldClock(31).write_metadata(metadata);
     ASSERT_TRUE(
         P::WorldSaveService::write_file_durably(input / "world_info.json", metadata.dump()));
@@ -17561,6 +17618,10 @@ TEST(GameSessionHeadlessWorldTest, FoliagePrePrepareFaultRestoresNewlyScheduledO
     EnableSnapshotSession(reference, root, jobs);
     ASSERT_TRUE(reference.LoadWorld(session.GetMetadata().worldId));
     ASSERT_TRUE(reference.LoadWorldStateFrom(expected));
+    // The fault rolls back the field owners, not the land that the anchor visited before it.
+    reference.RecordExploredAreas(anchors);
+    ASSERT_FALSE(session.GetExploredAreas().empty());
+    EXPECT_EQ(session.GetExploredAreas().areas(), reference.GetExploredAreas().areas());
     const auto reference_save = root.path() / "new-owner-reference-save";
     ASSERT_TRUE(reference.SaveWorldStateTo(reference_save));
     EXPECT_EQ(SavedPresetTestDiskBytes(recovery), SavedPresetTestDiskBytes(reference_save));
@@ -19618,7 +19679,7 @@ void CheckPlantOnlyHistoryLoad(
     fs::create_directories(input);
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 25}};
+                               {"authorityRulesRevision", 26}};
     clock.write_metadata(metadata);
     auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, ledger.next_persistent_id());
     {
@@ -19767,7 +19828,7 @@ void CheckStampedHistoryLoad(StampEvidence evidence) {
     // Saves without the terrain generation marker are refused as obsolete.
     nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 25}};
+                               {"authorityRulesRevision", 26}};
     clock.write_metadata(metadata);
     const auto snapshot = Foliage::BuildPlantEntitySnapshot(plants, ledger.next_persistent_id());
     {
@@ -20780,6 +20841,16 @@ using Luminumbra::Client::AttachMissingCreatureBodies;
 using Luminumbra::Components::CreaturePhysicsComponent;
 } // namespace
 
+TEST_F(CreatureAttachmentTest, OnlyTheSessionMayAttachRegionalControllers) {
+    const auto regional = AddCreature();
+    registry.emplace<Luminumbra::Components::CreatureRegionComponent>(regional, 1u, 0, 0, 0u);
+    const auto local = AddCreature();
+    AttachMissingCreatureBodies(&physics, registry, cursor);
+    EXPECT_FALSE(registry.all_of<CreaturePhysicsComponent>(regional));
+    EXPECT_TRUE(registry.all_of<CreaturePhysicsComponent>(local));
+    EXPECT_EQ(physics.avatar_character_slot_count(), 1u);
+}
+
 TEST_F(CreatureAttachmentTest, CreatureAttachmentSkipsRefusalsWithinAnIndependentAttemptBudget) {
     FillHorizon();
     const auto refused = AddCreature({2248, 10000, 8});
@@ -20908,6 +20979,16 @@ TEST_F(CreatureAttachmentTest, CreatureAttachmentCursorResetsAfterShrinkAndClear
     const auto newborn = AddCreature();
     AttachMissingCreatureBodies(&physics, registry, cursor);
     EXPECT_TRUE(registry.all_of<CreaturePhysicsComponent>(newborn));
+}
+
+TEST_F(CreatureAttachmentTest, CreatureAttachmentLeavesRegionOwnedCreaturesToTheirRegion) {
+    const auto owned = AddCreature();
+    const auto ambient = AddCreature();
+    registry.emplace<Luminumbra::Components::CreatureRegionComponent>(owned);
+    AttachMissingCreatureBodies(&physics, registry, cursor);
+    EXPECT_FALSE(registry.all_of<CreaturePhysicsComponent>(owned));
+    EXPECT_TRUE(registry.all_of<CreaturePhysicsComponent>(ambient));
+    EXPECT_EQ(physics.avatar_character_slot_count(), 1u);
 }
 
 TEST_F(CreatureAttachmentTest, CreatureAttachmentDefaultCreationBudgetIsFour) {
@@ -22069,11 +22150,15 @@ TEST(GameSessionHeadlessWorldTest, DormantHostProfileMatchesDevelWorldHashAndExa
     for (const auto& entry : fs::recursive_directory_iterator(save)) {
         if (!entry.is_regular_file())
             continue;
+        if (entry.path() == save / P::kExploredAreaPath)
+            continue;
         ++files;
-        EXPECT_EQ(ReadClockTestFile(entry.path()),
+        EXPECT_EQ(SavedMemberWithoutExploredLand(entry.path()),
                   Luminumbra::TestSupport::ExpectedRegionMember(fixture, entry.path().filename()));
     }
     EXPECT_EQ(files, 4u);
+    // The one position above is the only land visited, and it changes no other member.
+    ExpectExploredLand(save, std::array{Luminumbra::Vec3(20000, 0, 20000)});
     EXPECT_FALSE(fs::exists(P::WorldSaveService::active_regions_path(save)));
     const auto profile_save = root.path() / "profile-golden-save";
     ASSERT_TRUE(expected.SaveWorldStateTo(profile_save));

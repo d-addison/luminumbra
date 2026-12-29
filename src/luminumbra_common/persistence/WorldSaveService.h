@@ -1,6 +1,7 @@
 #pragma once
 #include "AuthorityContributor.h"
 #include "FarOverlaySave.h"
+#include "SaveFormatRegistry.h"
 #include "SaveWorkCounts.h"
 
 #include "SaveTransaction.h"
@@ -22,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -56,6 +58,12 @@ std::string ValidateContainerIdentities(const Containers::ContainerSnapshot& con
                                         const world::GroundObjectStore& ground,
                                         const Ecs::EntityRegistrySnapshot& plants,
                                         const luminumbra::ai::CreatureSnapshot& creatures);
+// The same check for callers that already hold the other persistent ids of the session.
+std::string ValidateContainerIdentities(const Containers::ContainerSnapshot& containers,
+                                        const world::ActiveRegionLedger& ledger,
+                                        const world::GroundObjectStore& ground,
+                                        const Ecs::EntityRegistrySnapshot& plants,
+                                        std::set<std::uint64_t> ids);
 
 // Admission shared by legacy migration, regional resolution and terrain-less reads.
 // Active grids must be complete; dormant grids may retain bounded integer truth.
@@ -119,6 +127,8 @@ struct AuthorityRuntimeHashes {
     // Additional canonical state. Contributors must outlive the capture. The legacy
     // clock is already represented in ecology and must not be registered here.
     AuthorityContributorRegistry contributors{};
+    // Canonical bytes of the required registered components; empty when there are none.
+    std::string components{};
 };
 
 // Each legacy consumer selects its own quantity from the same immutable observation.
@@ -296,8 +306,7 @@ public:
                                           std::vector<std::string>* errors = nullptr,
                                           CreatedWorldArtifacts* artifacts = nullptr);
     static constexpr const char* kObsoleteWorldMessage =
-        "This world predates the v0.3.0 format and cannot be opened. Create a new world; migration "
-        "is not supported.";
+        FormatGate{}.stable() ? kPreStableSaveMessage : kLegacyObsoleteMessage;
 
     static constexpr const char* kObsoleteTerrainMessage =
         "This world predates the current terrain generation and cannot be opened. Create a new "

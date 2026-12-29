@@ -15,10 +15,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 11729,
+      "bytes": 11260,
       "license": "MIT",
       "path": "data/audio/sfx_main.bank.json",
-      "sha256": "cbab1dc6eed7613c179cc85fb2da56ca6f9606796b7f17741ecef2f2d20191ca",
+      "sha256": "25ebc2333c6b2b7ec513c269719340e16ef5ee113181696e6282a53b2810775b",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -29,10 +29,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 5427,
+      "bytes": 5550,
       "license": "MIT",
       "path": "data/common/albedo_calibration_reference.json",
-      "sha256": "9bf03a8ee6198227d204620bb05efcf0bd50f08eaf0495e845ea1e2f2488d1b3",
+      "sha256": "f7c62a9067e8e49d4477faacbd31dbe389f7f8659c5926fc03cf4b69ccf454e0",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -64,52 +64,59 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 225,
+      "bytes": 4843,
+      "license": "MIT",
+      "path": "data/common/creatures/presentation.json",
+      "sha256": "a45f485a2e0feedaac93132c523246de9197191c10c08b3e96ea39da598a2619",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 250,
       "license": "MIT",
       "path": "data/common/creatures/species/ashen_corvid.json",
-      "sha256": "e5325cff63b96a8f5f0cae1aee10737ef95d70bcfa3b5c4df78f6b007a890821",
+      "sha256": "61d5b9935cdc1cd47e3b39b6b9737dc046916dcc5bb33a7cb3edf058b2f3bf9f",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 212,
+      "bytes": 222,
       "license": "MIT",
       "path": "data/common/creatures/species/dusk_heron.json",
-      "sha256": "10b33b78e63b5f826112f23d6dca0b3e0821dbd7365da00b7ac793fd56806665",
+      "sha256": "bf0f659a24eb87de25548d525102cd48b7c62c8f1d50ad2b5043582530ce5c6d",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 213,
+      "bytes": 225,
       "license": "MIT",
       "path": "data/common/creatures/species/ember_skink.json",
-      "sha256": "6fe82083552b1537da8b7faa75bf42a2a9b912ded911a069152700c7e420a1d4",
+      "sha256": "d7fb97ab663aa24060238e12519132b775b39ec4937f833aa17ebb9ee9e70633",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 218,
+      "bytes": 230,
       "license": "MIT",
       "path": "data/common/creatures/species/glimmer_finch.json",
-      "sha256": "10c633e94f582ae3a02e614f0a743ae49f0888a29954de74e3bc62d3b6f6a75a",
+      "sha256": "89ee60060bc861281517ea7135926c716188e0bb726d32cfdd5d3674fd00b5ab",
       "source": "Luminumbra first-party runtime data"
     },
     {
       "bytes": 261,
       "license": "MIT",
       "path": "data/common/creatures/species/gloomstalker.json",
-      "sha256": "a66048fd353ad048c98f59eeb7dba4a7c3479f7a27e0c9957da20a9978bb4615",
+      "sha256": "d6a7fcdc6b16f5c260479b7e22ddd4bb1841a8baa3ef40f08229a8787ff59e18",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 217,
+      "bytes": 242,
       "license": "MIT",
       "path": "data/common/creatures/species/grovestrider.json",
-      "sha256": "6cff465b33c4f88b3f61f380a7b55a3da4b7fb0300334a1703bcf85db8a83a6c",
+      "sha256": "8589a6b529310c32af03cb2edd70744f6048e7ae304c73d46960f8c0bf52040c",
       "source": "Luminumbra first-party runtime data"
     },
     {
       "bytes": 261,
       "license": "MIT",
       "path": "data/common/creatures/species/lumen_moth.json",
-      "sha256": "07023f664a34480e961b1e8a3a690f0b052a149a98ef1e7989383f3acc449bf0",
+      "sha256": "716092be8efc0fd3df18dc3a325190dbbf0b8a0d26d19464c83c47c34fcf6107",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -120,17 +127,17 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 271,
+      "bytes": 272,
       "license": "MIT",
       "path": "data/common/creatures/species/ridgeback_stalker.json",
-      "sha256": "ece57d1605eea446a1754a2d5fae0d3f44f5d78ca0f082089b8255bb67170133",
+      "sha256": "0727b4e8c75c5a8dc6c1d0d9c79eac12a62dc588b9d1b9ef2a5275a4d3fb4298",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 214,
+      "bytes": 224,
       "license": "MIT",
       "path": "data/common/creatures/species/tide_grazer.json",
-      "sha256": "0a1f34630a74ed8dce3d7d067e3122968cc1ea20ddd71b54d0947488160ab3f3",
+      "sha256": "070228ff1218465a4c1b4e5a968a1e23f8d1b6fa80e5819cb7e00b90f6772622",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -162,6 +169,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 2208,
+      "license": "MIT",
+      "path": "data/common/game/systems.json",
+      "sha256": "60c6e087361c17e00f6954307939fe193ee25af82d77828d8579cd2a2481da86",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 189,
       "license": "MIT",
       "path": "data/common/items/items.json",
@@ -169,10 +183,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 3729,
+      "bytes": 3690,
       "license": "MIT",
       "path": "data/common/materials.json",
-      "sha256": "c72cc83fb8c352e283b9bdfbcd8ce2d7367dc7edf418fe54b612f8a05eb51ec6",
+      "sha256": "4b0bd6994599a563ddd3a5795c458452f80084ca83123ac0ae80b50d6e5d0f7f",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -183,10 +197,45 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 600,
+      "license": "MIT",
+      "path": "data/common/particles/biome_dust.json",
+      "sha256": "209da14467a11c9f13dc6e41ae90c81945273f94f9e99d207d1b2f63c4798351",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 593,
+      "license": "MIT",
+      "path": "data/common/particles/biome_frost.json",
+      "sha256": "57a745128fd41bc3320b727ba9543cc9e4209d9089953bd6bb1403547f534f0d",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 344,
+      "license": "MIT",
+      "path": "data/common/particles/biome_motes.json",
+      "sha256": "5ba2ea8302b63ae9128f6ee9a4bf8cd5364cb2e746cc026b48d1e4f319a79ea9",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 604,
+      "license": "MIT",
+      "path": "data/common/particles/biome_pollen.json",
+      "sha256": "4299add9771ee1e611c54e3b57f2da5012fa424cca0a546da46559b811c94fe1",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 541,
       "license": "MIT",
       "path": "data/common/particles/fixture_sparkle.json",
       "sha256": "3f623856817231614c2da0ea6f24b0eed6d44dc789a7234533599c410ea1ca20",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 558,
+      "license": "MIT",
+      "path": "data/common/particles/landmark_motes.json",
+      "sha256": "b3423aedfc69a219d0041fd0ac124340d2f69287a62e742c1e6b9924568d7d17",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -232,6 +281,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 2606,
+      "license": "MIT",
+      "path": "data/common/sim/distant_policy.json",
+      "sha256": "f8e6fe9096c5f5db7dd27d4ccbe363f07a6848e48237a41a15474bfe09fba50a",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 428,
       "license": "MIT",
       "path": "data/common/structures/cairn/cairn.json",
@@ -274,10 +330,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 5683,
+      "bytes": 3205,
       "license": "MIT",
       "path": "data/common/systems.json",
-      "sha256": "003630eed5e6b8f646b86143fdbeadae093fb69cab3f193bfe4da947c49e0eac",
+      "sha256": "07a3fa9fc0c04515a86d6414981848bacde606313078502b2adb472ac24304e7",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -365,10 +421,17 @@
       "source": "Lora"
     },
     {
-      "bytes": 4917,
+      "bytes": 4609,
       "license": "MIT",
       "path": "data/locales/en-US.json",
-      "sha256": "4a3a7775069648ef9c1504b67b14f0ce4df4e34c1489fdc874564a7331f7cc0b",
+      "sha256": "eecb1229cc922da784d3e546666b428689f582e842ebc5d6cec89eb23d093a1e",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 3831,
+      "license": "MIT",
+      "path": "data/models/creatures/grovestrider/grovestrider.gait.json",
+      "sha256": "256afd52ddcdf5b5a6d2c2ee26b37b40d7c51a133477bbc4a9c0dbc19b383d16",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -379,17 +442,24 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 228,
+      "bytes": 236,
       "license": "MIT",
       "path": "data/models/creatures/grovestrider/grovestrider.idle.lanim",
-      "sha256": "b902c9063c1bc8defcab1b4f1f44d99fd65d7fba3a8408e022b07899d50da254",
+      "sha256": "5bf3a44cabc900d68d13bd51cf7bf48827b73089cf44f456239d72f5420ab711",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 596,
+      "bytes": 7332,
+      "license": "MIT",
+      "path": "data/models/creatures/grovestrider/grovestrider.lmesh",
+      "sha256": "cf0d164a3800b0defa1b8b0321b4f832a504215fac0277a60b1a40a48b56d8eb",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 616,
       "license": "MIT",
       "path": "data/models/creatures/grovestrider/grovestrider.walk.lanim",
-      "sha256": "9844a51a9eba5e1f24abbc8af3407ea02cf6e566d3e9bb8b20f5af0185de39ef",
+      "sha256": "16cb8fcaa7d4d8f11aa44e38f22d1d9752c9b6aab24ad9b828a5146ada824380",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -435,564 +505,109 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 2006696,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/Gravel040.png",
-      "sha256": "5d982d0e91c40fda885c15293ab61e0ee528d32742a59b16d6320e42ada3d087",
-      "source": "ambientCG Gravel040"
-    },
-    {
-      "bytes": 2634,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/Gravel040_2K-PNG.mtlx",
-      "sha256": "95d50c3b72b9c6f8fb7e2a4488463d766fa6cf7f01d62b2538c6cc9b8ed00380",
-      "source": "ambientCG Gravel040"
-    },
-    {
-      "bytes": 2685,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/Gravel040_2K-PNG.usdc",
-      "sha256": "5b31da5ad2d529ef2ec4f510e4e9f4ab0f19a362eb2edf5ae24fcc3c40d9495f",
-      "source": "ambientCG Gravel040"
-    },
-    {
-      "bytes": 2915291,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/Gravel040_2K-PNG_AmbientOcclusion.png",
-      "sha256": "5ccee10bc06c96e82df375df6ad71f738a673f6005f47128d584d9edf3a2c77c",
-      "source": "ambientCG Gravel040"
-    },
-    {
-      "bytes": 7894954,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/Gravel040_2K-PNG_Color.png",
-      "sha256": "8681b9ed90b069443ea6305b9493e7a50e392914723d8e65e029484e4efa743b",
-      "source": "ambientCG Gravel040"
-    },
-    {
-      "bytes": 7035795,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/Gravel040_2K-PNG_Displacement.png",
-      "sha256": "c8119bf75ffe3280cebfd4abb86152a756b78123328df96f4d5cbb818162c595",
-      "source": "ambientCG Gravel040"
-    },
-    {
-      "bytes": 23356666,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/Gravel040_2K-PNG_NormalDX.png",
-      "sha256": "453fd94a0160479ccc9370dd55a8bc06e77bfc0c7f3e3a0a35a09ae00912d63b",
-      "source": "ambientCG Gravel040"
-    },
-    {
-      "bytes": 23361551,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/Gravel040_2K-PNG_NormalGL.png",
-      "sha256": "ca2eafc49fabe018d4b2dd706384f894cb12043691926476825dbcda514f72eb",
-      "source": "ambientCG Gravel040"
-    },
-    {
-      "bytes": 2662959,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/Gravel040_2K-PNG_Roughness.png",
-      "sha256": "3c868aea05b12db28d2136f6db09b8c4436006bc9f7e0d8594cf648c5884f4c3",
-      "source": "ambientCG Gravel040"
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/deepslate/deepslate_albedo_1024.ltex",
+      "sha256": "367562b99e72ed8c1e115a0cf75db2a68085cde31e7312e481d1894864ff7672",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/deepslate_albedo_1024.ltex",
-      "sha256": "ebcec04eaece24ebbd2c4463d14fe95227f5f195108b8f95a2faaedef9b78840",
-      "source": "ambientCG Gravel040"
-    },
-    {
-      "bytes": 349541,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/deepslate_albedo_256.ltex",
-      "sha256": "3ed08fb607206a49db6618d1ed4ca98453b422289170d6dfebbb60bc9494c2d2",
-      "source": "ambientCG Gravel040"
-    },
-    {
-      "bytes": 203865,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/deepslate_albedo_256.png",
-      "sha256": "7d6f8dcd68d188ec2343afd995310fb3658fe321615639f6797616ecd4d37992",
-      "source": "ambientCG Gravel040"
+      "license": "MIT",
+      "path": "data/textures/ground/deepslate/deepslate_normal_1024.ltex",
+      "sha256": "c1976e8463fd570a4ba0b9d9138e80fcdbc4278961ff927dbac5a97a85cad05b",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/deepslate_normal_1024.ltex",
-      "sha256": "a2953b233f1dac8e554cf996168467fd456d85a169694c451fa35c01cffed3d5",
-      "source": "ambientCG Gravel040"
-    },
-    {
-      "bytes": 349541,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/deepslate_normal_256.ltex",
-      "sha256": "7b609c373c209c9302b801f661d6a905887c95f77edaf47ed00980afde97ce51",
-      "source": "ambientCG Gravel040"
-    },
-    {
-      "bytes": 229634,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/deepslate_normal_256.png",
-      "sha256": "8be0e10e8dd277c078ddc40356d0809eef7bda1f2f3a18b8a93cf119d70052f9",
-      "source": "ambientCG Gravel040"
+      "license": "MIT",
+      "path": "data/textures/ground/deepslate/deepslate_roughness_1024.ltex",
+      "sha256": "4ae627f888db695632c245df186ae558071c231e0ab0394c445c12be7838ce63",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/deepslate/deepslate_roughness_1024.ltex",
-      "sha256": "0f323d8a433febb42e2fb694e356f16fc578d332d6a904d40b1b1438b9ea28f6",
-      "source": "ambientCG Gravel040"
-    },
-    {
-      "bytes": 2035211,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/Grass003.png",
-      "sha256": "ead678b448ab5e582e7ea57feb9a36679e6958e212eea252d77280e71bad55ac",
-      "source": "ambientCG Grass003"
-    },
-    {
-      "bytes": 2618,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/Grass003_2K-PNG.mtlx",
-      "sha256": "8cf33ef3a83bc2b70faee761cf8d78a56a48d1be5ee1f953d1a788f8b0fca506",
-      "source": "ambientCG Grass003"
-    },
-    {
-      "bytes": 2606,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/Grass003_2K-PNG.usdc",
-      "sha256": "9c55f78174a1b2eae3fe207830b91dfe4539700b796678409fc5cafd76499163",
-      "source": "ambientCG Grass003"
-    },
-    {
-      "bytes": 3509782,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/Grass003_2K-PNG_AmbientOcclusion.png",
-      "sha256": "da58f6d42d9f47ee0a45b39580c5e683de7969e0b463ac1e5ecd244a7278ab97",
-      "source": "ambientCG Grass003"
-    },
-    {
-      "bytes": 7357632,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/Grass003_2K-PNG_Color.png",
-      "sha256": "7fb96658a3e7177a8a24e7443cc5f822c9f653feb0678b5692bd3104d5ad1408",
-      "source": "ambientCG Grass003"
-    },
-    {
-      "bytes": 7906742,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/Grass003_2K-PNG_Displacement.png",
-      "sha256": "62d9a6da1bf957710976ca57c7718ccf355ebabe6b8190ddece67b994828d317",
-      "source": "ambientCG Grass003"
-    },
-    {
-      "bytes": 24277745,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/Grass003_2K-PNG_NormalDX.png",
-      "sha256": "cec36b0ef919056a67736853429b8d99329857ca81981bbb73acf9c5d8dd5ed2",
-      "source": "ambientCG Grass003"
-    },
-    {
-      "bytes": 24276761,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/Grass003_2K-PNG_NormalGL.png",
-      "sha256": "ca64538800cf9d494c3750d5827a118741032bcd46d054d92eed1d9ab81a4c40",
-      "source": "ambientCG Grass003"
-    },
-    {
-      "bytes": 3271269,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/Grass003_2K-PNG_Roughness.png",
-      "sha256": "3ff11e44033d7df201cd2e02f2711b9adc4e1c0d072e545c0eba7d6db39d129f",
-      "source": "ambientCG Grass003"
+      "license": "MIT",
+      "path": "data/textures/ground/grass/grass_albedo_1024.ltex",
+      "sha256": "cda2dfc9b71ed6aaa1c60071086b2a9654e1eec3867997d4348a53a77149c947",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/grass_albedo_1024.ltex",
-      "sha256": "fd2d0acf89c1aaf652eeee3b4eb5bd43e14be06fb26df8cf5ce2f5efc40131ec",
-      "source": "ambientCG Grass003"
-    },
-    {
-      "bytes": 349541,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/grass_albedo_256.ltex",
-      "sha256": "da55d3d984996c7effc38f192107d53c2f5c423d728e3fd9de6603f3f43028d9",
-      "source": "ambientCG Grass003"
-    },
-    {
-      "bytes": 205987,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/grass_albedo_256.png",
-      "sha256": "fc9dcfcbbb5c29aef4cdfe4fc2766785dd52a82f7b15ca0b72e168bd1c04eafa",
-      "source": "ambientCG Grass003"
+      "license": "MIT",
+      "path": "data/textures/ground/grass/grass_normal_1024.ltex",
+      "sha256": "daf469347cc652ef916b8db57529af98949f479fba54b14731757a0ed892a8c1",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/grass_normal_1024.ltex",
-      "sha256": "d8ac8ef58b1e891c7f2850b9421e8d37ef49cfa8e986b236e60b0f4bc7474c1a",
-      "source": "ambientCG Grass003"
-    },
-    {
-      "bytes": 349541,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/grass_normal_256.ltex",
-      "sha256": "39ea6eed28d2713f8e1674a608da506c45c90d0b14be9ffd2c33f6ba73ffa4fb",
-      "source": "ambientCG Grass003"
-    },
-    {
-      "bytes": 234332,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/grass_normal_256.png",
-      "sha256": "c1efc37db5ec1189ab57772fded7a87226b879aadade5e5c75276c9ffdbba8fc",
-      "source": "ambientCG Grass003"
+      "license": "MIT",
+      "path": "data/textures/ground/grass/grass_roughness_1024.ltex",
+      "sha256": "20ff86732e3084acf50249fd16912f1ef0ad11190e2dd059764b3c7246e7c5f7",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/grass/grass_roughness_1024.ltex",
-      "sha256": "10a18314e1f34ebf510ce6c3cc84f5b311047c2f08db1db5d25eb37b55fc31d5",
-      "source": "ambientCG Grass003"
-    },
-    {
-      "bytes": 1446567,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/Rock028.png",
-      "sha256": "bedc26521ba3ba7a709a3ffa573ad67f22e574976492300c757780d90a733e9a",
-      "source": "ambientCG Rock028"
-    },
-    {
-      "bytes": 2602,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/Rock028_2K-PNG.mtlx",
-      "sha256": "7b039be9d33de3cfdeb03496b8c097b71ae84ee12c8c739486bc536440f6255a",
-      "source": "ambientCG Rock028"
-    },
-    {
-      "bytes": 2629,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/Rock028_2K-PNG.usdc",
-      "sha256": "2a8d363c15946f7c20d49bc1dac95f0be56bb7833dfea8a685d4aae8580de2d4",
-      "source": "ambientCG Rock028"
-    },
-    {
-      "bytes": 1732471,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/Rock028_2K-PNG_AmbientOcclusion.png",
-      "sha256": "c82a90361c76871dbbba2fe1b032e9af498ffd1bb0d9f0a5ed3fa2eae4532c4b",
-      "source": "ambientCG Rock028"
-    },
-    {
-      "bytes": 8809577,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/Rock028_2K-PNG_Color.png",
-      "sha256": "a1268cdfe9850ea1c254e1a65ad44e1da5258b7b40745772a691f99efa833fa2",
-      "source": "ambientCG Rock028"
-    },
-    {
-      "bytes": 5737314,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/Rock028_2K-PNG_Displacement.png",
-      "sha256": "f9443e77158da58ec271a6f770ed63079e0a0abe55cdbd8baaaa8098607cffc2",
-      "source": "ambientCG Rock028"
-    },
-    {
-      "bytes": 24262024,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/Rock028_2K-PNG_NormalDX.png",
-      "sha256": "ab4059ba7a0f0fd1982f6ed17eee905bf52cb1dd71ed59399854759e4cda0e92",
-      "source": "ambientCG Rock028"
-    },
-    {
-      "bytes": 24261334,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/Rock028_2K-PNG_NormalGL.png",
-      "sha256": "363d15b320d6881a4101a16c7dec71012ca267fa1779f7ff79005db88b1e5ca6",
-      "source": "ambientCG Rock028"
-    },
-    {
-      "bytes": 2565338,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/Rock028_2K-PNG_Roughness.png",
-      "sha256": "fba94ab82d413015dda1ed55c29721e18cf4780ab884360e10d1c3106095f29e",
-      "source": "ambientCG Rock028"
+      "license": "MIT",
+      "path": "data/textures/ground/rock/rock_albedo_1024.ltex",
+      "sha256": "d764be0a56430696e2ecec016d6c70a1aa5c058494ae926192430dc98e8f362e",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/rock_albedo_1024.ltex",
-      "sha256": "9507f219831c456ee7da25a084fb92979529485d2203271e66684ab5625cdfa1",
-      "source": "ambientCG Rock028"
+      "license": "MIT",
+      "path": "data/textures/ground/rock/rock_normal_1024.ltex",
+      "sha256": "03cc77bcbcc5bc892127ff6fe3fd8984d41fdb196a9834e940960f3b3758b18a",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/rock_normal_1024.ltex",
-      "sha256": "0297ee6e9a79a239c0001a110c94a956e0f098c6ca5784d8309d45b3c9753b71",
-      "source": "ambientCG Rock028"
+      "license": "MIT",
+      "path": "data/textures/ground/rock/rock_roughness_1024.ltex",
+      "sha256": "81b85d8035fd5fcc3823058e655d5c755ba78eb22042b3a9c212f35e8a16b4cc",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/rock_roughness_1024.ltex",
-      "sha256": "0318c156d3c9fdacd745dda33261f3c6b611b965344edef52eed7fa085dd4626",
-      "source": "ambientCG Rock028"
-    },
-    {
-      "bytes": 349541,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/stone_albedo_256.ltex",
-      "sha256": "cfcb4a21242ab9f08de12fae263c2cd2c7a2a314bc849ac6516d46e4c4015a75",
-      "source": "ambientCG Rock028"
-    },
-    {
-      "bytes": 179399,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/stone_albedo_256.png",
-      "sha256": "70ac08f7705d79886e476fdccc7eef2974329361681806c4f1d7c9cac28fe431",
-      "source": "ambientCG Rock028"
-    },
-    {
-      "bytes": 349541,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/stone_normal_256.ltex",
-      "sha256": "e16e08c57719f687129b9c4772f67254dc62221f9839d8eaaa22dd73ad58b73b",
-      "source": "ambientCG Rock028"
-    },
-    {
-      "bytes": 245053,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/rock/stone_normal_256.png",
-      "sha256": "d6099c2918d87c8e407b2717b3388a60e35c2fc2b22975ac029a879998efe5b3",
-      "source": "ambientCG Rock028"
-    },
-    {
-      "bytes": 1732052,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/Ground087.png",
-      "sha256": "d5fe6eb544bbb286fb1afa9e498f56ceffba5bed667904e82d97f58fcc275fe4",
-      "source": "ambientCG Ground087"
-    },
-    {
-      "bytes": 2634,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/Ground087_2K-PNG.mtlx",
-      "sha256": "13dcb58254b88542a5bd4b93b7e83495dc173eda0d0f3b9c9026fc2919cdf738",
-      "source": "ambientCG Ground087"
-    },
-    {
-      "bytes": 2689,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/Ground087_2K-PNG.usdc",
-      "sha256": "d4adaaa4849441cf5076be13ab8e5437cb4c7bba1f8694bc4955b6b2ab210ec6",
-      "source": "ambientCG Ground087"
-    },
-    {
-      "bytes": 2745493,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/Ground087_2K-PNG_AmbientOcclusion.png",
-      "sha256": "556ac3832fa77fa9471c0e89362e7df955465f6431519dd8f4f90361f09cda0b",
-      "source": "ambientCG Ground087"
-    },
-    {
-      "bytes": 7318444,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/Ground087_2K-PNG_Color.png",
-      "sha256": "28c79bb41a48ef585e29adb7aed846beb1de7b4644e4658922919dc53167267a",
-      "source": "ambientCG Ground087"
-    },
-    {
-      "bytes": 6586885,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/Ground087_2K-PNG_Displacement.png",
-      "sha256": "6151b5f6ca893676666df11920f2f6511de21122a1ee58e2114c55b1f8e0fcd7",
-      "source": "ambientCG Ground087"
-    },
-    {
-      "bytes": 23638292,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/Ground087_2K-PNG_NormalDX.png",
-      "sha256": "7244c158ea6dc8ab94e6646ffc472508cb7301881459abbdbdbb4556dbadbc83",
-      "source": "ambientCG Ground087"
-    },
-    {
-      "bytes": 23638784,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/Ground087_2K-PNG_NormalGL.png",
-      "sha256": "7329c9a1c1ea1c4a1f0d7121400f946d6ebe1737ec76b131fb1b0ffcad0c9cb6",
-      "source": "ambientCG Ground087"
-    },
-    {
-      "bytes": 2870352,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/Ground087_2K-PNG_Roughness.png",
-      "sha256": "2bb125e04be6ce07fb88fe9dee098c93821d19d9dbaf9ec3f0aa18c319f232bc",
-      "source": "ambientCG Ground087"
+      "license": "MIT",
+      "path": "data/textures/ground/sand/sand_albedo_1024.ltex",
+      "sha256": "43bb683ba9bb47e48b302453e00f540f4161da8a5da19646e1215d8d521ccc36",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/sand_albedo_1024.ltex",
-      "sha256": "bcd4bac32147a2e70e3bc0224ab2c5b826f06727642de46f950911a7e62a2dd9",
-      "source": "ambientCG Ground087"
-    },
-    {
-      "bytes": 349541,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/sand_albedo_256.ltex",
-      "sha256": "d61906b7ac91533401e42e3f92bead77439e269c15d86fb7f3cc895344eb2a98",
-      "source": "ambientCG Ground087"
-    },
-    {
-      "bytes": 161952,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/sand_albedo_256.png",
-      "sha256": "f70c96713ed190d51c1ccb09f6028cda316b75b85477d32eb3482333449c7890",
-      "source": "ambientCG Ground087"
+      "license": "MIT",
+      "path": "data/textures/ground/sand/sand_normal_1024.ltex",
+      "sha256": "8a70dc155e3fb99015636b8fe9be957a509a20bef7bf9682a72b0e466e89ae6f",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/sand_normal_1024.ltex",
-      "sha256": "de0dd71206cd620a992defde212ccb6177f8cf9e41061b7989edd9e1e54d945b",
-      "source": "ambientCG Ground087"
-    },
-    {
-      "bytes": 349541,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/sand_normal_256.ltex",
-      "sha256": "d318a3ad6f085ffac29cc53ef2f4450cf0d838dc8ee1e18aa5bce61d38f4aa67",
-      "source": "ambientCG Ground087"
-    },
-    {
-      "bytes": 218294,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/sand_normal_256.png",
-      "sha256": "f3bec1fff0dee8108878fe433b49d5c1744d54a5da828ee5254a13ec05168179",
-      "source": "ambientCG Ground087"
+      "license": "MIT",
+      "path": "data/textures/ground/sand/sand_roughness_1024.ltex",
+      "sha256": "52499990cee33d67dd8cd2fef7a7a305f0eecf9840f6246d0913c798750bc3da",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/sand/sand_roughness_1024.ltex",
-      "sha256": "2753844d9ccce932ae48d8e6b16fe873e8b0c261d55fb61ced6cc5b789c209ab",
-      "source": "ambientCG Ground087"
-    },
-    {
-      "bytes": 2016634,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/Ground048.png",
-      "sha256": "de50881a7ff8d243cb4caf3f00008b8e273e450df968b556f61e14b243b99158",
-      "source": "ambientCG Ground048"
-    },
-    {
-      "bytes": 2634,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/Ground048_2K-PNG.mtlx",
-      "sha256": "7f5dcf5f8bbfc93378aeb1c6febf11ef3d885c6ab82158ef58ddf2da3015e64f",
-      "source": "ambientCG Ground048"
-    },
-    {
-      "bytes": 2629,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/Ground048_2K-PNG.usdc",
-      "sha256": "39a622d2171a127ccb9cc600d89d2863a091fe57948efb00d3398c425d99514e",
-      "source": "ambientCG Ground048"
-    },
-    {
-      "bytes": 3265712,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/Ground048_2K-PNG_AmbientOcclusion.png",
-      "sha256": "b0fec26170b9e50f37c5d834dd50ad88e90d3fb56b3241b22561e5cf786195e2",
-      "source": "ambientCG Ground048"
-    },
-    {
-      "bytes": 10539462,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/Ground048_2K-PNG_Color.png",
-      "sha256": "2cf5f06e9e7d80a1a54e2b2de12eeefee797bfdfb0cc88bfe7b2efe63be1e005",
-      "source": "ambientCG Ground048"
-    },
-    {
-      "bytes": 7072159,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/Ground048_2K-PNG_Displacement.png",
-      "sha256": "a00a404f139b36f81792229057c4291f1bbd065c2e481d039c247717a3d6f2ac",
-      "source": "ambientCG Ground048"
-    },
-    {
-      "bytes": 24315550,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/Ground048_2K-PNG_NormalDX.png",
-      "sha256": "7686aac3b8829d8ab516a333df7afa073fd30dc821b851f1d133fc8128cfd5f4",
-      "source": "ambientCG Ground048"
-    },
-    {
-      "bytes": 24316778,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/Ground048_2K-PNG_NormalGL.png",
-      "sha256": "743af703a2168e077dbaf0f7c8d64ced52d3a63bb3f6cf751c1e67bc4ef84d91",
-      "source": "ambientCG Ground048"
-    },
-    {
-      "bytes": 2441410,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/Ground048_2K-PNG_Roughness.png",
-      "sha256": "04c439f257b16d8f3b18115783764cde5f4644af6d252701c3d2d44af20eb3ae",
-      "source": "ambientCG Ground048"
+      "license": "MIT",
+      "path": "data/textures/ground/soil/soil_albedo_1024.ltex",
+      "sha256": "0f153528f22334052eae97ce29b195dd064bdee805149872168a3408e5543305",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/soil_albedo_1024.ltex",
-      "sha256": "f33df543ef7ee96ec1cd0f2dab7ccd7efd9fa20bcf05a81ccfdd1fff1ab882cf",
-      "source": "ambientCG Ground048"
-    },
-    {
-      "bytes": 349541,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/soil_albedo_256.ltex",
-      "sha256": "63f2a7a572a2ee84802f07fd83b5dbfacceb86021af2af1f4357747e37bb284d",
-      "source": "ambientCG Ground048"
-    },
-    {
-      "bytes": 188917,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/soil_albedo_256.png",
-      "sha256": "703ee17151bb1e70181a3fd2398b3930878c7fcb062f1903221aa6438c865c11",
-      "source": "ambientCG Ground048"
+      "license": "MIT",
+      "path": "data/textures/ground/soil/soil_normal_1024.ltex",
+      "sha256": "73484df53879fc2da6742f2b4a16c0270f70f3488010460b148610bad1b8b116",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/soil_normal_1024.ltex",
-      "sha256": "62e4c8d653fb0e4c314f59c2aba5ee9bba0bc99c63cf2b699c60e0f34765d79d",
-      "source": "ambientCG Ground048"
-    },
-    {
-      "bytes": 349541,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/soil_normal_256.ltex",
-      "sha256": "9e3cf6b2caa4cd51e130f0a777495e783b51c05d7f76d6281b0b94426af48a09",
-      "source": "ambientCG Ground048"
-    },
-    {
-      "bytes": 227462,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/soil_normal_256.png",
-      "sha256": "1f08b32fdb185704092720b5b54fc700823620eb88154497aa7424ef34460bf0",
-      "source": "ambientCG Ground048"
-    },
-    {
-      "bytes": 5592421,
-      "license": "CC0-1.0",
-      "path": "data/textures/terrain/soil/soil_roughness_1024.ltex",
-      "sha256": "f6faf6f5588f0c4e0a5cb0761869643f66b58f548524db8cac54ee43c5a50d8c",
-      "source": "ambientCG Ground048"
+      "license": "MIT",
+      "path": "data/textures/ground/soil/soil_roughness_1024.ltex",
+      "sha256": "6b3817614ee00123d3f5a641b2f6833ba4b3e7f76e7636d07434f29173ce0cdb",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 1381,
@@ -1058,94 +673,45 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1289,
-      "license": "MIT",
-      "path": "data/ui/codex.rml",
-      "sha256": "5b668cafca8a0b15e0e9bf8a50e4eda920b53a51813fe0b998127a8284e1b8a8",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 12306,
-      "license": "MIT",
-      "path": "data/ui/fixtures/captures/cap_1.tga",
-      "sha256": "07acd53b9431fd6a1cf7da2aa25cd581bf42e8a241820737bed11898dc7f351a",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 12306,
-      "license": "MIT",
-      "path": "data/ui/fixtures/captures/cap_2.tga",
-      "sha256": "45e9be8e371b2be47ac33c0b42e1755355dd2c431516fe0e8aee745705d8e09f",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 12306,
-      "license": "MIT",
-      "path": "data/ui/fixtures/captures/cap_3.tga",
-      "sha256": "93cd5058a1b436697a103cb41a582c39fdbbca8d6cc4e149e081d29b6a5a4639",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 12306,
-      "license": "MIT",
-      "path": "data/ui/fixtures/captures/cap_4.tga",
-      "sha256": "9b7651b04afb581b6690eb6b891f8070860c8bffa4d3191e6e420bfa44ade144",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 2228,
-      "license": "MIT",
-      "path": "data/ui/gallery.rml",
-      "sha256": "8248ce48b97f1b49cbca5d2767e23541209ea68b3300b34a5a3aa0309214821a",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 22469,
+      "bytes": 22296,
       "license": "MIT",
       "path": "data/ui/game_theme.rcss",
-      "sha256": "35e9f4a177ba9a326850accca047197d8bf518f91dbef45f15d2ce26d60f6593",
+      "sha256": "478aeb3b133cc387dd9144b4b583d7220e9830adacb99abef7eacca2160a0a50",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1955,
+      "bytes": 1311,
       "license": "MIT",
       "path": "data/ui/hud.rml",
-      "sha256": "7bc08ed1d460af47af0a70be6443a71c1295566f0c96d095c7e4eafca882e631",
+      "sha256": "e1224ae89fd22cf10c755bb338bb1e6631b282600d675f86dbf900be18134601",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1706,
+      "bytes": 1528,
       "license": "MIT",
       "path": "data/ui/main_menu.rml",
-      "sha256": "3776ccad26c0db5c8b976809f9c96cefcde395af9d768d23d7c99388c62ab17a",
+      "sha256": "4198335058997de0cb2c58d16afaa966632261f9922a0398d9326475f51436f7",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 5632,
+      "bytes": 1205,
       "license": "MIT",
       "path": "data/ui/pages.rcss",
-      "sha256": "2e588314a8ecf5be5737fbebda88ca33818b7b4a1b16f83ea65de7f48e35a4af",
+      "sha256": "03bda6e431ff42075253a582e13b922a1a38ec298e32e932ba8f570b572bd6f7",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1416,
+      "bytes": 1237,
       "license": "MIT",
       "path": "data/ui/pause.rml",
-      "sha256": "8113190beaa26f0b7d427aefbcbe691b75638fc2d2c3a9e2ad2d1d3f36264f91",
+      "sha256": "7ef5e82ee19d8f44e82a032b3882b73c2cd54417757ce286f52295aa1f27e326",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 3409,
-      "license": "MIT",
-      "path": "data/ui/photo_mode.rml",
-      "sha256": "cd1ced620b251bf91dbe5535b5cdd8e7d860401e240d864b3cb260bcf87df7db",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 19164,
+      "bytes": 28951,
       "license": "MIT",
       "path": "data/ui/settings.rml",
-      "sha256": "202426f1c3a74ea2e119d59254879537841fb70581109eb0afaea8cb41d59fba",
+      "sha256": "432c4d1f76355f7b7f97fd5181708e98c5374ddae42ffffe5330297aa8847b21",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1153,62 +719,6 @@
       "license": "MIT",
       "path": "data/ui/themes.json",
       "sha256": "593794237bff2b2f0a81e7bfd45a667b64d999d678a8649cde695a4e9eb78ce0",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 506898,
-      "license": "MIT",
-      "path": "data/ui/thumbs/thumb_0.tga",
-      "sha256": "2758676f41a051661937bd17f93c4800d7173481bcb61e3f19832346d7ff3368",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 506898,
-      "license": "MIT",
-      "path": "data/ui/thumbs/thumb_1.tga",
-      "sha256": "ff66f6189529d1921a2dc928498b9eb61e2bd266972a13b32b5afe94821058ee",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 506898,
-      "license": "MIT",
-      "path": "data/ui/thumbs/thumb_2.tga",
-      "sha256": "c0ecfa90a4510d080556eba735b1084000ca28ae1c8f0b6e7eb0771eb2e926dc",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 506898,
-      "license": "MIT",
-      "path": "data/ui/thumbs/thumb_3.tga",
-      "sha256": "00defade3b0ae066b041df764e76d8c7ea539535fd748c9799074f2d10ada71e",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 506898,
-      "license": "MIT",
-      "path": "data/ui/thumbs/thumb_4.tga",
-      "sha256": "639742892cbd56b5eb65d89d755904c4afad861b86d0663279465aeffb5caffe",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 506898,
-      "license": "MIT",
-      "path": "data/ui/thumbs/thumb_5.tga",
-      "sha256": "e8662c7e536fe1022d6e0e882fb6948492ca8e42acb3e3ff767ecd6f27f7491a",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 506898,
-      "license": "MIT",
-      "path": "data/ui/thumbs/thumb_6.tga",
-      "sha256": "8c34c43636d22ffbad8e364c5b19b100f496351b77dc387f67ce69fbf23d7190",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 506898,
-      "license": "MIT",
-      "path": "data/ui/thumbs/thumb_7.tga",
-      "sha256": "9539d78ec8aaa16c12cc118a678253b70f5e633ca469744fb631f36590705001",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1408,6 +918,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 6478,
+      "license": "MIT",
+      "path": "test/fixtures/CaveTunnel.h",
+      "sha256": "9b9e70e97ab25566f5696475845abc4ec735ea9834c2e95bc49fc1a49d1c601c",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 756,
       "license": "MIT",
       "path": "test/fixtures/TerrainFixtureParams.h",
@@ -1446,14 +963,14 @@
       "bytes": 509,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off-plant-edit/v2/snapshot.json",
-      "sha256": "97c208859c37a7b8d96f5a69cdd921e866cd2faa78c75b8b8965617501b02271",
+      "sha256": "f69c7749d63c3f793ea24957c49d1daa1e9fcb0fd4f8a4b917f6a81657d0e896",
       "source": "Luminumbra test fixtures"
     },
     {
       "bytes": 184,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off-plant-edit/v2/world-manifest.json",
-      "sha256": "8f56e13d35b7e597958a905d2097f0a183948ff8b031a3f06638e3449ad32781",
+      "sha256": "78bee894c3bd95ae4f5ebc4c8d8f7539a53975cde15470deb64040ec813b2f99",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1481,14 +998,14 @@
       "bytes": 509,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off/v2/snapshot.json",
-      "sha256": "9274a209afbf79787ee9e1b3884b0f52d0ea1cdc7163eae5dceb83a10ae106b6",
+      "sha256": "6f8ca06a493b20105373118fae606cf1a17b6e69f52d022be73e26e7139003bf",
       "source": "Luminumbra test fixtures"
     },
     {
       "bytes": 184,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off/v2/world-manifest.json",
-      "sha256": "8f56e13d35b7e597958a905d2097f0a183948ff8b031a3f06638e3449ad32781",
+      "sha256": "78bee894c3bd95ae4f5ebc4c8d8f7539a53975cde15470deb64040ec813b2f99",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1555,6 +1072,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 15174,
+      "license": "MIT",
+      "path": "test/fixtures/creatures/grovestrider_pose.json",
+      "sha256": "32bb9bc7d3a569d65a880ac7d84ce90dcdf3bfaa045bed6fc75264ac96565294",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 168,
       "license": "LicenseRef-Public-Domain",
       "path": "test/fixtures/dem/.gitignore",
@@ -1614,21 +1138,21 @@
       "bytes": 4477,
       "license": "MIT",
       "path": "test/fixtures/extraction/outer.json",
-      "sha256": "7c1f998c7a4f7a0ad61119b387560fd366bac61166bdf9629e08a4f48dbdd673",
+      "sha256": "0d2e9c8145038376adfe5e246c4a5990eb8279119554eba673f69579b07f92c0",
       "source": "Luminumbra test fixtures"
     },
     {
       "bytes": 10649,
       "license": "MIT",
       "path": "test/fixtures/extraction/presets.json",
-      "sha256": "93aeaa5355f74f4355776124deae297d0f7d5909073422f1111f6e59e3148e65",
+      "sha256": "f4dadd5ac9e4685680e2257ea352a44bac344544f83f12422f82062ec9129d29",
       "source": "Luminumbra test fixtures"
     },
     {
       "bytes": 4563,
       "license": "MIT",
       "path": "test/fixtures/extraction/regional.json",
-      "sha256": "f16477f7858ca0e68cf1fb1070c381d364ee840192248a9cffcace96c77ce2bf",
+      "sha256": "59a88ddffd459f648d4b986c670d8324687b6c6b2f4d609c38d6757e20668f22",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1642,7 +1166,7 @@
       "bytes": 3970,
       "license": "MIT",
       "path": "test/fixtures/far_volume/cave-dense.json",
-      "sha256": "0be0b3590916e15f7932cd1ec3151ccb0479338d12cbe22d72adb662fc8cc2df",
+      "sha256": "6e964db86fe7da4fe85f48823167b17ac43e8d756931b8122a27044c04a0ebd8",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1688,10 +1212,73 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 630,
+      "license": "MIT",
+      "path": "test/fixtures/regional_population/distant_policy.json",
+      "sha256": "1c20379a27431536b0728e04c340257eb4212cf702f32a6ede97500b5ffc24cb",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 302,
       "license": "MIT",
       "path": "test/fixtures/saves/revision6-hills/world_info.json",
-      "sha256": "99cc4516039b12f121f376a4ee8a724fa790a46566dceb8c91485254c440e2ed",
+      "sha256": "ad83f79033966ddbb340b940c5e92c282199d9168ccf132726c05c0a90bb85c7",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 220,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/a_embers/components/ember.json",
+      "sha256": "8adf40c6095820dd0d077297008d8d56d2dbe2064bdbf5acf395e4041bf0dec9",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 178,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/a_embers/mod.json",
+      "sha256": "3e8df8ec46ac7fd115fd779630a1e7b5929b35f031fb52e5ee60dd4150d469cd",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 601,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/a_embers/scripts.json",
+      "sha256": "c929aabb5fd637d98b1bcf6e0e1b0a42542f454ad6fd4b8ba36dd06929b01b34",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 430,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/a_embers/scripts/cool.luau",
+      "sha256": "bf62bbccfac79b72736d11f7214c6d4e9ae5463e1b8bb740afe464fd842b7b0f",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 223,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/b_breeze/components/breeze.json",
+      "sha256": "72d4a2a589ee42c3cb3b4b5fbaf5533286932f3af8ab255573c36d789319ea06",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 114,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/b_breeze/mod.json",
+      "sha256": "3ffa9e12374f6d5b2f2d333e86f41c176f860c41af28abe8217a8bc454c3bd17",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 237,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/b_breeze/scripts.json",
+      "sha256": "2a828cae01fc79ab23537a07b28b4f3109ee52e94a0ba720bc70782532c3bfc2",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 261,
+      "license": "MIT",
+      "path": "test/fixtures/script_packages/b_breeze/scripts/blow.luau",
+      "sha256": "6f73c4793f2a4d562bdf2095ca89771bbec5b1f8f953c687a3718a55820b697d",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1877,10 +1464,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 4778,
+      "bytes": 4904,
       "license": "MIT",
       "path": "test/fixtures/world_content/make_canopy.py",
-      "sha256": "b807ae338443e2fa20c1f02850037536603d2404acbfce42a1cb4759b077e101",
+      "sha256": "b53dcc126eae78db9126ee58061da115df6307545c3be2e17ee5106989b57132",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1919,10 +1506,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 1212,
+      "bytes": 1211,
       "license": "MIT",
       "path": "test/fixtures/world_content/terrain_layers.json",
-      "sha256": "2eadb373952e9cd3565045cec8fd2bed8bb4390f98e10fc7a077698ef2fc3ac3",
+      "sha256": "2822fb3c8a84b43ece40d0dc315952509c694541d14cbd9aa77e65ce14673d0c",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1951,6 +1538,13 @@
       "license": "MIT",
       "path": "test/fixtures/world_content/vignette_sets.json",
       "sha256": "691d1e40a0c03072906899e94ada087a45b8d3bbe3dbe260d8c8481557cdfe88",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 18435,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/world_kit.py",
+      "sha256": "72e4fb0c63daa015cb0c5b1e1010b9970bf1ea42ba0765caa71370d5769485c0",
       "source": "Luminumbra test fixtures"
     },
     {

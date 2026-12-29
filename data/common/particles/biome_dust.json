@@ -1,0 +1,20 @@
+{
+  "schema": "luminumbra.particle_emitter.v1",
+  "name": "biome_dust",
+  "type": 0,
+  "spawn_rate": 11.0,
+  "lifetime": 6.0,
+  "origin": [0.0, 0.3, 0.0],
+  "origin_extent": [22.0, 2.5, 22.0],
+  "base_velocity": [0.18, 0.03, 0.08],
+  "velocity_jitter": 0.15,
+  "size_curve": [0.0, 0.03, 0.04, 0.05, 0.0],
+  "color_r_curve": [0.82, 0.82, 0.82, 0.82, 0.82],
+  "color_g_curve": [0.66, 0.66, 0.66, 0.66, 0.66],
+  "color_b_curve": [0.46, 0.46, 0.46, 0.46, 0.46],
+  "color_a_curve": [0.0, 0.24, 0.34, 0.2, 0.0],
+  "atlas_layer": 0,
+  "blend": "additive",
+  "shading": "lit_dust",
+  "wind_response": 0.35
+}

@@ -18,7 +18,7 @@ namespace Rhi {
 bool init_shadow_map(RenderResourceRegistry&, ShadowMap&);
 bool set_shadow_resolution(RenderResourceRegistry&, ShadowMap&, u32 resolution);
 void destroy_shadow_map(RenderResourceRegistry&, ShadowMap&);
-// Borrow the pipeline's shared six-vertex quad until its owner migrates.
+// Use the captured pane generation or import a direct host's six-vertex quad.
 GeometryHandle shadow_quad(RenderResourceRegistry&, const ShadowPassInput&);
 
 struct ShadowDraw;
@@ -69,13 +69,13 @@ struct ShadowDraw {
     ShadowTargets targets;
     u32 resolution;
     RasterState caller;
-    ProgramHandle terrain, caster, tint;
+    ProgramHandle terrain{}, caster{}, tint{};
     ShadowParameters& parameters;
     std::span<const glm::mat4> matrices;
     std::array<ShadowLayer, ShadowMap::CASCADE_COUNT> layers;
     ShadowSubmit submit_terrain, submit_caster;
-    GeometryHandle quad;
-    std::span<const GlassPaneItem> panes;
+    GeometryHandle quad{};
+    std::span<const GlassPaneItem> panes{};
 };
 
 } // namespace Rhi

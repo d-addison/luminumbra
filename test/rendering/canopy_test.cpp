@@ -2,7 +2,9 @@
 #include "luminumbra_common/authoring/PrefabDigest.h"
 
 #include <gtest/gtest.h>
+#include <memory>
 #include <nlohmann/json.hpp>
+#include <vector>
 
 namespace CanopyTest {
 namespace {
@@ -69,6 +71,55 @@ TEST(Canopy, RefusesCompiledTriangleOverrunsAndPartialFaces) {
     Refuses("impostor triangles", [&] { tree.CheckLevels(); });
 }
 
+// The kit joined its branches to the trunk, so it lists two meshes per level.
+TEST(Canopy, BranchesMayBeJoinedToTheTrunk) {
+    auto document = nlohmann::json::parse(Read(root / "test/fixtures/world_content/canopy.json"));
+    document["roles"].erase("branches");
+    for (int i = 0; i < 3; ++i) {
+        std::string meshes;
+        for (const char* stem : {"stem_", "crown_"})
+            meshes += Read(directory / (stem + std::to_string(i) + ".lmesh")).substr(28);
+        auto& level = document["levels"][static_cast<std::size_t>(i)];
+        level["mesh_sha256"] = Luminumbra::Authoring::Detail::Sha256(
+            {reinterpret_cast<const std::uint8_t*>(meshes.data()), meshes.size()});
+        level["triangles"] = level["triangles"].get<int>() * 3 / 4; // One of the four boxes.
+    }
+    const auto text = document.dump();
+    const auto tree = Load(text,
+                           Luminumbra::Authoring::Detail::Sha256(
+                               {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()}));
+    EXPECT_TRUE(tree.has(0));
+    EXPECT_FALSE(tree.has(1));
+    EXPECT_TRUE(tree.has(2));
+    EXPECT_EQ(tree.draws(), 7u);
+    EXPECT_EQ(Load().draws(), 10u);
+
+    auto partial = tree;
+    partial.meshes[1][1] = Load().meshes[1][1];
+    Refuses("partial branches", [&] { partial.CheckLevels(); });
+}
+
+TEST(Canopy, TheWholeForestSharesOneDrawLimit) {
+    auto joined = Load();
+    for (auto& level : joined.meshes)
+        level[1] = {};
+    const auto one = std::make_shared<const Canopy>(joined);
+    std::vector<std::shared_ptr<const Canopy>> forest(3, one);
+    EXPECT_NO_THROW(Canopy::CheckForest(forest)); // 21
+    forest.push_back(one);
+    Refuses("forest needs 28 draws, more than the limit of 24",
+            [&] { Canopy::CheckForest(forest); });
+
+    // Levels that switch together never draw at the same time.
+    auto shared = Load();
+    shared.deviation[2] = shared.deviation[1];
+    EXPECT_EQ(shared.draws(), 7u);
+    forest.assign(3, std::make_shared<const Canopy>(shared));
+    EXPECT_NO_THROW(Canopy::CheckForest(forest));
+    forest.assign(3, std::make_shared<const Canopy>(Load()));
+    Refuses("30 draws", [&] { Canopy::CheckForest(forest); });
+}
+
 TEST(Canopy, RejectsRootDriftAndExcessSway) {
     auto tree = Load();
     for (auto& v : tree.meshes[1][0].vertices)
@@ -105,6 +156,40 @@ TEST(Canopy, PinsRolesSoundAndViews) {
         {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()});
     EXPECT_FLOAT_EQ(Load(text, digest).impostorRange, 1200.f);
     mutate("/atlas/max_distance_m", 0, "impostor range");
+}
+
+TEST(Canopy, AbsentSoundIsSilentAndHalfABindingIsRefused) {
+    auto document = nlohmann::json::parse(Read(root / "test/fixtures/world_content/canopy.json"));
+    const auto load = [](const nlohmann::json& value) {
+        const auto text = value.dump();
+        return Load(text,
+                    Luminumbra::Authoring::Detail::Sha256(
+                        {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()}));
+    };
+    for (const auto* member : {"sound_part", "sound_id"}) {
+        auto half = document;
+        half.erase(member);
+        Refuses("sound binding", [&] { load(half); });
+        half[member] = nullptr;
+        Refuses("canopy", [&] { load(half); });
+    }
+    auto unknown = document;
+    unknown["sound_part"] = "not_in_kit";
+    Refuses("missing sound", [&] { load(unknown); });
+
+    document.erase("sound_part");
+    document.erase("sound_id");
+    const auto silent = load(document);
+    const auto source = silent.source(42, {}, 30, true);
+    EXPECT_EQ(source.sound, nullptr);
+    EXPECT_EQ(source.level, 1u);
+    EXPECT_EQ(silent.triangles, Load().triangles);
+    // Every other check still applies to a silent tree.
+    document["extra"] = 1;
+    Refuses("schema", [&] { load(document); });
+    document.erase("extra");
+    document["wind"]["root_m"] = .1;
+    Refuses("root", [&] { load(document); });
 }
 
 TEST(Canopy, ProjectedOutlierFailsEvenWithHighIoU) {

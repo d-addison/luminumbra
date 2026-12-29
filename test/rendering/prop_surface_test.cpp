@@ -101,4 +101,51 @@ TEST(WearReadback, DownstreamWetnessAndRepairContrastOnResampledPatches) {
         EXPECT_GE(patched * 5, width);
     }
 }
+TEST(SurfaceState, CharAndGrimeDarkenAndRoughenWithoutChangingOpacity) {
+    const Rows rows;
+    const Layers layers(rows, "wood", {});
+    const auto base =
+        Base({200, 180, 160, 112}, {255, 64, 0, 255}, {0, 1, 0}, Decode({}, {}, false));
+    const auto shade = [&](Exposure exposure) {
+        return layers.Shade(base, {}, 9, exposure);
+    };
+    EXPECT_EQ(shade({}).color, base.color);
+    EXPECT_EQ(shade({}).roughness, base.roughness);
+    for (const bool fire : {true, false}) {
+        auto last = base;
+        for (int i = 1; i <= 20; ++i) {
+            const float amount = static_cast<float>(i) / 20.f;
+            const auto sample =
+                shade(fire ? Exposure{.char_fraction = amount} : Exposure{.grime = amount});
+            EXPECT_LT(sample.color.r, last.color.r);
+            EXPECT_GE(sample.color.r, 0);
+            EXPECT_GT(sample.roughness, last.roughness);
+            EXPECT_LE(sample.roughness, 1);
+            EXPECT_EQ(sample.opacity, base.opacity);
+            last = sample;
+        }
+    }
+    EXPECT_EQ(shade({.ember_glow = 1}).ember_glow, 1);
+    const auto covered = shade({.snow = 1, .ember_glow = 1});
+    EXPECT_EQ(covered.ember_glow, 0);
+    EXPECT_FLOAT_EQ(covered.color.r, .92f);
+    EXPECT_FLOAT_EQ(shade({.ice = 1}).roughness, .08f);
+    EXPECT_GT(shade({.frost = 1}).color.g, base.color.g);
+}
+
+TEST(SurfaceState, GroundBlendKeepsThePropSilhouetteAndUnitNormal) {
+    const auto prop = Base({255, 0, 0, 64}, {255, 0, 255, 255}, {0, 1, 0}, Decode({}, {}, false));
+    const auto ground = Base({0, 255, 0, 255}, {0, 255, 0, 255}, {1, 1, 0}, Decode({}, {}, false));
+    const auto mixed = BlendContact(prop, ground, {true, .1f, .2f, 1, .707f});
+    EXPECT_FLOAT_EQ(mixed.color.r, .5f);
+    EXPECT_FLOAT_EQ(mixed.color.g, .5f);
+    EXPECT_FLOAT_EQ(mixed.roughness, .5f);
+    EXPECT_FLOAT_EQ(mixed.metalness, .5f);
+    EXPECT_FLOAT_EQ(mixed.occlusion, .5f);
+    EXPECT_EQ(mixed.opacity, prop.opacity);
+    EXPECT_GT(mixed.normal.x, 0);
+    EXPECT_LT(mixed.normal.x, ground.normal.x);
+    EXPECT_NEAR(glm::length(mixed.normal), 1.f, 1e-6f);
+    EXPECT_EQ(BlendContact(prop, ground, {true, .2f, .2f}).color, prop.color);
+}
 } // namespace

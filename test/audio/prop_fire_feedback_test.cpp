@@ -222,6 +222,17 @@ TEST_F(BurnFieldTrace, FeedbackCoverage) {
         const auto culled = PresentFire(sound, site, {}, tick, Fuel(e), Prop(e), false, false);
         EXPECT_EQ(Save(e), authoritative);
         EXPECT_FALSE(culled.light);
+        EXPECT_EQ(culled.ember_glow, 0);
+        EXPECT_EQ(visible.ember_glow > 0,
+                  after == State::Burning || Prop(e).ember_ticks_remaining != 0);
+        EXPECT_LE(visible.ember_glow, 1);
+        if (tick == 103) {
+            EXPECT_GT(visible.char_fraction, 0);
+            EXPECT_EQ(visible.ember_glow, 0);
+        }
+        if (tick == 110) {
+            EXPECT_FLOAT_EQ(visible.ember_glow, .0625f);
+        }
         EXPECT_EQ(visible.light.has_value(), after == State::Burning);
         EXPECT_EQ(visible.crackle.has_value(), after == State::Burning);
         EXPECT_EQ(culled.crackle.has_value(), visible.crackle.has_value());

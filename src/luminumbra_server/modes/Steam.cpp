@@ -1,3 +1,4 @@
+#include "../BalancedBodies.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
 
@@ -33,6 +34,11 @@ int RunSteamHost(const ServerCliOptions& options) {
         options.ticks,
         options.port);
 
+    if (!Luminumbra::Server::UseBalancedBodies(config)) {
+        LUMINUMBRA_CORE_ERROR("steam-host: the body policy was refused");
+        Luminumbra::Net::SteamLink::Shutdown();
+        return 1;
+    }
     Luminumbra::Server::ServerWorldRunner runner(std::move(config));
     if (!runner.Boot()) {
         LUMINUMBRA_CORE_ERROR("steam-host: boot failed");
@@ -45,8 +51,9 @@ int RunSteamHost(const ServerCliOptions& options) {
     host_identity.client_id = 0;
 
     Luminumbra::Net::SteamNetworkingTransport transport;
-    if (!transport.Listen(options.port)) {
-        LUMINUMBRA_CORE_ERROR("steam-host: CreateListenSocketIP failed on port {}", options.port);
+    if (!transport.Listen(options.port, options.host)) {
+        LUMINUMBRA_CORE_ERROR(
+            "steam-host: CreateListenSocketIP failed on {}:{}", options.host, options.port);
         return 1;
     }
     LUMINUMBRA_CORE_INFO("steam-host: listening over Steam UDP; waiting for a peer (30s)...");
@@ -63,7 +70,8 @@ int RunSteamHost(const ServerCliOptions& options) {
 
     Luminumbra::Net::AdmittedReplicationTransport admitted(
         transport, Luminumbra::Net::ReplicationAdmissionRole::Host, std::move(host_identity), 1);
-    if (!AwaitReplicationAdmission(admitted, &Luminumbra::Net::SteamLink::RunCallbacks)) {
+    if (!AwaitBodyAdmission(
+            admitted, *runner.BodyIdentity(), &Luminumbra::Net::SteamLink::RunCallbacks)) {
         transport.Close();
         Luminumbra::Net::SteamLink::Shutdown();
         return 1;
@@ -97,13 +105,8 @@ int RunSteamHost(const ServerCliOptions& options) {
             LUMINUMBRA_CORE_ERROR("steam-host: tick stalled");
             return 1;
         }
-        if (runner.BodyIdentity()) {
-            if (!runner.BroadcastBodies())
-                return 1;
-        } else {
-            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-            server.BroadcastSnapshot(executed, states);
-        }
+        if (!runner.BroadcastBodies())
+            return 1;
         if (!admitted.IsPeerConnected()) {
             LUMINUMBRA_CORE_WARN("steam-host: peer left at tick {}", executed);
             break;
@@ -153,12 +156,15 @@ int RunSteamJoin(const ServerCliOptions& options) {
     local_identity.client_id = 1;
     Luminumbra::Net::AdmittedReplicationTransport admitted(
         transport, Luminumbra::Net::ReplicationAdmissionRole::Joiner, std::move(local_identity), 0);
-    if (!AwaitReplicationAdmission(admitted, &Luminumbra::Net::SteamLink::RunCallbacks)) {
+    if (!AwaitBodyAdmission(admitted,
+                            RuntimeBodyIdentityFrom(options),
+                            &Luminumbra::Net::SteamLink::RunCallbacks)) {
         transport.Close();
         Luminumbra::Net::SteamLink::Shutdown();
         return 1;
     }
     Luminumbra::Net::ReplicationClient client(1, &admitted);
+    client.EnableBody();
     Luminumbra::Server::ServerMovementSender movement;
     std::uint32_t last_seq = 0;
     std::size_t max_entities = 0;
@@ -169,20 +175,17 @@ int RunSteamJoin(const ServerCliOptions& options) {
         cmd.tick = last_seq + 1;
         cmd.player_id = 1;
         cmd.move_x = 32767;
-        if (!movement.Send(client, cmd))
-            return 1;
+        // The host runs free, so keep it supplied up to the agreed lead.
+        const bool sent = movement.Send(client, cmd, admitted.admission().body_command_lead());
         client.PumpInbound();
-        if (client.body_enabled()) {
-            last_seq = client.body_replication().snapshot_seq();
-            max_entities = std::max(max_entities, client.body_replication().records().size());
-        } else if (client.has_snapshot()) {
-            last_seq = client.snapshot().snapshot_seq;
-            max_entities = std::max(max_entities, client.snapshot().entities.size());
-        }
+        last_seq = client.body_replication().snapshot_seq();
+        max_entities = std::max(max_entities, client.body_replication().records().size());
         if (last_seq >= options.ticks)
             break;
         if (!admitted.IsPeerConnected())
             break;
+        if (!sent)
+            return 1;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     const auto controlled_x = movement.ControlledX(client);

@@ -1,4 +1,5 @@
 #include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/EffectHost.h"
 #include "luminumbra_client/rendering/GhostingMetrics.h"
 #include "luminumbra_client/rendering/MotionFixtures.h"
 #include "luminumbra_client/rendering/MotionVectors.h"
@@ -9,6 +10,8 @@
 #include "luminumbra_client/rendering/rhi/DrawResources.h"
 #include "luminumbra_client/rendering/rhi/GraphicsDevice.h"
 #include "luminumbra_client/rendering/rhi/ParticleDraw.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
+#include "pass_resource_probe.h"
 
 #include "../performance/shieldrt_gl_harness.h"
 #include "../support/AllocationScope.h"
@@ -16,6 +19,7 @@
 
 #include <glad/glad.h>
 #include <glm/common.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/packing.hpp>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -25,19 +29,19 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
 namespace {
 
 using Luminumbra::Rendering::Camera;
-using Luminumbra::Rendering::FboHandle;
 using Luminumbra::Rendering::ParticlePass;
 using Luminumbra::Rendering::PointLight;
 using Luminumbra::Rendering::RenderContext;
 using Luminumbra::Rendering::RenderResourceRegistry;
 using Luminumbra::Rendering::ReversedZPerspective;
-using Luminumbra::Rendering::TextureHandle;
+using Luminumbra::Rendering::Rhi::TextureHandle;
 namespace Motion = Luminumbra::Rendering::Motion;
 namespace Rhi = Luminumbra::Rendering::Rhi;
 
@@ -124,9 +128,9 @@ struct ParticleMotionRig {
         ctx.screen_height = static_cast<Luminumbra::u32>(height);
         ctx.internal_width = ctx.screen_width;
         ctx.internal_height = ctx.screen_height;
-        ctx.lit_scene = FboHandle{fbo};
-        ctx.gbuffer_depth = TextureHandle{sampled_depth};
-        ctx.motion_vectors = TextureHandle{motion};
+        ctx.fullscreen.scene.target = RenderProbe::Target(ctx, fbo);
+        ctx.fullscreen.sampled_depth = RenderProbe::Texture(ctx, "gbuffer_depth", sampled_depth);
+        ctx.motion_vectors = RenderProbe::Texture(ctx, "motion_vectors", motion);
         ctx.point_lights = &lights;
         ctx.sky_ambient_color = glm::vec3(1.0f);
         ctx.sun.direction = {0.0f, -1.0f, 0.0f};
@@ -286,7 +290,9 @@ RunBurstSequence(ParticleMotionRig& rig, bool geometry_expanded, bool emit_parti
         }
         EXPECT_EQ(rig.pass.frame_instance_count(), 4u);
         rig.ClearTargets();
-        rig.ctx.motion_vectors = emit_particle_motion ? TextureHandle{rig.motion} : TextureHandle{};
+        rig.ctx.motion_vectors = emit_particle_motion
+                                     ? RenderProbe::Texture(rig.ctx, "motion_vectors", rig.motion)
+                                     : TextureHandle{};
         rig.ctx.prev_view_proj = vp;
         rig.ctx.prev_view_proj_valid = frame > 0;
         rig.ctx.taau_jitter_ndc = glm::vec2(0.0f);
@@ -391,7 +397,7 @@ TEST(ParticleMotionGl, StationaryParticleIsExactZeroAcrossHaltonJitterWrap) {
             }
             rig.ClearTargets();
             const glm::dvec2 jitter_px = Motion::JitterPixels(frame);
-            rig.ctx.motion_vectors = TextureHandle{rig.motion};
+            rig.ctx.motion_vectors = RenderProbe::Texture(rig.ctx, "motion_vectors", rig.motion);
             rig.ctx.prev_view_proj = vp;
             rig.ctx.prev_view_proj_valid = frame > 0;
             rig.ctx.taau_jitter_ndc =
@@ -418,7 +424,7 @@ TEST(ParticleMotionGl, StationaryParticleIsExactZeroAcrossHaltonJitterWrap) {
     rig.pass.update(kBurstDt);
     rig.ClearTargets();
     const glm::dvec2 jitter_px = Motion::JitterPixels(5);
-    rig.ctx.motion_vectors = TextureHandle{rig.motion};
+    rig.ctx.motion_vectors = RenderProbe::Texture(rig.ctx, "motion_vectors", rig.motion);
     rig.ctx.prev_view_proj = vp;
     rig.ctx.prev_view_proj_valid = true;
     rig.ctx.taau_jitter_ndc = glm::vec2(static_cast<float>(-jitter_px.x * 2.0 / kBurstWidth),
@@ -464,7 +470,7 @@ TEST(ParticleMotionGl, ParticleHistoryAllocationCounterAndHeapStayFlatAcrossFram
         EXPECT_EQ(rig.pass.history_storage_bytes(), Rhi::ParticleBuffers::kTotalHistoryBytes);
 
         rig.ClearTargets();
-        rig.ctx.motion_vectors = TextureHandle{rig.motion};
+        rig.ctx.motion_vectors = RenderProbe::Texture(rig.ctx, "motion_vectors", rig.motion);
         rig.ctx.prev_view_proj = vp;
         rig.ctx.prev_view_proj_valid = frame > 0;
         ASSERT_GT(rig.pass.execute(rig.ctx, rig.camera, caller), 0u);
@@ -529,13 +535,442 @@ TEST(ParticleMotionGl, ParticleDrawRefusesInvalidMotionTargetBeforeBinding) {
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     };
 
-    check_refused(TextureHandle{wrong_format});
-    check_refused(TextureHandle{wrong_extent});
-    check_refused(TextureHandle{rig.color});
-    check_refused(TextureHandle{rig.sampled_depth});
+    check_refused(RenderProbe::Texture(rig.ctx, "motion_vectors", wrong_format));
+    check_refused(RenderProbe::Texture(rig.ctx, "motion_vectors", wrong_extent));
+    check_refused(RenderProbe::Texture(rig.ctx, "motion_vectors", rig.color));
+    check_refused(RenderProbe::Texture(rig.ctx, "motion_vectors", rig.sampled_depth));
 
     glDeleteTextures(1, &wrong_format);
     glDeleteTextures(1, &wrong_extent);
+}
+
+// Unshadowed sunlit ground 40 m behind the particles. The dust shading scales
+// the scene behind it, so it draws nothing over a black or empty target.
+struct SunlitBackdrop {
+    std::array<GLuint, 3> textures{}; // shadow cascades, normal, albedo
+    std::vector<glm::mat4> light_matrices =
+        std::vector<glm::mat4>(4, glm::scale(glm::mat4(1.0f), glm::vec3(0.005f)));
+
+    explicit SunlitBackdrop(ParticleMotionRig& rig) {
+        const float lit = 1.0f;
+        glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &textures[0]);
+        glTextureStorage3D(textures[0], 1, GL_DEPTH_COMPONENT32F, 1, 1, 4);
+        glClearTexImage(textures[0], 0, GL_DEPTH_COMPONENT, GL_FLOAT, &lit);
+        // View-space up in the octahedral encoding, then a mid-tone surface.
+        constexpr std::array<std::array<float, 4>, 2> kSurface{
+            {{0.5f, 1.0f, 0.0f, 0.0f}, {0.4f, 0.4f, 0.4f, 1.0f}}};
+        for (std::size_t i = 0; i < kSurface.size(); ++i) {
+            glCreateTextures(GL_TEXTURE_2D, 1, &textures[i + 1]);
+            glTextureStorage2D(textures[i + 1], 1, GL_RGBA16F, rig.width, rig.height);
+            glClearTexImage(textures[i + 1], 0, GL_RGBA, GL_FLOAT, kSurface[i].data());
+        }
+        auto& ctx = rig.ctx;
+        ctx.shadow_depth_array =
+            RenderProbe::Array(rig.registry, "shadow_depth_array", textures[0]);
+        ctx.gbuffer_normal = RenderProbe::Texture(ctx, "gbuffer_normal", textures[1]);
+        ctx.gbuffer_albedo = RenderProbe::Texture(ctx, "gbuffer_albedo", textures[2]);
+        ctx.light_space_matrices = &light_matrices;
+        ctx.cascade_splits = {100.0f, 200.0f, 300.0f, 400.0f};
+        ctx.gbuffer_inverse_projection =
+            glm::inverse(rig.UnjitteredViewProj() * glm::inverse(rig.camera.GetViewMatrix()));
+    }
+    SunlitBackdrop(const SunlitBackdrop&) = delete;
+    SunlitBackdrop& operator=(const SunlitBackdrop&) = delete;
+    ~SunlitBackdrop() {
+        glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    }
+
+    void Clear(const ParticleMotionRig& rig) const {
+        constexpr std::array<float, 4> kGrey{0.5f, 0.5f, 0.5f, 1.0f};
+        const float near_m = rig.camera.GetNearPlane();
+        const float far_m = rig.camera.GetFarPlane();
+        const float ground_depth = (near_m * far_m / 40.0f - near_m) / (far_m - near_m);
+        glClearTexImage(rig.color, 0, GL_RGBA, GL_FLOAT, kGrey.data());
+        glClearTexImage(rig.sampled_depth, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &ground_depth);
+    }
+};
+
+struct FixedStepRun {
+    std::uint64_t descriptors = 0;
+    std::uint64_t pixels = 0;
+};
+
+// 120 fixed steps of ambient motes, waterfall spray and the hosted effect.
+FixedStepRun RunFixedStepFrames(std::uint64_t world_seed, bool heat_shimmer) {
+    constexpr int kWidth = 160;
+    constexpr int kHeight = 96;
+    ParticleMotionRig rig(kWidth, kHeight);
+    rig.camera.Position = {0.0f, 1.0f, 0.0f};
+    const SunlitBackdrop backdrop(rig);
+    const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
+    rig.pass.add_waterfall_spray(
+        root / "data/common/particles/waterfall_spray.json", {0.0f, 0.0f, -10.0f}, 6.0f, 3.0f);
+    Luminumbra::Rendering::EffectHost host;
+    FixedStepRun run{Luminumbra::Core::kFnv1a64StandardBasis,
+                     Luminumbra::Core::kFnv1a64StandardBasis};
+    std::vector<std::uint16_t> pixels(static_cast<std::size_t>(kWidth * kHeight) * 4u);
+    for (int frame = 0; frame < 120; ++frame) {
+        rig.pass.update_ambient_motes(root, rig.camera.Position);
+        host.update(rig.pass,
+                    {.heat_shimmer = heat_shimmer,
+                     .world_seed = world_seed,
+                     .time_s = frame / 30.0,
+                     .camera = rig.camera.Position,
+                     .ground_warmth = 1.0f},
+                    [](float, float) { return 0.0f; });
+        rig.pass.rebuild_emitter_descriptors(world_seed, static_cast<std::uint64_t>(frame));
+        rig.pass.update(1.0f / 30.0f);
+        rig.ClearTargets();
+        backdrop.Clear(rig);
+        EXPECT_GT(rig.pass.execute(rig.ctx, rig.camera), 0u);
+        glGetTextureImage(rig.color,
+                          0,
+                          GL_RGBA,
+                          GL_HALF_FLOAT,
+                          static_cast<GLsizei>(pixels.size() * sizeof(std::uint16_t)),
+                          pixels.data());
+        const std::uint64_t descriptors = rig.pass.emitter_descriptor_hash();
+        run.descriptors =
+            Luminumbra::Core::Fnv1a64(&descriptors, sizeof(descriptors), run.descriptors);
+        run.pixels = Luminumbra::Core::Fnv1a64(
+            pixels.data(), pixels.size() * sizeof(std::uint16_t), run.pixels);
+    }
+    return run;
+}
+
+TEST(ParticleMotionGl, FixedStepFramesRepeatPixelForPixelForAWorldSeed) {
+    luminumbra_shieldrt::HiddenGlContext context("particle-fixed-step");
+    ASSERT_TRUE(context.ready()) << context.error();
+
+    const FixedStepRun first = RunFixedStepFrames(77u, true);
+    const FixedStepRun second = RunFixedStepFrames(77u, true);
+    EXPECT_EQ(first.descriptors, second.descriptors);
+    EXPECT_EQ(first.pixels, second.pixels);
+
+    const FixedStepRun other_seed = RunFixedStepFrames(78u, true);
+    EXPECT_NE(first.descriptors, other_seed.descriptors);
+    EXPECT_NE(first.pixels, other_seed.pixels);
+
+    // The hosted effect is visible, not only submitted.
+    EXPECT_NE(first.pixels, RunFixedStepFrames(77u, false).pixels);
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+}
+
+// D3D12 fetches an attribute only from a 32-bit boundary and has no three-component
+// 8-bit or 16-bit format. A layered driver converts the whole buffer for each draw
+// when any enabled attribute breaks either rule (issue 2935).
+TEST(ParticleLayout, EveryAttributeIsFetchedWithoutDriverConversion) {
+    luminumbra_shieldrt::HiddenGlContext context("particle-layout");
+    ASSERT_TRUE(context.ready()) << context.error();
+    ParticlePass pass;
+    pass.init_buffers();
+    ASSERT_NE(pass.vao(), 0u);
+    glBindVertexArray(pass.vao());
+    GLint limit = 0;
+    GLint checked = 0;
+    glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &limit);
+    for (GLuint i = 0; i < static_cast<GLuint>(limit); ++i) {
+        const auto get = [i](GLenum name) {
+            GLint value = 0;
+            glGetVertexAttribiv(i, name, &value);
+            return value;
+        };
+        if (get(GL_VERTEX_ATTRIB_ARRAY_ENABLED) == 0) {
+            continue;
+        }
+        SCOPED_TRACE(i);
+        ++checked;
+        const auto slot = static_cast<GLuint>(get(GL_VERTEX_ATTRIB_BINDING));
+        GLint64 start = 0;
+        GLint stride = 0;
+        glGetInteger64i_v(GL_VERTEX_BINDING_OFFSET, slot, &start);
+        glGetIntegeri_v(GL_VERTEX_BINDING_STRIDE, slot, &stride);
+        EXPECT_EQ((start + get(GL_VERTEX_ATTRIB_RELATIVE_OFFSET)) % 4, 0);
+        EXPECT_EQ(stride % 4, 0);
+        const auto type = static_cast<GLenum>(get(GL_VERTEX_ATTRIB_ARRAY_TYPE));
+        const bool words = type == GL_FLOAT || type == GL_INT || type == GL_UNSIGNED_INT;
+        EXPECT_TRUE(words || get(GL_VERTEX_ATTRIB_ARRAY_SIZE) != 3);
+    }
+    EXPECT_EQ(checked, 5); // position, size, colour, packed word, history
+    glBindVertexArray(0);
+    pass.destroy_buffers();
+}
+
+// The shipped unpacking against the fixed-function conversion it replaced.
+TEST(ParticleLayout, PackedWordDecodesLikeSeparateAttributes) {
+    luminumbra_shieldrt::HiddenGlContext context("particle-unpack");
+    ASSERT_TRUE(context.ready()) << context.error();
+    std::ostringstream text;
+    text << std::ifstream(LUMINUMBRA_SOURCE_ROOT "/res/shaders/magical_particles.vert").rdbuf();
+    const std::string shipped = text.str();
+    const auto begin = shipped.find("void unpackTail(");
+    ASSERT_NE(begin, std::string::npos);
+    const std::string unpack = shipped.substr(begin, shipped.find("\n}\n", begin) + 3 - begin);
+    const std::string source = "#version 450 core\n"
+                               "layout (location = 0) in uint word;\n"
+                               "layout (location = 1) in uint layer;\n"
+                               "layout (location = 2) in float rotation;\n"
+                               "layout (location = 3) in float streak;\n"
+                               "layout (location = 4) in int code;\n"
+                               "out vec4 delta;\n" +
+                               unpack + R"GLSL(
+void main() {
+    uint l; int c; float s;
+    unpackTail(word, l, c, s);
+    delta = vec4(l == layer ? 0.0 : 1.0, c == code ? 0.0 : 1.0,
+                 abs(s - streak), abs(max(float(c) / 127.0, -1.0) - rotation));
+}
+)GLSL";
+    const GLuint shader = glCreateShader(GL_VERTEX_SHADER);
+    const char* const code = source.c_str();
+    glShaderSource(shader, 1, &code, nullptr);
+    glCompileShader(shader);
+    const GLuint program = glCreateProgram();
+    glAttachShader(program, shader);
+    const char* const varying = "delta";
+    glTransformFeedbackVaryings(program, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+    glLinkProgram(program);
+    GLint linked = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    ASSERT_NE(linked, 0) << source;
+
+    std::vector<Rhi::ParticleInstance> records(256);
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        records[i].atlas_layer = static_cast<std::uint16_t>(i * 257u);
+        records[i].rotation = static_cast<std::int8_t>(static_cast<int>(i) - 128);
+        records[i].streak = static_cast<std::uint8_t>(255u - i);
+    }
+    std::vector<glm::vec4> deltas(records.size(), glm::vec4(9.0f));
+    GLuint vao = 0;
+    std::array<GLuint, 2> buffers{};
+    glCreateVertexArrays(1, &vao);
+    glCreateBuffers(2, buffers.data());
+    glNamedBufferStorage(buffers[0],
+                         static_cast<GLsizeiptr>(records.size() * sizeof(records[0])),
+                         records.data(),
+                         0);
+    glNamedBufferStorage(
+        buffers[1], static_cast<GLsizeiptr>(deltas.size() * sizeof(deltas[0])), deltas.data(), 0);
+    glVertexArrayVertexBuffer(vao, 0, buffers[0], 0, sizeof(records[0]));
+    glVertexArrayAttribIFormat(vao, 0, 1, GL_UNSIGNED_INT, 20);
+    glVertexArrayAttribIFormat(vao, 1, 1, GL_UNSIGNED_SHORT, 20);
+    glVertexArrayAttribFormat(vao, 2, 1, GL_BYTE, GL_TRUE, 22);
+    glVertexArrayAttribFormat(vao, 3, 1, GL_UNSIGNED_BYTE, GL_TRUE, 23);
+    glVertexArrayAttribIFormat(vao, 4, 1, GL_BYTE, 22);
+    for (GLuint i = 0; i < 5; ++i) {
+        glVertexArrayAttribBinding(vao, i, 0);
+        glEnableVertexArrayAttrib(vao, i);
+    }
+    glBindVertexArray(vao);
+    glUseProgram(program);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffers[1]);
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBeginTransformFeedback(GL_POINTS);
+    glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(records.size()));
+    glEndTransformFeedback();
+    glDisable(GL_RASTERIZER_DISCARD);
+    glGetNamedBufferSubData(
+        buffers[1], 0, static_cast<GLsizeiptr>(deltas.size() * sizeof(deltas[0])), deltas.data());
+    for (std::size_t i = 0; i < deltas.size(); ++i) {
+        EXPECT_EQ(deltas[i].x, 0.0f) << i;
+        EXPECT_EQ(deltas[i].y, 0.0f) << i;
+        EXPECT_LE(deltas[i].z, 1.0e-6f) << i;
+        EXPECT_LE(deltas[i].w, 1.0e-6f) << i;
+    }
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    glUseProgram(0);
+    glBindVertexArray(0);
+    glDeleteBuffers(2, buffers.data());
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(program);
+    glDeleteShader(shader);
+}
+
+std::filesystem::path ParticleFiles() {
+    return std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/particles";
+}
+
+// The shipped catalogue around a fixed camera, driven as the game drives it.
+struct Catalogue {
+    ParticleMotionRig& rig;
+    Luminumbra::Rendering::EffectHost host;
+    Luminumbra::Rendering::EffectAnchorSet anchors;
+
+    explicit Catalogue(ParticleMotionRig& target)
+        : rig(target) {}
+
+    void step(int frame, std::uint64_t world_seed, float rain, float snow) {
+        using Luminumbra::Rendering::EffectSource;
+        const glm::vec3 camera = rig.camera.Position;
+        rig.pass.update_ambient_motes(LUMINUMBRA_SOURCE_ROOT, camera);
+        rig.pass.set_precipitation(ParticleFiles(), camera, rain, snow);
+        Luminumbra::Rendering::EffectHostFrame input;
+        input.heat_shimmer = true;
+        input.world_seed = world_seed;
+        input.time_s = frame / 30.0;
+        input.camera = camera;
+        input.ground_warmth = 1.0f;
+        host.update(rig.pass, input, [](float, float) { return 0.0f; });
+        rig.pass.follow_rain_ground(camera, [](int, int) { return 0.0f; });
+        std::uint64_t parent = 0;
+        for (const char* file :
+             {"landmark_motes.json", "biome_pollen.json", "biome_dust.json", "biome_frost.json"}) {
+            Luminumbra::Rendering::EffectAnchor anchor;
+            anchor.source = parent == 0 ? EffectSource::Landmark : EffectSource::Biome;
+            anchor.position = parent == 0 ? glm::vec3(1.0f, 1.0f, -6.0f) : camera;
+            anchor.parent = parent++;
+            anchor.emitter = file;
+            anchors.offer(anchor);
+        }
+        rig.pass.bind_effect_anchors(ParticleFiles(), anchors.select(camera));
+        rig.pass.update(1.0f / 30.0f);
+    }
+};
+
+float Luminance(const glm::vec4& c) {
+    return glm::dot(glm::vec3(c), glm::vec3(0.2126f, 0.7152f, 0.0722f));
+}
+
+// Draws the current particles over grey columns `band` pixels wide.
+std::vector<glm::vec4>
+DrawOver(ParticleMotionRig& rig, const SunlitBackdrop& backdrop, float even, float odd, int band) {
+    backdrop.Clear(rig);
+    std::vector<glm::vec4> pixels(static_cast<std::size_t>(rig.width * rig.height));
+    for (std::size_t i = 0; i < pixels.size(); ++i) {
+        const int column = static_cast<int>(i) % rig.width / band;
+        pixels[i] = glm::vec4(glm::vec3(column % 2 == 0 ? even : odd), 1.0f);
+    }
+    glTextureSubImage2D(
+        rig.color, 0, 0, 0, rig.width, rig.height, GL_RGBA, GL_FLOAT, pixels.data());
+    EXPECT_GT(rig.pass.execute(rig.ctx, rig.camera), 0u);
+    glGetTextureImage(rig.color,
+                      0,
+                      GL_RGBA,
+                      GL_FLOAT,
+                      static_cast<GLsizei>(pixels.size() * sizeof(glm::vec4)),
+                      pixels.data());
+    return pixels;
+}
+
+void SetNight(ParticleMotionRig& rig) {
+    rig.ctx.sky_ambient_color = glm::vec3(0.02f, 0.025f, 0.04f);
+    rig.ctx.sun.intensity = 0.0f;
+}
+
+TEST(ParticleMotionGl, FullCatalogueRepeatsPixelForPixel) {
+    luminumbra_shieldrt::HiddenGlContext context("particle-catalogue");
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto run = [](std::uint64_t world_seed) {
+        ParticleMotionRig rig(160, 96);
+        rig.camera.Position = {0.0f, 1.7f, 0.0f};
+        const SunlitBackdrop backdrop(rig);
+        rig.pass.add_waterfall_spray(
+            ParticleFiles() / "waterfall_spray.json", {0.0f, 0.0f, -10.0f}, 6.0f, 3.0f);
+        Catalogue catalogue(rig);
+        std::vector<std::uint64_t> frames;
+        for (int frame = 0; frame < 120; ++frame) {
+            const bool rain = frame < 80;
+            catalogue.step(frame, world_seed, rain ? 1.0f : 0.0f, rain ? 0.0f : 1.0f);
+            const auto pixels = DrawOver(rig, backdrop, 0.5f, 0.5f, 1);
+            frames.push_back(Luminumbra::Core::Fnv1a64(pixels.data(),
+                                                       pixels.size() * sizeof(glm::vec4),
+                                                       Luminumbra::Core::kFnv1a64StandardBasis));
+        }
+        return frames;
+    };
+    const auto first = run(77u);
+    EXPECT_EQ(first, run(77u));
+    EXPECT_NE(first.back(), run(78u).back());
+}
+
+// The dry catalogue at eye height hides at most 5% of the view. At night it
+// neither flattens the contrast of the scene nor clips it.
+TEST(ParticleMotionGl, DryCatalogueKeepsTheViewClearByDayAndNight) {
+    luminumbra_shieldrt::HiddenGlContext context("particle-coverage");
+    ASSERT_TRUE(context.ready()) << context.error();
+    constexpr int kBand = 8;
+    ParticleMotionRig rig(320, 184);
+    rig.camera.Position = {0.0f, 1.7f, 0.0f};
+    const SunlitBackdrop backdrop(rig);
+    Catalogue catalogue(rig);
+    for (int frame = 0; frame < 300; ++frame) {
+        catalogue.step(frame, 77u, 0.0f, 0.0f);
+    }
+    const auto check_coverage = [&](const char* when) {
+        // What still shows of the scene is the difference it makes to the image.
+        const auto dark = DrawOver(rig, backdrop, 0.0f, 0.0f, 1);
+        const auto bright = DrawOver(rig, backdrop, 1.0f, 1.0f, 1);
+        std::size_t covered = 0;
+        for (std::size_t i = 0; i < dark.size(); ++i) {
+            covered += bright[i].g - dark[i].g <= 0.5f ? 1u : 0u;
+        }
+        EXPECT_LE(covered * 20u, dark.size()) << when;
+    };
+    check_coverage("day");
+    SetNight(rig);
+    check_coverage("night");
+
+    // Steps marked by a 2:1 luminance difference must keep at least 1.5:1.
+    const auto night = DrawOver(rig, backdrop, 0.04f, 0.08f, kBand);
+    std::size_t pairs = 0;
+    std::size_t readable = 0;
+    std::size_t clipped = 0;
+    std::size_t changed = 0;
+    for (int y = 0; y < rig.height; ++y) {
+        for (int x = 0; x < rig.width; ++x) {
+            const auto& here = night[static_cast<std::size_t>(y * rig.width + x)];
+            clipped += std::max({here.r, here.g, here.b}) >= 1.0f ? 1u : 0u;
+            const float authored = x / kBand % 2 == 0 ? 0.04f : 0.08f;
+            changed += std::abs(Luminance(here) - authored) > 1.0e-3f ? 1u : 0u;
+            if (x % kBand == kBand - 1 && x + 1 < rig.width) {
+                const float a = Luminance(here);
+                const float b = Luminance(night[static_cast<std::size_t>(y * rig.width + x + 1)]);
+                ++pairs;
+                readable += std::max(a, b) >= 1.5f * std::min(a, b) ? 1u : 0u;
+            }
+        }
+    }
+    EXPECT_GT(changed, 0u); // The effects are in view.
+    EXPECT_GE(readable * 100u, pairs * 95u);
+    EXPECT_LT(clipped * 100u, night.size());
+}
+
+TEST(ParticleMotionGl, RainSplashIsDimAtNightAndPaleByDay) {
+    luminumbra_shieldrt::HiddenGlContext context("particle-night-splash");
+    ASSERT_TRUE(context.ready()) << context.error();
+    ParticleMotionRig rig(160, 96);
+    rig.camera.Position = {0.0f, 1.7f, 0.0f};
+    const SunlitBackdrop backdrop(rig);
+    // The shipped splash as one large, still sprite in front of the camera.
+    auto doc = nlohmann::json::parse(std::ifstream(ParticleFiles() / "precip_splash.json"));
+    ASSERT_GT(doc.at("atlas_layer").get<int>(), 3);
+    const auto zero = nlohmann::json::array({0.0f, 0.0f, 0.0f});
+    doc["spawn_rate"] = 30.0f;
+    doc["lifetime"] = 10.0f;
+    doc["origin"] = zero;
+    doc["origin_extent"] = zero;
+    doc["base_velocity"] = zero;
+    doc["velocity_jitter"] = 0.0f;
+    doc["size_curve"] = nlohmann::json::array({3.0f, 3.0f, 3.0f, 3.0f, 3.0f});
+    doc["color_a_curve"] = nlohmann::json::array({1.0f, 1.0f, 1.0f, 1.0f, 1.0f});
+    const auto path = Luminumbra::TestSupport::UniqueTempFilePath("night_splash", ".json");
+    std::ofstream(path) << doc.dump();
+    ASSERT_NE(rig.pass.add_emitter(path, {0.0f, 1.7f, -6.0f}), ParticlePass::kInvalidEmitter);
+    rig.pass.update(1.0f / 30.0f);
+    rig.pass.update(1.0f / 30.0f);
+
+    const auto peak = [&] {
+        float value = 0.0f;
+        for (const auto& pixel : DrawOver(rig, backdrop, 0.0f, 0.0f, 1)) {
+            value = std::max(value, Luminance(pixel));
+        }
+        return value;
+    };
+    const float day = peak();
+    EXPECT_GT(day, 0.3f);
+    SetNight(rig);
+    EXPECT_LT(peak(), 0.1f * day);
+    std::filesystem::remove_all(path.parent_path());
 }
 
 } // namespace

@@ -13,6 +13,8 @@ namespace Luminumbra::Net {
 // Local 30 Hz handshake time, independent of simulation progress: 150 ticks is
 // nominally five seconds, separate from the runtime TCP steady-clock deadline.
 inline constexpr std::uint64_t kAdmissionTimeoutTicks = 150;
+// A host opens its port before its world is ready, so its first answer can take this long.
+inline constexpr std::uint64_t kHostLoadingTimeoutTicks = 1800;
 inline constexpr std::size_t kAdmissionDrainLimit = 32;
 
 enum class ReplicationAdmissionRole {
@@ -57,6 +59,8 @@ public:
     void OnBodyHelloSendResult(bool sent);
     void OnBodyReplySendResult(bool sent);
     void CheckDeadline(std::uint64_t now);
+    // Joiner only: the whole exchange may last kHostLoadingTimeoutTicks.
+    void AllowHostLoading();
     void Fail(const std::string& reason);
 
     [[nodiscard]] bool admitted() const {
@@ -115,6 +119,7 @@ private:
     std::uint8_t m_body_lead = 0;
     std::uint32_t m_peer_client_id;
     ReplicationAdmissionPhase m_phase = ReplicationAdmissionPhase::Idle;
+    std::uint64_t m_limit = kAdmissionTimeoutTicks;
     std::uint64_t m_started = 0;
     std::string m_reason;
 };
@@ -134,6 +139,10 @@ public:
         m_state.EnableBody(identity);
     }
     void Begin(std::uint64_t now);
+    // Call before Begin when the host may still be loading its world.
+    void AllowHostLoading() {
+        m_state.AllowHostLoading();
+    }
     void PumpAdmission(std::uint64_t now);
     [[nodiscard]] const ReplicationAdmissionState& admission() const {
         return m_state;
@@ -155,6 +164,9 @@ public:
                                                           FrameReceiveBudget& budget) override;
     [[nodiscard]] bool IsPeerConnected() const override;
     void Close() override;
+    [[nodiscard]] bool IsPublicPlaintext() const override {
+        return m_transport.IsPublicPlaintext();
+    }
     void CloseWithReason(const std::string& reason) override;
 
 private:

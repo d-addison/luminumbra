@@ -28,6 +28,7 @@
 #endif
 
 #include "ai/DistantPolicy.h"
+#include "net/LockstepResume.h"
 #include "net/LockstepSession.h"
 #include "persistence/WorldSaveService.h"
 
@@ -251,7 +252,42 @@ std::size_t HashFrameBytes(const HashMsg& hash) {
            hash.entities.size();
 }
 
+// Takes the place of a lost link, which its owner may destroy.
+class ClosedLink final : public ILockstepTransport {
+public:
+    bool SendFrame(const std::vector<std::uint8_t>&, FrameDelivery) override {
+        return false;
+    }
+    bool TryReceiveFrame(std::vector<std::uint8_t>&) override {
+        return false;
+    }
+    [[nodiscard]] bool IsPeerConnected() const override {
+        return false;
+    }
+    void Close() override {}
+};
+
+ILockstepTransport* NoLink() {
+    static ClosedLink link;
+    return &link;
+}
+
 } // namespace
+
+struct LockstepSession::ResumeState {
+    SessionCredential ticket{};
+    std::optional<SessionCredential> key; // known once both tickets are
+    bool off = false;                     // this side ended the session
+    std::deque<InputMsg> sent;            // contiguous, the newest last
+
+    // An unfinished Reconnect.
+    ILockstepTransport* link = nullptr;
+    LockstepResumeRequest mine;
+    std::optional<LockstepResumeRequest> peer;
+    bool request_sent = false;
+    bool proof_sent = false;
+    bool peer_proven = false;
+};
 
 // --- Message encode/decode ---------------------------------------------------------
 
@@ -274,6 +310,19 @@ std::vector<std::uint8_t> EncodeHello(const HelloMsg& m) {
     PutU64(p, m.max_frame_bytes);
     PutU64(p, m.retained_byte_limit);
     PutU64(p, m.retained_message_limit);
+    // Version 5 appends this compatibility block. It is mandatory on every admission
+    // path, including the digest for an empty mod set.
+    PutU16(p, m.protocol.major);
+    PutU16(p, m.protocol.minor);
+    PutU16(p, m.protocol.patch);
+    PutU16(p, m.protocol.replication_protocol_version);
+    PutU64(p, m.protocol.mod_set_identity);
+    PutU64(p, m.protocol.rock_kit);
+    PutU16(p, static_cast<std::uint16_t>(m.protocol.packages.size()));
+    for (const auto& package : m.protocol.packages) {
+        PutString(p, package.id);
+        PutU64(p, package.digest);
+    }
     return Frame(MessageType::Hello, p);
 }
 
@@ -308,8 +357,9 @@ bool PeekMessageType(const std::vector<std::uint8_t>& frame, MessageType& out_ty
     return true;
 }
 
-bool DecodeHello(const std::vector<std::uint8_t>& frame, HelloMsg& out) {
-    Cursor c;
+namespace {
+// Leaves `c` just after the version, the last field shared by every Hello layout.
+bool OpenHello(const std::vector<std::uint8_t>& frame, Cursor& c, std::uint16_t& version) {
     if (!OpenFrame(frame, MessageType::Hello, c))
         return false;
     char magic[sizeof(kLockstepMagic)] = {0};
@@ -319,12 +369,40 @@ bool DecodeHello(const std::vector<std::uint8_t>& frame, HelloMsg& out) {
             return false;
         ch = static_cast<char>(b);
     }
-    if (std::memcmp(magic, kLockstepMagic, sizeof(kLockstepMagic)) != 0)
+    return std::memcmp(magic, kLockstepMagic, sizeof(kLockstepMagic)) == 0 && c.GetU16(version);
+}
+} // namespace
+
+std::string UnsupportedHelloVersion(const std::vector<std::uint8_t>& frame) {
+    Cursor c;
+    std::uint16_t version = 0;
+    if (!OpenHello(frame, c, version) || version == kLockstepProtocolVersion)
+        return {};
+    return "Unsupported lockstep protocol (local " + std::to_string(kLockstepProtocolVersion) +
+           ", peer " + std::to_string(version) + "). Both sides need the same game version.";
+}
+
+namespace {
+bool GetPackages(Cursor& c, std::vector<luminumbra::mods::PackageIdentity>& out) {
+    std::uint16_t count = 0;
+    if (!c.GetU16(count) || count > luminumbra::mods::PackageIdentity::kMaxCount)
         return false;
-    if (!c.GetU16(out.protocol_version))
+    out.assign(count, {});
+    for (auto& package : out) {
+        if (!c.GetString(package.id) || !c.GetU64(package.digest))
+            return false;
+    }
+    return luminumbra::mods::ValidPackageIdentities(out);
+}
+} // namespace
+
+bool DecodeHello(const std::vector<std::uint8_t>& frame, HelloMsg& out) {
+    Cursor c;
+    if (!OpenHello(frame, c, out.protocol_version))
         return false;
     // Older Hellos lack the complete identity/admission contract. In particular,
-    // v3 has preset identity but no negotiated horizon or retention settings.
+    // v3 has preset identity but no negotiated horizon or retention settings, and
+    // v4 has no engine version, replication version or mod-set identity.
     if (out.protocol_version != kLockstepProtocolVersion)
         return false;
     if (!c.GetU64(out.seed))
@@ -343,7 +421,11 @@ bool DecodeHello(const std::vector<std::uint8_t>& frame, HelloMsg& out) {
     // frame separately, without changing this decoder's compatibility contract.
     return c.GetU32(out.horizon_start) && c.GetU32(out.horizon_min) && c.GetU32(out.horizon_max) &&
            c.GetU64(out.hash_cadence_ticks) && c.GetU64(out.max_frame_bytes) &&
-           c.GetU64(out.retained_byte_limit) && c.GetU64(out.retained_message_limit);
+           c.GetU64(out.retained_byte_limit) && c.GetU64(out.retained_message_limit) &&
+           c.GetU16(out.protocol.major) && c.GetU16(out.protocol.minor) &&
+           c.GetU16(out.protocol.patch) && c.GetU16(out.protocol.replication_protocol_version) &&
+           c.GetU64(out.protocol.mod_set_identity) && c.GetU64(out.protocol.rock_kit) &&
+           GetPackages(c, out.protocol.packages);
 }
 
 bool DecodeInput(const std::vector<std::uint8_t>& frame, InputMsg& out) {
@@ -554,51 +636,6 @@ TcpTransport::~TcpTransport() {
     ::WSACleanup();
 }
 
-bool TcpTransport::Listen(std::uint16_t port, int timeout_ms) {
-    m_listen_socket = static_cast<std::intptr_t>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-    if (m_listen_socket < 0)
-        return false;
-    BOOL reuse = TRUE;
-    ::setsockopt(static_cast<SOCKET>(m_listen_socket),
-                 SOL_SOCKET,
-                 SO_REUSEADDR,
-                 reinterpret_cast<const char*>(&reuse),
-                 sizeof(reuse));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = ::htons(port);
-    if (::bind(static_cast<SOCKET>(m_listen_socket),
-               reinterpret_cast<sockaddr*>(&addr),
-               sizeof(addr)) != 0) {
-        Close();
-        return false;
-    }
-    if (::listen(static_cast<SOCKET>(m_listen_socket), 1) != 0) {
-        Close();
-        return false;
-    }
-
-    // Accept ONE client, bounded by timeout_ms via select (no hang -- regression review hygiene).
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(static_cast<SOCKET>(m_listen_socket), &rfds);
-    timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-    if (::select(0, &rfds, nullptr, nullptr, &tv) <= 0) {
-        Close();
-        return false;
-    }
-    m_socket = static_cast<std::intptr_t>(
-        ::accept(static_cast<SOCKET>(m_listen_socket), nullptr, nullptr));
-    if (m_socket < 0) {
-        Close();
-        return false;
-    }
-    u_long nonblock = 1;
-    ::ioctlsocket(static_cast<SOCKET>(m_socket), FIONBIO, &nonblock);
-    return true;
-}
-
 bool TcpTransport::Connect(const std::string& host, std::uint16_t port, int timeout_ms) {
     m_socket = static_cast<std::intptr_t>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (m_socket < 0)
@@ -711,10 +748,6 @@ void TcpTransport::Close() {
         ::shutdown(static_cast<SOCKET>(m_socket), SD_BOTH);
         ::closesocket(static_cast<SOCKET>(m_socket));
         m_socket = -1;
-    }
-    if (m_listen_socket >= 0) {
-        ::closesocket(static_cast<SOCKET>(m_listen_socket));
-        m_listen_socket = -1;
     }
 }
 
@@ -886,40 +919,6 @@ bool TcpTransport::PumpRecv() {
     }
 }
 
-bool TcpTransport::Listen(std::uint16_t port, int timeout_ms) {
-    m_listen_socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (m_listen_socket < 0)
-        return false;
-    int reuse = 1;
-    ::setsockopt(
-        static_cast<int>(m_listen_socket), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(port);
-    if (::bind(static_cast<int>(m_listen_socket),
-               reinterpret_cast<sockaddr*>(&addr),
-               sizeof(addr)) != 0 ||
-        ::listen(static_cast<int>(m_listen_socket), 1) != 0) {
-        Close();
-        return false;
-    }
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(static_cast<int>(m_listen_socket), &rfds);
-    timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-    if (::select(static_cast<int>(m_listen_socket) + 1, &rfds, nullptr, nullptr, &tv) <= 0) {
-        Close();
-        return false;
-    }
-    m_socket = ::accept(static_cast<int>(m_listen_socket), nullptr, nullptr);
-    if (m_socket < 0 || !SetNonBlocking(m_socket)) {
-        Close();
-        return false;
-    }
-    return true;
-}
-
 bool TcpTransport::Connect(const std::string& host, std::uint16_t port, int timeout_ms) {
     m_socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (m_socket < 0 || !SetNonBlocking(m_socket)) {
@@ -1032,7 +1031,6 @@ void TcpTransport::Close() {
     if (m_socket >= 0)
         ::shutdown(static_cast<int>(m_socket), SHUT_RDWR);
     CloseSocket(m_socket);
-    CloseSocket(m_listen_socket);
 }
 
 std::unique_ptr<TcpTransport> TcpTransport::FromAcceptedSocket(std::intptr_t socket,
@@ -1122,6 +1120,30 @@ void TcpListener::Close() {
 
 #endif // _WIN32
 
+bool TcpTransport::IsLocalAddress(std::uint32_t address) {
+    const auto in = [address](std::uint32_t network, int bits) {
+        return (address >> (32 - bits)) == (network >> (32 - bits));
+    };
+    return in(0x7F000000u, 8) || in(0x0A000000u, 8) || in(0xAC100000u, 12) || in(0xC0A80000u, 16) ||
+           in(0xA9FE0000u, 16);
+}
+
+bool TcpTransport::IsPublicPlaintext() const {
+    if (m_socket < 0)
+        return false; // nothing can be sent
+    sockaddr_in peer{};
+#ifdef _WIN32
+    int size = sizeof(peer);
+    const auto handle = static_cast<SOCKET>(m_socket);
+#else
+    socklen_t size = sizeof(peer);
+    const auto handle = static_cast<int>(m_socket);
+#endif
+    // An address that cannot be read counts as public.
+    return ::getpeername(handle, reinterpret_cast<sockaddr*>(&peer), &size) != 0 ||
+           peer.sin_family != AF_INET || !IsLocalAddress(ntohl(peer.sin_addr.s_addr));
+}
+
 // --- LockstepSession ---------------------------------------------------------------
 
 std::uint32_t LockstepBodySource(const Replay::BodyReplayBoot& boot, bool first) {
@@ -1140,6 +1162,7 @@ std::uint32_t LockstepBodySource(const Replay::BodyReplayBoot& boot, bool first)
 HelloMsg MakeLockstepHello(const LockstepConfig& config, std::size_t transport_frame_limit) {
     HelloMsg mine;
     mine.protocol_version = kLockstepProtocolVersion;
+    mine.protocol = config.protocol;
     mine.system_config_identity = config.system_config_identity;
     if (const auto* bodies = config.replay_header ? config.replay_header->BodyBoot() : nullptr) {
         mine.system_config_identity += "|body.v1|" + std::to_string(bodies->roster_digest);
@@ -1167,6 +1190,8 @@ LockstepSession::LockstepSession(LockstepConfig config,
     , m_transport(transport)
     , m_hooks(hooks)
     , m_replay(std::make_unique<Replay::QueuedReplayRecorder>()) {
+    if (m_config.reconnect)
+        m_resume = std::make_unique<ResumeState>();
     m_horizon = std::max(m_config.horizon_min, m_config.horizon_start);
     m_status.horizon = m_horizon;
     m_status.max_horizon_reached = m_horizon;
@@ -1269,9 +1294,11 @@ bool LockstepSession::Handshake() {
             return refuse();
         }
         if (!DecodeHello(frame, peer)) {
-            LUMINUMBRA_CORE_ERROR("lockstep[{}]: malformed or unsupported Hello version (requires "
-                                  "Hello v4 identity and admission limits)",
-                                  m_config.local_client_id);
+            m_status.handshake_error = UnsupportedHelloVersion(frame);
+            if (m_status.handshake_error.empty())
+                m_status.handshake_error = "malformed lockstep Hello";
+            LUMINUMBRA_CORE_ERROR(
+                "lockstep[{}]: {}", m_config.local_client_id, m_status.handshake_error);
             return refuse();
         }
         got_peer = true;
@@ -1286,6 +1313,13 @@ bool LockstepSession::Handshake() {
                               m_config.local_client_id,
                               mine.protocol_version,
                               peer.protocol_version);
+        return refuse();
+    }
+    if (const auto result = NegotiateSessionProtocol(mine.protocol, peer.protocol);
+        !result.accepted) {
+        m_status.handshake_error = result.reason;
+        LUMINUMBRA_CORE_ERROR(
+            "lockstep[{}]: {}", m_config.local_client_id, m_status.handshake_error);
         return refuse();
     }
     if (peer.seed != mine.seed) {
@@ -1343,6 +1377,8 @@ bool LockstepSession::Handshake() {
     if (m_status.desynced) {
         return false;
     }
+    if (!SendTicket())
+        return refuse();
     // Pre-schedule the local input for ticks [1.. horizon]: delay-based lockstep sends
     // inputs `horizon` ticks ahead, so the first `horizon` ticks' local inputs are in
     // flight before the first tick runs.
@@ -1352,6 +1388,7 @@ bool LockstepSession::Handshake() {
     }
     m_handshaken = true;
     m_status.handshaken = true;
+    m_status.epoch = 1;
     return true;
 }
 
@@ -1379,8 +1416,14 @@ void LockstepSession::TransportDisconnected(std::optional<std::uint64_t> stop_ti
     }
     if (!m_status.desynced && m_receive_drain_pending)
         return;
+    if (CanResume() && !m_transport->IsPeerConnected()) {
+        Suspend();
+        return;
+    }
     m_transport->Close();
     m_disconnected = true;
+    m_status.resumable = false;
+    m_status.suspended = false;
     m_status.peer_disconnected = true;
     m_pending_outbound.clear();
     m_pending_outbound_bytes = 0;
@@ -1389,6 +1432,9 @@ void LockstepSession::TransportDisconnected(std::optional<std::uint64_t> stop_ti
 
 bool LockstepSession::SendOrQueueFrame(std::vector<std::uint8_t> frame) {
     if (frame.size() > std::min(kMaxFramePayloadBytes, m_transport->MaxFramePayloadBytes())) {
+        // No later link would make it fit.
+        if (m_resume)
+            m_resume->off = true;
         TransportDisconnected();
         return false;
     }
@@ -1445,6 +1491,8 @@ bool LockstepSession::ScheduleLocalInput(std::uint64_t tick) {
     const auto limit = std::min(m_frame_limit, m_transport->MaxFramePayloadBytes());
     if (limit < overhead || blob.size() > limit - overhead ||
         (m_hooks.apply_body_step && blob.size() > Replay::kMaxBodyTickBytes)) {
+        if (m_resume)
+            m_resume->off = true;
         TransportDisconnected();
         return false;
     }
@@ -1452,15 +1500,20 @@ bool LockstepSession::ScheduleLocalInput(std::uint64_t tick) {
     // Collect the remaining local slots without sending into a closed session.
     const bool closing = m_handshaken && (m_received_bye_tick || m_transport_close_admission_tick ||
                                           !m_transport->IsPeerConnected());
-    if (!closing) {
-        const InputMsg msg{.tick = tick, .client_id = m_config.local_client_id, .inputs = blob};
-        if (!SendOrQueueFrame(EncodeInput(msg)))
-            return false;
+    const InputMsg msg{.tick = tick, .client_id = m_config.local_client_id, .inputs = blob};
+    const bool sent = closing || SendOrQueueFrame(EncodeInput(msg));
+    // A link lost by this send keeps the collected input for the next link.
+    if (!sent && !CanResume())
+        return false;
+    if (m_resume) {
+        m_resume->sent.push_back(msg);
+        while (m_resume->sent.size() > std::size_t{2} * m_config.horizon_max)
+            m_resume->sent.pop_front();
     }
     // Buffer locally once accepted/retained for reliable retry, or while draining.
     m_inputs[tick][m_config.local_client_id] = std::move(blob);
     m_local_input_scheduled_through = tick;
-    return true;
+    return sent;
 }
 
 bool LockstepSession::ComparePeerHash(PeerCheckpoint& checkpoint) {
@@ -1782,6 +1835,9 @@ bool LockstepSession::DrainPeerMessages() {
                 }
                 break;
             }
+            case MessageType::Ticket:
+                ReceiveTicket(frame);
+                break;
             case MessageType::Hello:
             default:
                 // A stray Hello / unknown after handshake is ignored (forward-compat: an
@@ -1842,6 +1898,7 @@ TickResult LockstepSession::PumpTick(std::uint64_t budget_ticks) {
     const auto terminal_result = [&] {
         result.outcome = m_status.desynced            ? TickOutcome::Desync
                          : m_status.peer_disconnected ? TickOutcome::PeerDisconnected
+                         : m_status.suspended         ? TickOutcome::Suspended
                                                       : TickOutcome::WaitingForPeer;
         result.tick = m_status.desynced            ? m_status.desync_tick
                       : m_status.peer_disconnected ? m_status.disconnect_tick
@@ -1855,6 +1912,8 @@ TickResult LockstepSession::PumpTick(std::uint64_t budget_ticks) {
             TransportDisconnected();
         return terminal_result();
     }
+    if (m_status.suspended && !PumpResume())
+        return terminal_result();
     if (m_hooks.apply_body_step)
         m_body_final_tick = budget_ticks;
     // 1) Drain peer messages (inputs, hash compares, disconnect). A fatal state stops here.
@@ -1874,6 +1933,11 @@ TickResult LockstepSession::PumpTick(std::uint64_t budget_ticks) {
         return terminal_result();
     }
     if (m_agreed_tick >= budget_ticks) {
+        // The other side can still lack the last inputs, which only this side has.
+        if (m_transport_close_admission_tick && CanResume()) {
+            TransportDisconnected();
+            return terminal_result();
+        }
         const bool hash_pending =
             m_hooks.apply_body_step && m_confirmed_peer_hash_tick < budget_ticks;
         result.outcome = m_pending_outbound.empty() && !m_receive_drain_pending && !hash_pending
@@ -2072,8 +2136,11 @@ TickResult LockstepSession::PumpTick(std::uint64_t budget_ticks) {
                 remaining -= part->size();
             }
             if (oversized || !SendOrQueueFrame(EncodeHash(local))) {
-                if (oversized)
+                if (oversized) {
+                    if (m_resume)
+                        m_resume->off = true;
                     TransportDisconnected();
+                }
                 send_failed = true;
                 if (m_status.desynced)
                     return terminal_result();
@@ -2091,12 +2158,14 @@ TickResult LockstepSession::PumpTick(std::uint64_t budget_ticks) {
     }
 
     // A failed send must not hide a divergence in the tick we just executed.
-    if (send_failed)
+    // A session that can resume reports the tick first, and the lost link with the next call.
+    if (send_failed && !CanResume())
         return terminal_result();
 
+    const bool link_lost = m_transport_close_admission_tick && CanResume();
     result.outcome =
         (m_agreed_tick >= budget_ticks && m_pending_outbound.empty() && !m_receive_drain_pending &&
-         (!m_hooks.apply_body_step || m_confirmed_peer_hash_tick >= budget_ticks))
+         !link_lost && (!m_hooks.apply_body_step || m_confirmed_peer_hash_tick >= budget_ticks))
             ? TickOutcome::Finished
             : TickOutcome::Advanced;
     return result;
@@ -2144,6 +2213,7 @@ bool LockstepSession::OpenReplayRecorder() {
     header.preset_hash =
         std::strtoull(Luminumbra::Replay::Fnv1a64Hex(m_config.preset).c_str(), nullptr, 16);
     header.engine_version = std::string(luminumbra::core::GetEngineVersionString());
+    header.packages = m_config.protocol.packages;
     if (m_config.replay_header) {
         const auto& captured = *m_config.replay_header;
         if (!ReplayBootMatches(captured, m_config)) {
@@ -2223,6 +2293,13 @@ void LockstepSession::Disconnect() {
     m_receive_work = {};
     if (m_disconnected)
         return;
+    if (m_resume) {
+        m_resume->off = true;
+        if (m_resume->link)
+            m_resume->link->Close();
+        m_resume->link = nullptr;
+        m_status.reconnecting = false;
+    }
     if (m_disconnect_pending) {
         TransportDisconnected();
         return;
@@ -2243,6 +2320,162 @@ void LockstepSession::Disconnect() {
         LUMINUMBRA_CORE_WARN("lockstep[{}]: disconnect send failed", m_config.local_client_id);
     }
     TransportDisconnected();
+}
+
+// --- Reconnect ---------------------------------------------------------------------
+
+bool LockstepSession::CanResume() const {
+    return m_resume && m_resume->key && !m_resume->off && m_handshaken && !m_status.desynced &&
+           !m_received_bye_tick && !m_disconnected;
+}
+
+bool LockstepSession::SendTicket() {
+    if (!m_resume || m_transport->IsPublicPlaintext() ||
+        m_transport->MaxFramePayloadBytes() < kLockstepResumeFrameBytes)
+        return true;
+    m_resume->ticket = MakeSessionSecret();
+    return SendOrQueueFrame(EncodeLockstepTicket(m_resume->ticket));
+}
+
+void LockstepSession::ReceiveTicket(const std::vector<std::uint8_t>& frame) {
+    SessionCredential theirs;
+    // No ticket of this side went out over a public link, so none is accepted there.
+    if (!m_resume || m_resume->key || m_resume->ticket == SessionCredential{})
+        return;
+    if (!DecodeLockstepTicket(frame, theirs)) {
+        ++m_status.rejected_peer_messages;
+        return;
+    }
+    const bool lower = m_config.local_client_id < m_config.peer_client_id;
+    m_resume->key = lower ? LockstepSessionKey(m_resume->ticket, theirs)
+                          : LockstepSessionKey(theirs, m_resume->ticket);
+    m_status.resumable = true;
+}
+
+void LockstepSession::Suspend() {
+    m_transport->Close();
+    m_transport = NoLink();
+    m_disconnect_pending = false;
+    m_pending_outbound.clear();
+    m_pending_outbound_bytes = 0;
+    m_status.disconnect_tick = 0;
+    m_status.suspended = true;
+}
+
+bool LockstepSession::Reconnect(ILockstepTransport* transport) {
+    if (!m_status.suspended || !CanResume() || !transport || transport == m_resume->link ||
+        transport->MaxFramePayloadBytes() < std::max(kLockstepResumeFrameBytes, m_frame_limit))
+        return false;
+    if (m_resume->link)
+        m_resume->link->Close();
+    m_resume->link = transport;
+    m_resume->mine = {.client_id = m_config.local_client_id,
+                      .epoch = m_status.epoch,
+                      .agreed_tick = m_agreed_tick,
+                      .confirmed_tick = m_confirmed_peer_hash_tick,
+                      .nonce = MakeSessionSecret()};
+    m_resume->peer.reset();
+    m_resume->request_sent = m_resume->proof_sent = m_resume->peer_proven = false;
+    m_status.reconnecting = true;
+    m_status.reconnect_error.clear();
+    return true;
+}
+
+bool LockstepSession::RefuseResume(const char* reason) {
+    m_resume->link->Close();
+    m_resume->link = nullptr;
+    m_status.reconnecting = false;
+    m_status.reconnect_error = reason;
+    LUMINUMBRA_CORE_WARN("lockstep[{}]: reconnect refused: {}", m_config.local_client_id, reason);
+    return false;
+}
+
+bool LockstepSession::PumpResume() {
+    auto& resume = *m_resume;
+    if (!resume.link)
+        return false;
+    if (!resume.key)
+        return RefuseResume("this session has no key");
+    const auto& key = *resume.key;
+    // A refused send on an open link is tried again with the next call.
+    if (!resume.request_sent)
+        resume.request_sent = resume.link->SendFrame(EncodeLockstepResumeRequest(resume.mine));
+    std::vector<std::uint8_t> frame;
+    while (!resume.peer_proven && m_receive_work.polls_left != 0) {
+        --m_receive_work.polls_left;
+        if (!resume.link->TryReceiveFrame(frame))
+            break;
+        m_receive_work.payload_bytes += frame.size();
+        if (!resume.peer) {
+            LockstepResumeRequest peer;
+            if (!DecodeLockstepResumeRequest(frame, peer) ||
+                peer.client_id != m_config.peer_client_id)
+                return RefuseResume("not a resume request of the expected peer");
+            resume.peer = peer;
+            continue;
+        }
+        SessionProof proof;
+        if (!DecodeLockstepResumeProof(frame, proof) ||
+            !SameProof(proof, ProveLockstepResume(key, *resume.peer, resume.mine)))
+            return RefuseResume("the peer does not know the key of this session");
+        resume.peer_proven = true;
+    }
+    if (resume.request_sent && resume.peer && !resume.proof_sent)
+        resume.proof_sent = resume.link->SendFrame(
+            EncodeLockstepResumeProof(ProveLockstepResume(key, resume.mine, *resume.peer)));
+    if (!resume.peer || !resume.peer_proven || !resume.proof_sent) {
+        // Checked after the receive, so a last answer on a closed link still counts.
+        return resume.link->IsPeerConnected() ? false
+                                              : RefuseResume("the new link closed too early");
+    }
+
+    const auto peer = *resume.peer;
+    m_transport = std::exchange(resume.link, nullptr);
+    m_transport_close_admission_tick.reset();
+    m_receive_drain_pending = false;
+    m_status.suspended = m_status.reconnecting = false;
+    m_status.epoch = std::max(m_status.epoch, peer.epoch) + 1;
+    if (!HistoryCovers(peer)) {
+        // The other side is genuine, but no later link would help. Bye tells it.
+        m_status.reconnect_error = "the missing history is no longer kept";
+        Disconnect();
+        return false;
+    }
+    return ResendTo(peer);
+}
+
+bool LockstepSession::HistoryCovers(const LockstepResumeRequest& peer) const {
+    // Only the ticks that this side ran can be confirmed there, and the other way round.
+    if (peer.confirmed_tick > m_agreed_tick || peer.epoch == 0 ||
+        peer.epoch == (std::numeric_limits<std::uint32_t>::max)() ||
+        peer.agreed_tick > m_local_input_scheduled_through)
+        return false;
+    if (peer.agreed_tick < m_local_input_scheduled_through &&
+        (m_resume->sent.empty() || m_resume->sent.front().tick > peer.agreed_tick + 1))
+        return false;
+    const auto cadence = m_config.hash_cadence_ticks;
+    if (cadence == 0 || m_agreed_tick / cadence <= peer.confirmed_tick / cadence)
+        return true;
+    return m_local_hashes.contains((peer.confirmed_tick / cadence + 1) * cadence);
+}
+
+bool LockstepSession::ResendTo(const LockstepResumeRequest& peer) {
+    // Hashes first: the other side may wait for them before it runs another tick.
+    for (auto hash = m_local_hashes.upper_bound(peer.confirmed_tick); hash != m_local_hashes.end();
+         ++hash) {
+        if (!SendOrQueueFrame(EncodeHash(*hash->second)))
+            return false;
+    }
+    for (const auto& input : m_resume->sent) {
+        if (input.tick > peer.agreed_tick && !SendOrQueueFrame(EncodeInput(input)))
+            return false;
+    }
+    // Nothing was scheduled ahead while the buffered inputs of the old link ran out.
+    while (m_local_input_scheduled_through < m_agreed_tick + m_horizon) {
+        if (!ScheduleLocalInput(m_local_input_scheduled_through + 1))
+            return false;
+    }
+    return true;
 }
 
 } // namespace Luminumbra::Net

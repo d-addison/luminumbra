@@ -1,10 +1,14 @@
 #pragma once
 
+#include "luminumbra_client/ui/GraphicsSettingRows.h"
+#include "luminumbra_common/core/GraphicsCapabilitySettings.h"
 #include "luminumbra_common/core/GraphicsPresetClassifier.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 
+#include <algorithm>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace Luminumbra::Client {
@@ -13,7 +17,9 @@ enum class GraphicsEditKind {
     Preset,
     Reset,
     Override,
-    DetectApply
+    DetectApply,
+    Feature, // key and a string value, see GraphicsFeatureValues
+    ResetFeatures
 };
 
 struct GraphicsEdit {
@@ -75,6 +81,17 @@ ReduceGraphicsSettings(const luminumbra::core::GraphicsSettings& current,
                                    .recommended_preset = recommendation.preset};
             break;
         }
+        case GraphicsEditKind::Feature: {
+            const auto* value = std::get_if<std::string>(&edit.value);
+            if (value == nullptr || !SetGraphicsFeature(candidate.features, edit.key, *value)) {
+                error = "Invalid graphics setting";
+                return false;
+            }
+            break;
+        }
+        case GraphicsEditKind::ResetFeatures:
+            candidate.features = {};
+            break;
         default:
             error = "Invalid graphics action";
             return false;
@@ -89,6 +106,8 @@ ReduceGraphicsSettings(const luminumbra::core::GraphicsSettings& current,
 
 struct GraphicsSettingsDisplay {
     luminumbra::core::ResolvedGraphics effective;
+    luminumbra::core::GraphicsFeatures features;
+    GraphicsRows rows;
     std::string preset_label;
     std::string hardware;
     std::string status;
@@ -101,6 +120,7 @@ BuildGraphicsSettingsDisplay(const luminumbra::core::GraphicsSettings& settings,
                              const std::string& status) {
     using namespace luminumbra::core;
     GraphicsSettingsDisplay display;
+    display.features = settings.features;
     std::string error;
     if (!ResolveGraphics(settings, session, display.effective, error)) {
         display.status = error;
@@ -144,7 +164,19 @@ public:
             m_status = std::move(error);
             return false;
         }
+        // Refuse a choice that would be saved as active while something else runs.
+        if (edit.kind == GraphicsEditKind::Feature) {
+            const auto row = m_rows.find(edit.key);
+            if (row != m_rows.end() &&
+                (row->second.locked || std::ranges::find(row->second.unavailable_options,
+                                                         std::get<std::string>(edit.value)) !=
+                                           row->second.unavailable_options.end())) {
+                m_status = row->second.reason;
+                return false;
+            }
+        }
         m_pending = std::move(candidate);
+        m_candidate = {};
         m_apply_error.clear();
         m_status = "Applying graphics";
         return true;
@@ -153,6 +185,7 @@ public:
     // Replay an admitted snapshot through the same render-thread apply path.
     void Restore(const luminumbra::core::GraphicsSettings& saved) {
         m_pending = saved;
+        m_candidate = {};
         m_status = "Restoring graphics";
         m_apply_error.clear();
     }
@@ -162,15 +195,55 @@ public:
     const luminumbra::core::GraphicsSettings& Settings() const {
         return m_settings;
     }
+    // Resolve without publishing. The renderer can still refuse the transaction.
+    bool ResolveForApply(const luminumbra::core::AdapterCapabilities& adapter,
+                         float fov,
+                         float hud_scale,
+                         luminumbra::core::ResolvedGraphics& result,
+                         std::string& error,
+                         luminumbra::core::FramePacing pacing) {
+        m_candidate = luminumbra::core::ResolveGraphicsCapabilities(
+            m_pending ? *m_pending : m_settings,
+            adapter,
+            m_session,
+            {.pacing = pacing, .fov = fov, .hud_scale = hud_scale},
+            m_active.effective ? &*m_active.effective : nullptr);
+        error = m_candidate.error;
+        if (!m_candidate.effective)
+            return false;
+        m_candidate_fingerprint = adapter.fingerprint;
+        m_candidate_rows = BuildGraphicsRows(adapter, m_candidate.unavailable);
+        result = m_candidate.effective->graphics;
+        return true;
+    }
+
+    // Called after successful startup or a successful edit. An incomplete probe
+    // never replaces a previously verified identity.
+    bool ConfirmCapabilities() {
+        if (!m_candidate.effective)
+            return false;
+        m_active = std::exchange(m_candidate, {});
+        m_rows = std::exchange(m_candidate_rows, {});
+        if (m_candidate_fingerprint.empty() ||
+            m_candidate_fingerprint == m_settings.last_verified_fingerprint)
+            return false;
+        m_settings.last_verified_fingerprint = m_candidate_fingerprint;
+        return true;
+    }
+
     void Applied(bool success, double now) {
         if (!m_pending)
             return;
         if (success) {
             m_settings = std::move(*m_pending);
+            ConfirmCapabilities();
             ScheduleSave(now);
         } else {
+            m_apply_error = m_candidate.error.empty()
+                                ? "Graphics apply failed; previous values retained"
+                                : m_candidate.error;
+            m_candidate = {};
             m_status.clear();
-            m_apply_error = "Graphics apply failed; previous values retained";
         }
         m_pending.reset();
     }
@@ -194,13 +267,42 @@ public:
         const auto status = m_status + (m_apply_error.empty() ? ""
                                         : m_status.empty()    ? m_apply_error
                                                               : " | " + m_apply_error);
-        return BuildGraphicsSettingsDisplay(m_pending ? *m_pending : m_settings, m_session, status);
+        auto display = BuildGraphicsSettingsDisplay(
+            m_pending && !m_active.effective ? *m_pending : m_settings, m_session, status);
+        if (m_active.effective) {
+            display.effective = m_active.effective->graphics;
+            display.features = m_active.effective->features;
+            display.rows = m_rows;
+            if (display.effective.base_preset != m_settings.base_preset) {
+                display.preset_label = "Active " +
+                                       std::string(luminumbra::core::GraphicsPresetDisplayName(
+                                           display.effective.base_preset)) +
+                                       " | Requested " + display.preset_label;
+            }
+            const auto append = [&](std::string_view message) {
+                if (!display.status.empty())
+                    display.status += " | ";
+                display.status += message;
+            };
+            if (!m_active.fallback_notice.empty())
+                append(m_active.fallback_notice);
+            for (const auto& reason : m_active.unavailable)
+                append(reason.message);
+            if (!m_active.pending_restart.empty())
+                append("Restart required to apply display changes.");
+        }
+        return display;
     }
 
 private:
     luminumbra::core::GraphicsSettings m_settings;
     luminumbra::core::GraphicsOverrides m_session;
     std::optional<luminumbra::core::GraphicsSettings> m_pending;
+    luminumbra::core::GraphicsCapabilityState m_active;
+    luminumbra::core::GraphicsCapabilityState m_candidate;
+    std::string m_candidate_fingerprint;
+    GraphicsRows m_rows;
+    GraphicsRows m_candidate_rows;
     std::string m_status;
     std::string m_apply_error;
     bool m_save_pending = false;

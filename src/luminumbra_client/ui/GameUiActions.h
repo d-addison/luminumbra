@@ -1,5 +1,6 @@
 #pragma once
 
+#include "net/ServerBrowser.h"
 #include "persistence/AsyncSavedWorldCatalog.h"
 #include "ui/core/UiActionRegistry.h"
 #include "world/WorldgenOverride.h"
@@ -46,6 +47,12 @@ using SavedWorldList = Persistence::AsyncSavedWorldCatalog::Scan;
 // Pause-menu actions ("resume" / "quit") routed back to main_client, which owns game state +
 // cursor.
 using PauseActionCallback = std::function<void(const std::string&)>;
+// The client's server browser, polled once per frame. It opens no socket until a screen
+// calls Start, and the screen calls Stop when it closes. UI thread only.
+using ServerBrowserAccess = std::function<Net::ServerBrowser&()>;
+// What this client would announce when it joins, for ServerBrowserConfig::local. It names no
+// world, so a joinable server reads as ServerMismatch::World: load its seed and preset first.
+using ServerBrowserIdentity = std::function<Net::DiscoveryIdentity()>;
 
 namespace GameUi {
 inline constexpr UI::ActionKey<WorldCreationCallback> kCreateWorld{"world.create"};
@@ -58,5 +65,7 @@ inline constexpr UI::ActionKey<WorldPresetRenamer> kRenamePreset{"preset.rename"
 inline constexpr UI::ActionKey<LoadWorldCallback> kLoadWorld{"world.load"};
 inline constexpr UI::ActionKey<SavedWorldList> kListWorlds{"world.list"};
 inline constexpr UI::ActionKey<PauseActionCallback> kPause{"pause"};
+inline constexpr UI::ActionKey<ServerBrowserAccess> kServerBrowser{"servers.browser"};
+inline constexpr UI::ActionKey<ServerBrowserIdentity> kServerIdentity{"servers.identity"};
 } // namespace GameUi
 } // namespace Luminumbra::Client

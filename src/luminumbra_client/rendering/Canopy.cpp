@@ -27,6 +27,7 @@ float Number(const Json& value) {
 }
 
 std::string Id(const Json& value) {
+    Require(value.is_string(), "expected text");
     const auto name = value.get<std::string>();
     Require(!name.empty() && name.size() <= 64 && name[0] >= 'a' && name[0] <= 'z' &&
                 name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") ==
@@ -60,7 +61,10 @@ Canopy Canopy::Compile(std::string_view document,
                 Require(objects.back().insert(v.get<std::string>()).second, "duplicate key");
             return true;
         });
-    Require(document.find('\0') == std::string_view::npos && data.size() == 11 &&
+    // A tree without a rustle leaves out both sound members. One of them alone is malformed.
+    const bool audible = data.contains("sound_part");
+    Require(audible == data.contains("sound_id"), "sound binding");
+    Require(document.find('\0') == std::string_view::npos && data.size() == (audible ? 11u : 9u) &&
                 data.at("schema") == "luminumbra.canopy.v1" && data.at("kit_id") == kit.kitId,
             "schema or kit");
     for (const auto* version : {"material_version", "acoustic_version"})
@@ -77,13 +81,17 @@ Canopy Canopy::Compile(std::string_view document,
         sound.lodCount = kTreeLodCount;
         return sound;
     };
-    tree.sound = donor(Id(data.at("sound_part")));
-    Require(tree.sound.soundId == Id(data.at("sound_id")), "sound binding");
+    if (audible) {
+        tree.sound = donor(Id(data.at("sound_part")));
+        Require(tree.sound.soundId == Id(data.at("sound_id")), "sound binding");
+    }
     const auto& pools = kit.variations.canopy;
     if (const auto found = pools.find(tree.part); found != pools.end()) {
         tree.variation = found->second;
-        for (const auto& member : tree.variation->pool)
-            tree.variationSounds.push_back(donor(member.part));
+        for (const auto& member : tree.variation->pool) {
+            Require(kit.parts.contains(member.part), "unknown variation part");
+            tree.variationSounds.push_back(audible ? donor(member.part) : Client::App::PartSound{});
+        }
     }
     const auto& atlas = data.at("atlas");
     const bool capped = atlas.contains("max_distance_m");
@@ -114,9 +122,12 @@ Canopy Canopy::Compile(std::string_view document,
                 atlas.at("views_sha256") == Sha256(tree.reference),
             "views digest");
     std::set<std::string> stems;
-    Require(data.at("roles").size() == roles.size(), "role count");
+    const auto& stemOf = data.at("roles");
+    const bool joined = !stemOf.contains(roles[1]);
+    Require(stemOf.size() == roles.size() - (joined ? 1 : 0), "role count");
     for (const auto* role : roles)
-        Require(stems.insert(Id(data.at("roles").at(role))).second, "duplicate role");
+        if (stemOf.contains(role))
+            Require(stems.insert(Id(stemOf.at(role))).second, "duplicate role");
     const auto& levels = data.at("levels");
     Require(levels.is_array() && levels.size() == 4, "level count");
     tree.lod = {true,
@@ -135,7 +146,9 @@ Canopy Canopy::Compile(std::string_view document,
         if (i == 3)
             break;
         for (std::size_t j = 0; j < roles.size(); ++j) {
-            const auto stem = Id(data.at("roles").at(roles[j]));
+            if (!stemOf.contains(roles[j]))
+                continue;
+            const auto stem = Id(stemOf.at(roles[j]));
             const auto path = directory / (stem + "_" + std::to_string(i) + ".lmesh");
             auto payload = MeshLoader::Read(path.string());
             Require(payload != nullptr, "missing " + path.filename().string());
@@ -165,6 +178,29 @@ Canopy Canopy::Compile(std::string_view document,
     return tree;
 } catch (const Json::exception& e) {
     throw std::invalid_argument(e.what());
+}
+
+std::size_t Canopy::draws() const {
+    std::size_t levels = 1;
+    for (std::size_t i = 1; i < meshes.size(); ++i)
+        levels += deviation[i] != deviation[i - 1];
+    std::size_t parts = 0;
+    for (std::size_t role = 0; role < roles.size(); ++role)
+        parts += has(role);
+    return parts * levels + 1;
+}
+
+void Canopy::CheckForest(std::span<const std::shared_ptr<const Canopy>> trees) {
+    std::size_t total = 0;
+    std::string each;
+    for (const auto& tree : trees) {
+        total += tree->draws();
+        each += (each.empty() ? "" : ", ") + tree->part + " " + std::to_string(tree->draws());
+    }
+    Require(total <= kForestDraws,
+            "forest needs " + std::to_string(total) + " draws, more than the limit of " +
+                std::to_string(kForestDraws) + " (" + each +
+                "); use fewer variants, or join the branches to the trunk mesh");
 }
 
 void Canopy::MeasureQuad() {
@@ -215,6 +251,10 @@ void Canopy::CheckLevels() const {
         bool grounded = false;
         for (std::size_t role = 0; role < meshes[i].size(); ++role) {
             const auto& mesh = meshes[i][role];
+            if (role == 1 && !has(role)) {
+                Require(mesh.indices.empty() && mesh.vertices.empty(), "partial branches" + label);
+                continue;
+            }
             Require(mesh.wind.empty() == meshes.front()[role].wind.empty() &&
                         (mesh.wind.empty() || mesh.wind.size() == mesh.vertices.size()),
                     "inconsistent wind stream" + label);

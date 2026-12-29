@@ -1,7 +1,7 @@
 {
   "id": "ci.self-hosted-admission",
   "source": "docs/development.md#linux-worker-admission-tooling",
-  "statement": "A one-shot Linux supervisor authenticates a local service bridge, normalizes one same-repository push or pull request, and checks both LUM_SELF_HOSTED gates and a durable replay reservation before worker creation. The worker receives sealed stdin, separate credentials, a clean environment and pre-exec cgroup containment. The supervisor handles cancellation, lifetime and descendant cleanup. Offline controls model privileged transitions and cgroup operations. The read-only qualifier checks policy and host prerequisites. Pinned service and worker integration and deployed-host evidence remain pending. Linux routing stays disabled.",
+  "statement": "A repository-owned service bridge reads queued same-repository jobs and the LUM_SELF_HOSTED variable from the GitHub API. A one-shot Linux supervisor authenticates that local bridge, normalizes one same-repository push or pull request, and checks both LUM_SELF_HOSTED gates and a durable replay reservation before worker creation. The worker receives sealed stdin, separate credentials, a clean environment and pre-exec cgroup containment. The supervisor handles cancellation, lifetime and descendant cleanup. Offline controls model privileged transitions and cgroup operations. The read-only qualifier checks policy and host prerequisites. A worker adapter, its pinned integration with the bridge and deployed-host evidence remain pending. Linux routing stays disabled.",
   "status": "partial",
   "evidence": [
     {
@@ -27,6 +27,14 @@
     {
       "kind": "ctest",
       "ref": "SelfHostedListenerContract"
+    },
+    {
+      "kind": "script",
+      "ref": "tools/ci/self_hosted_bridge.py"
+    },
+    {
+      "kind": "ctest",
+      "ref": "SelfHostedBridgeContract"
     },
     {
       "kind": "script",

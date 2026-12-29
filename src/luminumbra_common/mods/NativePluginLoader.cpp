@@ -2,6 +2,7 @@
 
 #include <luminumbra/abi/body_feature.h>
 
+#include "ModArchive.h"
 #include "authoring/PrefabDigest.h"
 #include "body/FeatureRegistry.h"
 #include "core/FilesystemPath.h"
@@ -13,6 +14,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <optional>
 #include <string>
 #include <utility>
@@ -398,6 +400,8 @@ LumStatus LUM_CALL RegisterBodyFeature(const LumBodyFeatureTable* table) noexcep
 } // namespace
 
 struct NativePluginLoader::State {
+    // Declared first, so deleted last: Windows keeps the mapped file and its folder locked.
+    std::unique_ptr<TemporaryFolder> copy;
     std::optional<NativeFileOwner> image;
 #if defined(_WIN32)
     std::vector<NativeFileOwner> parents;
@@ -528,6 +532,60 @@ struct NativePluginLoader::State {
 NativePluginLoader::NativePluginLoader() = default;
 NativePluginLoader::~NativePluginLoader() = default;
 
+NativePluginResult
+NativePluginLoader::load_signed_package(const std::filesystem::path& package_root,
+                                        std::string_view library,
+                                        std::span<const SignerPublicKey> trusted_keys,
+                                        bool trust_granted,
+                                        const LumHostApi& host,
+                                        const NativePluginPolicy& policy) {
+    if (!trust_granted) {
+        return NativePluginResult::Untrusted;
+    }
+    if (m_state) {
+        return NativePluginResult::AlreadyLoaded;
+    }
+    std::optional<ModArchive> archive;
+    PackageSignature package;
+    if (IsArchivePath(package_root)) {
+        try {
+            archive.emplace(ModArchive::Open(package_root));
+        } catch (const std::exception&) {
+            return NativePluginResult::SignatureRefused;
+        }
+        package = VerifyPackage(archive->files(), trusted_keys);
+    } else {
+        package = VerifyPackage(package_root, trusted_keys);
+    }
+    if (package.state != SignatureState::Trusted) {
+        return NativePluginResult::SignatureRefused;
+    }
+    const auto file = std::find_if(package.files.begin(),
+                                   package.files.end(),
+                                   [library](const auto& entry) { return entry.path == library; });
+    if (file == package.files.end()) {
+        return NativePluginResult::FileRefused;
+    }
+    // load_image() maps exactly the bytes that match this signed digest, so replacing the
+    // library after the check above is refused as well.
+    if (!archive) {
+        const auto path = package_root / Filesystem::PathFromUtf8(library);
+        return load_image(path, file->sha256, nullptr, host, policy);
+    }
+    try {
+        // Windows can map a library only from a file.
+        auto copy = std::make_unique<TemporaryFolder>(std::filesystem::temp_directory_path() /
+                                                      "luminumbra-plugin-");
+        std::filesystem::permissions(copy->path(), std::filesystem::perms::owner_all);
+        const auto path = copy->path() / Filesystem::PathFromUtf8(library).filename();
+        WriteNewFile(path, archive->files().read(file->path, kMaxPluginBytes));
+        archive.reset();
+        return load_image(path, file->sha256, std::move(copy), host, policy);
+    } catch (const std::exception&) {
+        return NativePluginResult::FileRefused;
+    }
+}
+
 NativePluginResult NativePluginLoader::load(const std::filesystem::path& path,
                                             std::string_view expected_sha256,
                                             bool trust_granted,
@@ -539,6 +597,14 @@ NativePluginResult NativePluginLoader::load(const std::filesystem::path& path,
     if (m_state) {
         return NativePluginResult::AlreadyLoaded;
     }
+    return load_image(path, expected_sha256, nullptr, host, policy);
+}
+
+NativePluginResult NativePluginLoader::load_image(const std::filesystem::path& path,
+                                                  std::string_view expected_sha256,
+                                                  std::unique_ptr<TemporaryFolder> copy,
+                                                  const LumHostApi& host,
+                                                  const NativePluginPolicy& policy) {
     if (host.struct_size < sizeof(LumHostApi) || host.abi_major != LUM_ABI_MAJOR ||
         host.abi_minor != LUM_ABI_MINOR || host.get_proc_address == nullptr) {
         return NativePluginResult::InvalidHost;
@@ -553,6 +619,7 @@ NativePluginResult NativePluginLoader::load(const std::filesystem::path& path,
         return NativePluginResult::InvalidPolicy;
     }
     auto candidate = std::make_unique<State>();
+    candidate->copy = std::move(copy);
     const auto result = candidate->open(path, expected_sha256);
     if (result != NativePluginResult::Loaded) {
         return result;

@@ -53,7 +53,6 @@
 #include "luminumbra_common/network/NetworkLoopbackAuthority.h"
 #include "luminumbra_common/replay/ReplayStream.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
-#include "luminumbra_common/world/PlayerAvatar.h"
 #include "luminumbra_common/world/StreamingBounds.h"
 #include "luminumbra_common/world/SurfaceWorkBudget.h"
 
@@ -61,7 +60,6 @@
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/systems/WindFieldSystem.h"
-#include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include <cmath>
 #include <entt/entt.hpp>
@@ -69,6 +67,7 @@
 namespace fs = std::filesystem;
 
 #include "ServerCliOptions.h"
+#include "ServerModes.h"
 #include "modes/Modes.h"
 
 bool HasWorldPresets(const fs::path& candidate) {
@@ -188,6 +187,9 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
         } else if (std::strcmp(arg, "--lockstep-delay-input") == 0) {
             if (const char* v = next_value(i))
                 options.lockstep_delay_input = std::strtoull(v, nullptr, 10);
+        } else if (std::strcmp(arg, "--lockstep-drops") == 0) {
+            if (const char* v = next_value(i))
+                options.lockstep_drops = std::strtoull(v, nullptr, 10);
         } else if (std::strcmp(arg, "--lockstep-corrupt-tick") == 0) {
             if (const char* v = next_value(i))
                 options.lockstep_corrupt_tick = std::strtoull(v, nullptr, 10);
@@ -207,6 +209,10 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
         } else if (std::strcmp(arg, "--root") == 0) {
             if (const char* v = next_value(i))
                 options.root = v;
+        } else if (std::strcmp(arg, "--packages") == 0) {
+            if (const char* v = next_value(i))
+                options.packages_path = v;
+            options.parse_error = options.parse_error || options.packages_path.empty();
         } else if (std::strcmp(arg, "--preset") == 0) {
             if (const char* v = next_value(i))
                 options.preset = v;
@@ -345,6 +351,15 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
             }
         } else if (std::strcmp(arg, "--server-mode") == 0) {
             options.server_mode = true;
+        } else if (std::strcmp(arg, "--session") == 0) {
+            options.session = true;
+        } else if (std::strcmp(arg, "--session-until-empty") == 0) {
+            options.session_until_empty = true;
+        } else if (std::strcmp(arg, "--session-drops") == 0) {
+            if (const char* v = next_value(i))
+                options.session_drops = std::max(0, std::atoi(v));
+        } else if (std::strcmp(arg, "--allow-public-plaintext") == 0) {
+            options.allow_public_plaintext = true;
         } else if (std::strcmp(arg, "--net-soak") == 0) {
             options.net_soak = true;
         } else if (std::strcmp(arg, "--net-soak-client") == 0) {
@@ -358,7 +373,8 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
         } else if (std::strcmp(arg, "--crash-dir") == 0) {
             if (const char* v = next_value(i))
                 options.crash_dir = v;
-        } else {
+        } else if (!options.discovery.Parse(
+                       arg, [&] { return next_value(i); }, options.parse_error)) {
             LUMINUMBRA_CORE_ERROR("Unknown argument '{}'", arg);
             options.parse_error = true;
         }
@@ -381,7 +397,15 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
         LUMINUMBRA_CORE_ERROR("--regional-cadence-anchors requires --regional-cadence-workload");
         options.parse_error = true;
     }
+    if (const std::string refusal = options.discovery.Refusal(options); !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("{}", refusal);
+        options.parse_error = true;
+    }
     if (const std::string refusal = options.RegionalCadencePassRefusal(); !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("{}", refusal);
+        options.parse_error = true;
+    }
+    if (const std::string refusal = options.SessionRefusal(); !refusal.empty()) {
         LUMINUMBRA_CORE_ERROR("{}", refusal);
         options.parse_error = true;
     }
@@ -456,13 +480,20 @@ int main(int argc, char* argv[]) {
             "--artifact <path>]] "
             "[--heavy [--heavy-resim <n>]] [--edited-terrain --artifact <path>] "
             "[--record <path>] [--replay <path>] [--mutate-replay-fixture <path>] "
-            "[--lockstep-loopback [--lockstep-delay-input <n>] [--lockstep-corrupt-tick <t>] "
+            "[--lockstep-loopback [--lockstep-delay-input <n>] [--lockstep-drops <n>] "
+            "[--lockstep-corrupt-tick <t>] "
             "[--lockstep-dump <path>]] "
             "[--root <path>] [--preset <name>] [--systems-config <path>] [--preset-json <path>] "
             "[--seed <seed>] [--world-id <id>] [--ticks <n>] [--radius <chunks>] "
             "[--collision-radius <chunks>] [--autosave-ticks <n>] [--parked-bytes-limit <bytes>] "
             "[--clients <n>] "
-            "[--player-id <id>] [--server-mode] [--crash-dir <path>] [--artifact <path>] "
+            "[--player-id <id>] [--server-mode] [--session [--session-drops <n>] "
+            "[--session-until-empty] [--allow-public-plaintext]] "
+            "[--lan-announce] [--lan-discover] "
+            "[--server-name <name>] [--world-name <name>] [--discovery-interface <ipv4>] "
+            "[--discovery-port <port>] "
+            "[--directory <ipv4:port> --directory-token-file <path> [--directory-plaintext]] "
+            "[--crash-dir <path>] [--artifact <path>] "
             "(parked chunks also capped at {})",
             Luminumbra::World::kMaxParkedChunks);
         return 2;
@@ -515,89 +546,5 @@ int main(int argc, char* argv[]) {
         options.preset_json_override = std::move(json_text);
     }
 
-    if (!options.residency_route.empty()) {
-        return RunMovingResidency(options);
-    }
-    if (options.populated_continuation) {
-        if (!options.SupportsRegionalCadenceWorkload() || options.regional_cadence_workload ||
-            options.sim_budget || options.smoke)
-            return 2;
-        return RunPopulatedContinuation(options);
-    }
-    if (!options.mutate_replay_fixture.empty()) {
-        return RunMutateReplayFixture(options);
-    }
-    if (options.lockstep_loopback) {
-        return RunLockstepLoopback(options);
-    }
-    if (!options.replay_path.empty()) {
-        return RunReplay(options);
-    }
-    if (!options.record_path.empty()) {
-        return RunRecord(options);
-    }
-    if (options.heavy) {
-        return RunHeavy(options);
-    }
-    if (options.weather_bench) {
-        return RunWeatherBench(options);
-    }
-    if (options.aether_bench) {
-        return RunAetherBench(options);
-    }
-    if (options.wind_bench) {
-        return RunWindBench(options);
-    }
-    if (options.net_soak) {
-        return RunNetSoak(options);
-    }
-    if (options.net_soak_client) {
-        return RunNetSoakClient(options);
-    }
-    if (options.net_host) {
-        if (options.udp) {
-#ifdef LUMINUMBRA_ENABLE_GNS
-            return RunGnsHost(options);
-#else
-            LUMINUMBRA_CORE_ERROR(
-                "--udp requires a build configured with -DLUMINUMBRA_ENABLE_GNS=ON");
-            return 2;
-#endif
-        }
-        if (options.steam) {
-#ifdef LUMINUMBRA_ENABLE_STEAM
-            return RunSteamHost(options);
-#else
-            LUMINUMBRA_CORE_ERROR(
-                "--steam requires a build configured with -DLUMINUMBRA_ENABLE_STEAM=ON");
-            return 2;
-#endif
-        }
-        return RunNetHost(options);
-    }
-    if (options.net_join) {
-        if (options.udp) {
-#ifdef LUMINUMBRA_ENABLE_GNS
-            return RunGnsJoin(options);
-#else
-            LUMINUMBRA_CORE_ERROR(
-                "--udp requires a build configured with -DLUMINUMBRA_ENABLE_GNS=ON");
-            return 2;
-#endif
-        }
-        if (options.steam) {
-#ifdef LUMINUMBRA_ENABLE_STEAM
-            return RunSteamJoin(options);
-#else
-            LUMINUMBRA_CORE_ERROR(
-                "--steam requires a build configured with -DLUMINUMBRA_ENABLE_STEAM=ON");
-            return 2;
-#endif
-        }
-        return RunNetJoin(options);
-    }
-    if (options.replicate) {
-        return RunReplicate(options);
-    }
-    return options.smoke ? RunSmoke(options) : RunServer(options);
+    return RunServerMode(options, GameServerModes());
 }

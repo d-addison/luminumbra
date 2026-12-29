@@ -1,5 +1,8 @@
 #pragma once
 
+#include "RenderFrameTypes.h"
+#include "SnowCoverModel.h"
+#include "kit/SurfaceStateModel.h"
 #include "luminumbra_common/props/MaterialResolver.h"
 
 #include <glm/glm.hpp>
@@ -72,7 +75,26 @@ struct Finish {
 struct Exposure {
     float wear = 0, dirt = 0, moss = 0, corrosion = 0, char_fraction = 0;
     float wet = 0, streak = 0, snow = 0;
+    float frost = 0, ice = 0, grime = 0, ember_glow = 0;
 };
+
+// Pass surfacePrecipitation(position) as (sky visibility, collection).
+// The snow cover already integrates snowfall. Never accumulate a second time.
+inline Exposure WeatherExposure(const WeatherRenderState& weather,
+                                SnowCover::State snow,
+                                float ambient_c,
+                                float normal_up,
+                                glm::vec2 precipitation) {
+    using SurfaceStateModel::Unit;
+    const auto& history = weather.surface.global;
+    const float film = weather.surface.tick ? history.film : weather.rain_intensity;
+    const float pores = weather.surface.tick ? history.pores : 0.f;
+    const auto frozen = SurfaceStateModel::Freeze(
+        {ambient_c, precipitation.x, normal_up, precipitation.y, snow.cover01, film, pores});
+    const float wet = Unit(precipitation.x) * Unit(normal_up) *
+                      Unit(std::max(Unit(film), Unit(pores)) * precipitation.y);
+    return {.wet = wet, .snow = frozen.snow, .frost = frozen.frost, .ice = frozen.ice};
+}
 
 struct Swatch {
     glm::vec3 color;
@@ -80,6 +102,7 @@ struct Swatch {
     glm::vec3 normal;
     float occlusion, roughness, metalness;
     Response response;
+    float ember_glow = 0;
 };
 
 inline float Linear(std::uint8_t channel) {
@@ -95,6 +118,25 @@ inline Swatch Base(Texel rgba, Texel arm, glm::vec3 normal, Response mask) {
             arm[1] / 255.0f,
             arm[2] / 255.0f,
             mask};
+}
+
+// Blend in a common normal frame, before deposits. Preserve prop opacity
+// and response masks even when the terrain completely covers the join.
+inline Swatch
+BlendContact(Swatch prop, const Swatch& terrain, const SurfaceStateModel::ContactSample& contact) {
+    const auto weights = SurfaceStateModel::Contact(contact);
+    if (weights.material <= 0)
+        return prop;
+    prop.color = glm::mix(prop.color, terrain.color, weights.material);
+    prop.roughness = glm::mix(prop.roughness, terrain.roughness, weights.material);
+    prop.metalness = glm::mix(prop.metalness, terrain.metalness, weights.material);
+    prop.occlusion = glm::mix(prop.occlusion, terrain.occlusion, weights.material);
+    if (weights.normal > 0) {
+        const auto mixed = glm::mix(prop.normal, terrain.normal, weights.normal);
+        if (glm::dot(mixed, mixed) > 0)
+            prop.normal = glm::normalize(mixed);
+    }
+    return prop;
 }
 
 // Resolve once per instance. Stamps live in a common UV0 and exposure zone
@@ -121,30 +163,36 @@ public:
     }
 
     [[nodiscard]] Swatch Shade(Swatch pixel, glm::vec2 uv, unsigned zone, const Exposure& e) const {
-        const auto unit = [](float x) {
-            return std::clamp(x, 0.0f, 1.0f);
-        };
+        using SurfaceStateModel::Unit;
         for (const auto& stamp : ordered) {
             const auto p = stamp.uv_to_mask * glm::vec3(uv, 1);
             if (stamp.zone != zone || p.x < 0 || p.y < 0 || p.x > 1 || p.y > 1)
                 continue;
             const bool exposed = stamp.layer == Stratum::Maker || stamp.layer == Stratum::Trade;
             const float alpha = stamp.opacity * stamp.mask * pixel.response.detail *
-                                (exposed ? 1 - unit(e.wear) : 1);
+                                (exposed ? 1 - Unit(e.wear) : 1);
             pixel.color = stamp.tint * alpha + pixel.color * (1 - alpha);
             const auto mixed = glm::mix(pixel.normal, stamp.normal, alpha);
             if (glm::dot(mixed, mixed) > 0)
                 pixel.normal = glm::normalize(mixed);
-            pixel.roughness = unit(pixel.roughness + stamp.roughness_delta * alpha);
+            pixel.roughness = Unit(pixel.roughness + stamp.roughness_delta * alpha);
         }
-        pixel.color = glm::mix(pixel.color, finish.dirt, unit(e.dirt));
-        pixel.color = glm::mix(pixel.color, finish.moss, unit(e.moss));
-        pixel.color = glm::mix(pixel.color, finish.corrosion, unit(e.corrosion));
-        pixel.color = glm::mix(pixel.color, finish.char_color, unit(e.char_fraction));
-        const float wet = unit(e.wet + e.streak) * pixel.response.wetting;
-        pixel.color *= 1 - unit(finish.wet_darkening * wet);
-        pixel.roughness = unit(pixel.roughness - finish.wet_roughness_drop * wet);
-        pixel.color = glm::mix(pixel.color, finish.snow, unit(e.snow));
+        pixel.color = glm::mix(pixel.color, finish.dirt, Unit(e.dirt));
+        pixel.color = glm::mix(pixel.color, finish.moss, Unit(e.moss));
+        pixel.color = glm::mix(pixel.color, finish.corrosion, Unit(e.corrosion));
+        const auto modulation = SurfaceStateModel::Modulate(zone, e.grime, e.wear, e.char_fraction);
+        pixel.color *= modulation.albedo_scale;
+        const auto soot = glm::min(finish.char_color, pixel.color * .25f);
+        pixel.color = glm::mix(pixel.color, soot, modulation.char_fraction);
+        pixel.roughness += (1.f - pixel.roughness) * modulation.roughness_gain;
+        const float wet = Unit(e.wet + e.streak) * pixel.response.wetting;
+        pixel.color *= 1 - Unit(finish.wet_darkening * wet);
+        pixel.roughness = Unit(pixel.roughness - finish.wet_roughness_drop * wet);
+        pixel.roughness = glm::mix(pixel.roughness, .08f, Unit(e.ice));
+        const float cover = 1.f - (1.f - .5f * Unit(e.frost)) * (1.f - Unit(e.snow));
+        pixel.color = glm::mix(pixel.color, finish.snow, cover);
+        pixel.roughness = glm::mix(pixel.roughness, .9f, cover);
+        pixel.ember_glow = Unit(e.ember_glow) * (1.f - cover);
         return pixel;
     }
 

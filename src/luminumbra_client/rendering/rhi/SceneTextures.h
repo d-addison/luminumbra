@@ -1,0 +1,210 @@
+#pragma once
+
+#include "../RenderResourceHandles.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <glm/glm.hpp>
+#include <span>
+#include <vector>
+
+namespace Luminumbra::Rendering {
+struct StaticTexture;
+struct RenderContext;
+class RenderResourceRegistry;
+struct TerrainCullingTestPeer;
+struct TextureFileTestPeer;
+
+namespace Rhi {
+
+// One context-thread owner per pipeline. Material parsing and residency
+// policy stay with the host. Only the selected base and layer data cross here.
+class SceneTextures {
+public:
+    static constexpr int kStaticModelTextureResolution = 512;
+    static constexpr int kStaticModelTextureMips = 10; // down to 1x1
+
+    explicit SceneTextures(RenderResourceRegistry& registry)
+        : m_render_registry(registry) {}
+    ~SceneTextures();
+    SceneTextures(const SceneTextures&) = delete;
+    SceneTextures& operator=(const SceneTextures&) = delete;
+
+    struct MaterialTextureLut {
+        // Indexed by material ID. A missing layer keeps the base color or flat normal.
+        std::array<int, 256> texture_layer{};
+        std::array<int, 256> normal_layer{};
+        std::array<float, 256> tiling{};
+        std::array<float, 256> emissive_intensity{};
+        std::array<float, 256> roughness{};
+        std::array<bool, 256> roughness_set{};
+        std::array<float, 256> metallic{};
+        std::array<bool, 256> metallic_set{};
+        std::array<float, 256> albedo_scale{};
+        std::array<glm::vec3, 256> albedo_tint{};
+
+        MaterialTextureLut() {
+            texture_layer.fill(-1);
+            normal_layer.fill(-1);
+            tiling.fill(4.0f);
+            roughness.fill(0.85f);
+            albedo_scale.fill(1.0f);
+            albedo_tint.fill(glm::vec3(1.0f));
+        }
+    };
+
+    void init_terrain_textures(const std::filesystem::path& root, unsigned first_mip);
+    void init_material_lut(const MaterialTextureLut& materials);
+    // Growing respecifies the same texture name, so handles held elsewhere stay valid.
+    void init_skinned_texture_array(int set_count = 1);
+    void init_static_model_texture_array();
+    bool load_skinned_texture_set(const std::filesystem::path& albedo_path,
+                                  const std::filesystem::path& normal_path,
+                                  int& albedo_layer_out,
+                                  int& normal_layer_out);
+
+    struct SkinnedTextureFiles {
+        std::filesystem::path albedo;
+        std::filesystem::path normal;
+    };
+    // Set i fills layers 2i and 2i + 1. False if any file did not load.
+    bool load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets);
+
+    bool load_static_model_texture_set(const std::filesystem::path& albedo_path,
+                                       const std::filesystem::path& normal_path,
+                                       const std::filesystem::path& surface_path,
+                                       int& albedo_layer_out,
+                                       int& normal_layer_out);
+    // Uploads three complete 512x512 RGBA mip chains (albedo, normal, surface) into the next
+    // free layer and returns it, or -1 when the arrays are full.
+    int upload_static_model_layer(const std::array<const unsigned char*, 3>& chains);
+
+    // One kit material with its own size: base colour, normal, and occlusion, roughness and
+    // metallic, each with a complete chain. Block-compressed images stay compressed.
+    struct ModelPage {
+        std::array<TextureHandle, 3> maps{};
+        std::array<u32, 3> names{};
+        float roughness = 0; // Mean, from the last level.
+    };
+    ModelPage upload_model_page(const std::array<StaticTexture, 3>& maps);
+    void release_model_pages();
+    // Part of static_model_texture_bytes(), but not of pinned_bytes().
+    std::size_t model_page_bytes() const;
+
+    void update_aether_field(std::span<const float> cells,
+                             glm::vec2 origin,
+                             int extent,
+                             float cell_size);
+    void update_aether_field_dual(std::span<const float> energy,
+                                  std::span<const float> polarity,
+                                  glm::vec2 origin,
+                                  int extent,
+                                  float cell_size);
+
+    // Linear mean colour of each terrain albedo layer, from its smallest mip.
+    const std::vector<glm::vec4>& terrain_layer_means() const {
+        return m_terrain_layer_means;
+    }
+    // Ground colour and height read by prop contact shading.
+    static constexpr u32 kGroundPatchUnit = 14;
+    bool upload_ground_patch(std::span<const glm::vec4> texels, int side);
+    void bind_ground_patch() const;
+    bool has_ground_patch() const {
+        return m_groundPatch != 0;
+    }
+
+    void populate_lighting(RenderContext& ctx) const;
+    void populate_gbuffer(RenderContext& ctx) const;
+    TextureHandle model_albedo() const;
+    TextureHandle model_normal() const;
+    TextureHandle model_surface() const;
+    void destroy();
+
+    bool has_terrain() const {
+        return m_terrainTextureArray != 0;
+    }
+    bool has_material_lut() const {
+        return m_materialLUT != 0;
+    }
+    std::size_t terrain_fallback_layers() const {
+        return m_terrain_texture_fallback_layers;
+    }
+    static std::size_t pinned_bytes(bool include_models, unsigned first_mip, u32 skinned_sets);
+    // Albedo and normal pairs in the skinned array, one per animal model.
+    u32 skinned_set_count() const;
+    std::size_t static_model_texture_bytes() const;
+    std::size_t texture_count() const;
+
+    // Existing mesh and atlas hosts still consume native array bindings.
+    u32 skinned_texture_array() const {
+        return m_skinnedTextureArray;
+    }
+    int skinned_albedo_layer() const {
+        return m_skinnedTextureArray ? 0 : -1;
+    }
+    int skinned_normal_layer() const {
+        return m_skinnedTextureArray ? 1 : -1;
+    }
+    u32 static_model_texture_array() const {
+        return m_staticModelTextureArray;
+    }
+    u32 static_model_normal_array() const {
+        return m_staticModelNormalArray;
+    }
+    u32 static_model_surface_array() const {
+        return m_staticModelSurfaceArray;
+    }
+
+private:
+    static constexpr int kSkinnedTextureResolution = 256;
+    static bool upload_skinned_texture(const std::filesystem::path& path, int layer);
+    static constexpr int kStaticModelTextureLayers = 4;
+    static constexpr float kEmissiveLutScale = 8.0f;
+
+    friend struct Rendering::TerrainCullingTestPeer;
+    friend struct Rendering::TextureFileTestPeer;
+    struct LtexCpuImage {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t channels = 0;
+        uint16_t mip_count = 0;
+        std::vector<unsigned char> bytes; // full mip chain, level 0 first
+    };
+
+    // Reject malformed headers and payloads before publishing the mip chain.
+    static bool load_ltex_cpu_image(const std::filesystem::path& path, LtexCpuImage& out);
+
+    void upload_field(
+        std::span<const float> pixels, glm::vec2 origin, int extent, float cell_size, bool dual);
+    RenderResourceRegistry& m_render_registry;
+    u32 m_terrainTextureArray = 0;
+    u32 m_terrainNormalArray = 0;
+    u32 m_terrainRoughnessArray = 0;
+    int m_terrainRoughnessValid = 0;
+    std::size_t m_terrain_texture_fallback_layers = 0;
+    std::vector<glm::vec4> m_terrain_layer_means;
+    u32 m_groundPatch = 0;
+    u32 m_materialLUT = 0;
+    u32 m_skinnedTextureArray = 0;
+    u32 m_staticModelTextureArray = 0;
+    u32 m_staticModelNormalArray = 0;
+    u32 m_staticModelSurfaceArray = 0;
+    int m_staticModelNextLayer = 0;
+    struct PageMap {
+        u32 name = 0;
+        std::size_t bytes = 0;
+    };
+    std::deque<PageMap> m_modelPages; // The ledger borrows the address of each name.
+    TextureHandle m_field;
+    glm::vec2 m_field_origin{0.0f};
+    float m_cell_size = 24.0f;
+    int m_field_extent = 0;
+    bool m_field_active = false;
+    bool m_field_dual = false;
+};
+
+} // namespace Rhi
+} // namespace Luminumbra::Rendering

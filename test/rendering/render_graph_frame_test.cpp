@@ -12,7 +12,7 @@ namespace {
 
 TransientTargetDesc Attachment(const std::string& name) {
     return {.resource = name,
-            .shape = {.width = 64, .height = 32, .internal_format = 0x822Du},
+            .shape = {.width = 64, .height = 32, .format = Rhi::StorageFormat::R16F},
             .bytes = 64u * 32u * 2u,
             .history = false};
 }
@@ -100,7 +100,7 @@ TEST(RenderGraphFrame, InclusiveEndpointsAndDifferentDescriptorsRequireSeparateS
         EXPECT_EQ(plan.stats().saved_bytes, 0u);
     };
     expect_separate(Attachment("filtered")); // reads raw and writes filtered in one pass
-    color.shape.internal_format = 0x822Fu;
+    color.shape.format = Rhi::StorageFormat::RG16F;
     expect_separate(color);
     color = Attachment("color");
     ++color.shape.width;

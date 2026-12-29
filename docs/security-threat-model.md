@@ -30,7 +30,7 @@ release until fixed and locked down with a deterministic regression test.
 
 | Boundary | Untrusted Input | First Enforcement Point | Failure Behavior |
 | --- | --- | --- | --- |
-| Save persistence | World save directories, `.lumsav` / `r.<rx>.<rz>.lmr`, `world_info.json`, `world-manifest.json`, `active-regions.arl`, `field-pages.fpg`, `plant-entities.json`, `preset.json` | `WorldSaveService`, `SaveTransaction`, `SavedInputLimits`, `PublicationFilesystem` | Refuse load with diagnostic; leave on-disk bytes and in-memory state unmodified |
+| Save persistence | World save directories, `.lumsav` / `r.<rx>.<rz>.lmr`, `world_info.json`, `world-manifest.json`, `active-regions.arl`, `field-pages.fpg`, `explored-areas.exa`, `plant-entities.json`, `preset.json` | `WorldSaveService`, `SaveTransaction`, `SavedInputLimits`, `PublicationFilesystem` | Refuse load with diagnostic; leave on-disk bytes and in-memory state unmodified |
 | Network transport | Raw TCP / UDP / socket byte streams, lockstep inputs/hashes, `REPL1` packets, body protocol frames | `TcpTransport`, `NetSocketsTransport`, `LockstepSession`, `ReplicationAdmission`, `ReplicationEndpoint` | Drop malformed/oversized/out-of-window frames; evict unauthenticated peers after timeout |
 | Mod and asset kits | Third-party mod packages, `manifest.json`, `.glb` files, emission/finish sidecars, compiled prop bundles | `PropMods`, `WorldContentKit`, `asset_processor`, `kit_loader`, `tools/assets/asset_kit.py`, `tools/blender/validate_glb.py` | Reject package or asset before GPU/simulation admission |
 | Scripting VM | Luau source strings, ecotope `.luau` scripts, prop hook programs | `LuaState`, `EcotopeLuau`, `PropMods::Compile`, `SimScriptHost` | Reject disallowed AST/globals/capabilities at compile time; abort on budget exhaustion |
@@ -114,7 +114,7 @@ release until fixed and locked down with a deterministic regression test.
     padding; positions and angles are quantized to integer millimetres and
     milli-radians.
 - **Admission and handshake timeout (`ReplicationAdmission.cpp`, `LockstepSession.cpp`):**
-  - Hello v4 binds effective simulation configuration and `PresetContentHash()`;
+  - Hello v5 binds effective simulation configuration and `PresetContentHash()`;
     mismatched horizons, cadences, budgets, or presets fail before tick
     admission.
   - Runtime and soak TCP slots release peers that fail to complete a matching
@@ -134,6 +134,18 @@ release until fixed and locked down with a deterministic regression test.
     slots, caps outstanding work at 4096 ticks and `max(64 MiB, T)` bytes, caps
     disk segments, and latches overload cleanly without altering simulation or
     exhausting storage.
+- **Local-only server discovery (`DiscoverySocket.cpp`, `DiscoveryHost.cpp`, `ServerBrowser.cpp`, `DirectoryMain.cpp`):**
+  - Off by default. Every discovery socket refuses peers outside private, link-local and
+    loopback ranges and sends with an IP hop limit of 1.
+  - Fixed-size datagrams, strict decoding, capped tables and budgets per source and in
+    total bound the work of beacons, probes and directory requests. Probe replies are never
+    larger than the challenge.
+  - Directory writes need a per-endpoint random token that is unrelated to reconnect
+    credentials and is never logged or listed. Tests compare every discovery message with
+    one built from its public fields, so no other session data can enter one. The protocol is plaintext, so a server refuses to
+    send its token to another machine without `--directory-plaintext`.
+  - Beacons, listings and probe replies are unauthenticated. Someone on the same network
+    can forge them, and Hello admission still decides every join.
 
 ## Mod Loader and Asset Kit Threat Model
 
@@ -228,6 +240,7 @@ corpus before closing the finding.
 | --- | --- | --- | --- |
 | `save-loader-corruption-corpus` | Save loader | `test/persistence/save_load_corruption_corpus_test.cpp`, `test/persistence/persistence_hardening_test.cpp`, `test/persistence/world_open_refusal_test.cpp` | Bit-flipped LZ4 payloads, multi-offset truncation, JSON depth/size caps, schema skew, symlink/rollback refusal |
 | `network-wire-framing` | Network replication & packets | `test/net/tcp_frame_bounds_test.cpp`, `test/net/message_receive_queue_test.cpp`, `test/net/runtime_tcp_hello_test.cpp`, `test/net/BodyWireRoundTrip_test.cpp` | Oversized/truncated TCP frames, Hello v4 admission & timeout, receive-work saturation, malformed replication/body wire bytes |
+| `server-discovery` | LAN beacons, probes & directory requests | `test/net/server_discovery_directory_test.cpp`, `test/net/discovery_sockets_test.cpp` | Malformed, truncated and oversized datagrams and requests, forged sources, floods, wrong tokens |
 | `kit-glb-manifest` | Mod loader & asset kits | `test/client/world_content_kit_test.cpp`, `tools/assets/test_asset_kit.py`, `tools/blender/test_validate_glb.py`, `tools/assets/test_validate_prop_container.py` | Kit `manifest.json` path traversal, geometric bounds, corrupt GLB chunks/accessors, prop container & sidecar refusals |
 | `luau-sandbox-escape` | Luau scripting sandbox | `test/scripting/lua_sandbox_escape_test.cpp`, `test/scripting/lua_api_manifest_gate_test.cpp`, `test/common/Ecotope_test.cpp`, `test/scripting/SimScriptDeterminism_test.cpp` | Disallowed stdlib/loader probes, builtin immutability, cross-state isolation, AST subset rejection, instruction/memory caps |
 

@@ -29,6 +29,7 @@
 #include "rendering/passes/ParticlePass.h"
 #include "rendering/passes/WaterPass.h"
 #include "rendering/rhi/ReadPixels.h"
+#include "rendering/rhi/WindowHost.h"
 
 #include <algorithm>
 #include <array>
@@ -554,7 +555,8 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
             Luminumbra::Rendering::RenderPipeline::CaptureCleanup frame_cleanup(renderPipeline);
             LUMIN_PROFILE_FRAME_N("Client capture");
             LUMIN_PROFILE_ZONE_N("Client capture frame");
-            Rendering::Rhi::clear_capture_frame();
+            window_host.begin_frame();
+            window_host.clear();
             if (stream_world) {
                 gameSession->GetWorldSystem()->update(gameSession->GetRegistry(),
                                                       Luminumbra::Vec3(g_camera->Position),
@@ -590,7 +592,7 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
                 return false;
             }
             glfwGetFramebufferSize(window, &w, &h);
-            if (!Rendering::Rhi::read_backbuffer_rgb8(w, h, out_pixels)) {
+            if (!Rendering::Rhi::read_backbuffer_rgb8(window_host, w, h, out_pixels)) {
                 renderPipeline.discard_gpu_pass_timing_presentation();
                 renderPipeline.end_diagnostic_capture();
                 return false;
@@ -602,7 +604,8 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
                 return false;
             }
             renderPipeline.end_gpu_pass_timing_presentation();
-            LUMIN_PROFILE_WAIT("Client present wait", glfwSwapBuffers(window));
+            if (!window_host.present())
+                return false;
             glfwPollEvents();
             frame_cleanup.retain();
             return true;
@@ -2273,6 +2276,12 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
 }
 
 void ScenarioRunnerImpl::captureSkinnedMeshVisual(std::chrono::steady_clock::time_point now) {
+    if (scenario_config.skinned_mesh_visual_smoke() && scenario_config.body_views &&
+        scenario_ready) {
+        const auto played = std::chrono::duration<double>(now - scenario_play_started_at).count();
+        captureBodyViews(played / std::max(1, scenario_config.timed_run_seconds));
+        return;
+    }
     if (scenario_config.skinned_mesh_visual_smoke() && scenario_ready &&
         !skinned_mesh_analysis_written && skinned_mesh_visual_target.spawned) {
         // capture A at 50% progress, capture B at

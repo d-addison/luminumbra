@@ -4,7 +4,7 @@ import struct
 import hashlib
 
 from .contracts import ID, MAX_DOCUMENT, MAX_OUTPUT, MAX_SNAPSHOT, PREFAB_PROFILE, canonical, digest, require
-from .formats import FINISH_EXTENSIONS, FINISH_KEY, LEGACY_FINISHES, has_kit_finishes, validate_glb
+from .formats import FINISH_EXTENSIONS, FINISH_KEY, GRAIN_KEY, GRAINS, LEGACY_FINISHES, has_kit_finishes, validate_glb
 from . import kit_finish_glass as glass
 from .vignette import compile_vignette
 
@@ -356,6 +356,11 @@ class PrefabPlan:
                     material["textures"][role] = self.texture(selectors[role], "data", None)
         material["normal_scale"] = number(source.get("normalTexture", {}).get("scale", 1), "normal.scale", 0)
         material["occlusion_strength"] = number(source.get("occlusionTexture", {}).get("strength", 1), "occlusion.strength", 0, 1)
+        extras = source.get("extras")
+        if isinstance(extras, dict) and GRAIN_KEY in extras:
+            require(extras[GRAIN_KEY] in GRAINS, "prefab.grain",
+                    f"{GRAIN_KEY} must be one of {', '.join(GRAINS)}.", key)
+            material["grain"] = extras[GRAIN_KEY]
         coordinates = [value["coordinates"] for value in material["textures"].values()]
         require(not coordinates or all(value == coordinates[0] for value in coordinates),
                 "prefab.uv_mismatch", "Bake maps to matching UV sets and transforms for the current vertex layout.")
@@ -380,8 +385,8 @@ class PrefabPlan:
             require(isinstance(primitive, dict) and primitive.get("mode", 4) == 4 and not primitive.get("targets"),
                     "prefab.primitive", "Use triangulated static geometry without morph targets.")
             require(isinstance(primitive.get("attributes"), dict) and primitive["attributes"].keys()
-                    <= {"POSITION", "NORMAL", *("TEXCOORD_" + str(i) for i in range(8))},
-                    "prefab.attributes", "This vertex layout supports position, normal and selected UVs only.")
+                    <= {"POSITION", "NORMAL", "_WIND", *("TEXCOORD_" + str(i) for i in range(8))},
+                    "prefab.attributes", "This vertex layout supports position, normal, _WIND and selected UVs only.")
             material_id = self.material(primitive.get("material"))
             material = self.materials[material_id]
             derived = {name: self.document[name] for name in
@@ -412,7 +417,9 @@ class PrefabPlan:
                 signature["indices"] = self.accessor_signature(selected["indices"])
             # Blender may emit equivalent mesh definitions with different
             # buffer offsets for objects sharing evaluated source geometry.
-            output = self.add_task([key, number, material_id], "mesh", derived, [], digest(canonical(signature)))
+            output = self.add_task([key, number, material_id], "mesh", derived,
+                                   ["--wind"] if "_WIND" in selected["attributes"] else [],
+                                   digest(canonical(signature)))
             draws.append({"file": output, "material": material_id, "uv_transform_baked": False})
         require(key not in self.meshes or self.meshes[key] == draws,
                 "prefab.identity", "Different mesh definitions share one persistent ID.")

@@ -10,6 +10,10 @@
 #include <span>
 #include <string_view>
 
+namespace Luminumbra::Rendering {
+struct RenderContext;
+}
+
 namespace Luminumbra::Rendering::Rhi {
 
 // The host owns the embedded sources and the sun/ambient publication policy.
@@ -48,7 +52,8 @@ public:
                                        std::span<const Vec3> sky);
     [[nodiscard]] bool update_sky_view(std::span<const Vec3> sky) const;
     bool ready() const;
-    // Borrowed names for the pipeline's legacy texture imports.
+    void populate_sky(RenderContext& ctx) const;
+    // Native names for synchronous texture inspection.
     u32 transmittance_texture() const;
     u32 multiscatter_texture() const;
     u32 sky_view_texture() const;

@@ -2,6 +2,8 @@
 
 #include "GraphicsDevice.h"
 
+#include <array>
+#include <optional>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -9,6 +11,8 @@ struct GBuffer;
 }
 
 namespace Luminumbra::Rendering::Rhi {
+
+class WindowHost;
 
 struct PixelRegion {
     u32 x, y;
@@ -60,9 +64,30 @@ using PixelSource = std::variant<WindowBackBuffer, ColorAttachment, TextureSlice
 // destination after a successful read. Depth must match the attached generation.
 [[nodiscard]] bool
 read_backbuffer_rgb8(int width, int height, std::vector<unsigned char>& destination);
+// Full window captures must still belong to the pending presentation.
+[[nodiscard]] bool read_backbuffer_rgb8(const WindowHost& host,
+                                        int width,
+                                        int height,
+                                        std::vector<unsigned char>& destination);
 [[nodiscard]] bool read_texture_rgba8(TextureSlice source, std::vector<unsigned char>& destination);
 [[nodiscard]] bool
 read_capture_depth(const GBuffer& gbuffer, Extent extent, std::span<float> destination);
+
+// Coordinates and full-plane reads belong to the exact internal render extent.
+// The normal is the stored four-channel value, including the material byte.
+struct GBufferProbe {
+    float depth = 0;
+    std::array<float, 3> position{}, albedo{};
+    std::array<float, 4> normal{};
+};
+[[nodiscard]] std::optional<GBufferProbe>
+read_gbuffer_probe(const GBuffer& gbuffer, Extent extent, u32 x, u32 y);
+[[nodiscard]] bool
+read_capture_normals(const GBuffer& gbuffer, Extent extent, std::vector<unsigned char>& rgba);
+[[nodiscard]] bool read_capture_surface(const GBuffer& gbuffer,
+                                        Extent extent,
+                                        std::vector<float>& positions,
+                                        std::vector<unsigned char>& albedo);
 
 // Keep the clear and single error poll separate so timing-only sweeps never
 // perform a readback or introduce another synchronization point.

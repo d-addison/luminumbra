@@ -287,7 +287,7 @@ std::string_view DrawFinish(const StaticMaterial& material) {
         case StaticFinishKind::Coat:
             return "clearcoat";
         case StaticFinishKind::Pearl:
-            return "pearlescent";
+            return material.metallic > .5 ? "iridescent_metal" : "pearlescent";
         case StaticFinishKind::Sheen:
             return "sheen";
         case StaticFinishKind::Thin:

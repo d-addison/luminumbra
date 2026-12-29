@@ -81,7 +81,7 @@ struct GraphicsValues {
     bool taau = true;
     bool gpu_sky_lut = true;
     bool exposure_meter = false;
-    // Saved preference for the main-menu preview; no render path consumes it yet.
+    // Whether the main menu renders its live world background.
     // Capture manifests report this as a preference, not as live state.
     bool live_menu_preview = true;
     int texture_pool_mib = 0; // Zero follows the startup driver budget.
@@ -107,7 +107,53 @@ struct GraphicsDetectionMetadata {
 [[nodiscard]] bool operator==(const GraphicsDetectionMetadata& left,
                               const GraphicsDetectionMetadata& right);
 
+enum class GraphicsBackend {
+    Gl,
+    Vulkan
+};
+
+enum class GraphicsUpscaler {
+    Off,
+    Fsr,
+    Dlss
+};
+
+enum class RayTracingTier {
+    Off,
+    Reduced,
+    Full
+};
+
+enum class LightingPreset {
+    Low,
+    High,
+    UltraRt
+};
+
+// The base of the picture's look, before a world's own layers.
+enum class LookStyle {
+    Natural,
+    Film,
+    Painterly
+};
+
+// Independent preferences survive preset changes, including automatic detection.
+struct GraphicsFeatures {
+    GraphicsBackend backend = GraphicsBackend::Gl;
+    GraphicsUpscaler upscaler = GraphicsUpscaler::Off;
+    RayTracingTier ray_tracing = RayTracingTier::Off;
+    bool hdr = false;
+    bool mesh_shaders = false;
+    bool temporal_aa = true;
+    double shadow_distance_m = 250.0;
+    LightingPreset lighting = LightingPreset::High;
+    LookStyle look = LookStyle::Natural;
+    bool operator==(const GraphicsFeatures&) const = default;
+};
+
 struct GraphicsSettings {
+    GraphicsFeatures features;
+    std::string last_verified_fingerprint;
     GraphicsOverrides overrides;
     GraphicsDetectionMetadata detection;
     // Unselected/legacy settings retain revision 2. Explicit selections use the current

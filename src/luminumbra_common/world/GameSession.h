@@ -19,12 +19,15 @@
 #include "../fields/FieldPageState.h"
 #include "../fields/SimulatedTraceField.h"
 #include "../game/KitItemPlacement.h" // pinned kit part -> game item join for ground placement
+#include "../mods/PackageIdentity.h"
 #include "../persistence/SaveWorkCounts.h"
 #include "../simulation/SimBudgetTelemetry.h"
 #include "../simulation/SimulationEventBus.h"
 #include "../systems/DestructionSystem.h"
 #include "../systems/PollinationSystem.h"
+#include "../systems/RegionalFieldSource.h"
 #include "ActiveRegionLedger.h"
+#include "ExploredAreaRecord.h"
 #include "GroundObjectStore.h"
 #include "SessionModule.h"
 #include "TerrainPresetLoader.h"
@@ -37,6 +40,7 @@
 #include <ctime>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -57,6 +61,7 @@ struct PlayerAvatar;
 struct PlayerAvatarOwnerState;
 struct PhysicsOwnerState;
 struct FarWorldAuthorityConfig;
+class RockField;
 } // namespace Luminumbra::World
 
 namespace Luminumbra::Ecs {
@@ -73,6 +78,10 @@ struct AuthorityHashWork;
 struct AuthorityRuntimeHashes;
 } // namespace Luminumbra::Persistence
 
+namespace luminumbra::game {
+struct BipedPolicy;
+class BipedRoster;
+} // namespace luminumbra::game
 namespace luminumbra::fields {
 class EnergyFieldState; //  (): the stateful energy layer
 }
@@ -160,7 +169,14 @@ struct PersistenceStatus {
 
 namespace body = ::luminumbra::body;
 
-class GameSession {
+// What a game adds to the engine's defaults for one session. An empty package is the
+// composed layout with no extra configuration.
+struct GamePackage {
+    std::filesystem::path config; // empty: no configuration layer
+    WorldgenContentRoots content_roots;
+};
+
+class GameSession : public Systems::RegionalFieldSource, public SessionModuleHost {
 public:
     // Test overrides for individual authority consumers. Production selects the
     // negotiated regional profile; these overrides are never shipping settings.
@@ -239,6 +255,11 @@ public:
     bool CreateTransientWorld(const std::string& name,
                               const std::string& seed,
                               const std::string& worldType);
+    // As above, from an inline preset when one is given.
+    bool CreateTransientWorld(const std::string& name,
+                              const std::string& seed,
+                              const std::string& worldType,
+                              const std::string* customPresetJson);
 
     // Load an existing world from disk. Catalog/preset preflight refusals preserve
     // the current world and save eligibility. Snapshot reader refusals clear
@@ -249,6 +270,8 @@ public:
     // Runtime content and subsequent persistence retain this session's configured roots.
     bool LoadWorldFrom(const std::string& worldId, const std::filesystem::path& save_root);
 
+    using RockFieldSource = std::function<std::shared_ptr<const World::RockField>(
+        const Systems::SHIELD_WorldSystem& world)>;
     // Copy on the owner thread, then prepare without reading any live session.
     // The opaque result owns all admitted input; cancellation never adopts it.
     struct WorldPreparationOptions {
@@ -282,7 +305,11 @@ public:
         bool owner_water_smoke = false;
         // Definition and item tables the container member is validated against.
         std::shared_ptr<const Containers::ContainerTables> container_tables;
+        RockFieldSource rock_fields{};
+        bool rock_kit_required = false;
         Destruction::FractureLibrary fractures{};
+        WorldgenContentRoots content_roots{};
+        ComponentRegistry components{};
     };
     struct WorldPreparation;
     WorldPreparationOptions CaptureWorldPreparationOptions() const;
@@ -422,7 +449,8 @@ public:
     ValidateWorldConfig(const std::string& root_path,
                         const std::string& worldType,
                         const std::vector<std::filesystem::path>& required_assets = {},
-                        const std::stop_token& stop = {});
+                        const std::stop_token& stop = {},
+                        const WorldgenContentRoots& content_roots = {});
 
     // Registers the caller's required runtime assets (relative to the root
     // path) checked by CreateWorld/LoadWorld validation. The client populates
@@ -469,7 +497,7 @@ public:
         return m_metadata;
     }
 
-    // Update spawn point (useful for debugging)
+    // Moves the spawn point. A place inside a kit rock becomes the nearest free ground.
     void SetSpawnPoint(const Vec3& new_spawn);
 
     // Get the world system for chunk generation
@@ -588,6 +616,22 @@ public:
     // catch). Defaults to the compiled constants -> byte-identical until a caller overrides it from
     // SystemConfig sim.ecology (ai::ResolveEcologyTuning). Set once after construction.
     void ApplySystemConfig(const luminumbra::core::SystemConfig& config);
+    // Register the game before opening a world. Its configuration layer goes over the last
+    // ApplySystemConfig value, so call that first. A bad file, or a call while a world is
+    // open, is refused and changes nothing.
+    [[nodiscard]] bool SetGamePackage(const GamePackage& package, std::string& error);
+    // The composed game: data/common/game/systems.json and the game's content folders below a
+    // runtime root. A root without that file has no configuration layer.
+    [[nodiscard]] static GamePackage ComposedPackage(const std::filesystem::path& runtime_root);
+    // Configure the session as the composed game, before its world opens: the runtime defaults,
+    // then the game's layer. An explicit `systems` snapshot is already complete and replaces
+    // both. Returns false with an error when the game's file is refused.
+    [[nodiscard]] bool RegisterComposedGame(const std::filesystem::path& runtime_root,
+                                            const luminumbra::core::SystemConfig* systems,
+                                            std::string& error);
+    [[nodiscard]] const WorldgenContentRoots& ContentRoots() const {
+        return m_contentRoots;
+    }
     // The configuration most recently given to ApplySystemConfig (Defaults before any call).
     // Peers that must agree on the effective simulation configuration forward this value.
     [[nodiscard]] const luminumbra::core::SystemConfig& AppliedSystemConfig() const {
@@ -710,13 +754,14 @@ public:
     [[nodiscard]] std::string ComputeAetherStateSubHash() const;
 
     // Pure regional projections shared by concrete systems and reference samplers.
-    [[nodiscard]] Vec2 SampleRegionalWind(const Vec3& position, Systems::WindLayer layer) const;
-    [[nodiscard]] Systems::WeatherSample SampleRegionalWeather(const Vec3& position) const;
-    [[nodiscard]] float SampleRegionalAether(const Vec3& position) const;
+    [[nodiscard]] Vec2 SampleRegionalWind(const Vec3& position,
+                                          Systems::WindLayer layer) const override;
+    [[nodiscard]] Systems::WeatherSample SampleRegionalWeather(const Vec3& position) const override;
+    [[nodiscard]] float SampleRegionalAether(const Vec3& position) const override;
     // Fixed per-system diagnostics use the same canonical bytes as the bound samplers.
-    [[nodiscard]] std::string ComputeRegionalWindSubHash() const;
-    [[nodiscard]] std::string ComputeRegionalWeatherSubHash() const;
-    [[nodiscard]] std::string ComputeRegionalAetherSubHash() const;
+    [[nodiscard]] std::string ComputeRegionalWindSubHash() const override;
+    [[nodiscard]] std::string ComputeRegionalWeatherSubHash() const override;
+    [[nodiscard]] std::string ComputeRegionalAetherSubHash() const override;
 
     // Returns the per-world species-definition table, loaded at world
     // create/load from <root>/data/common/creatures/species/*.json (filename-sorted — a pure
@@ -729,6 +774,25 @@ public:
     [[nodiscard]] const luminumbra::ai::CreatureSpeciesRegistry* GetSpeciesTable() const {
         return m_speciesTable.get();
     }
+
+    // Collision for the kit rocks that stand in the world. The source gets each new world
+    // and returns its field, or null for none. Host and clients must install the same
+    // source and kit before the world opens. A saved-world check may call it off the main
+    // thread, for a world that nothing else uses.
+    void SetRockFieldSource(RockFieldSource source) {
+        m_rockFieldSource = std::move(source);
+    }
+    [[nodiscard]] const RockFieldSource& GetRockFieldSource() const {
+        return m_rockFieldSource;
+    }
+    // Refuses to open a save with kit rocks while no source is set. For dedicated servers:
+    // a client may still open its own world, without the rocks.
+    void SetRockKitRequired(bool required) {
+        m_rockKitRequired = required;
+    }
+    // RockField::shapes_digest of the open world, or 0 without kit rocks. Peers compare it
+    // when they join.
+    [[nodiscard]] std::uint64_t RockKitDigest() const;
 
     // Container definition and item tables. A save that carries container state refuses to load
     // without them, and a save validates its containers against them when set. Install before
@@ -753,7 +817,7 @@ public:
     [[nodiscard]] bool ActiveRegionsEnabled() const {
         return m_activeRegionsEnabled;
     }
-    [[nodiscard]] const WorldClock& GetWorldClock() const {
+    [[nodiscard]] const WorldClock& GetWorldClock() const override {
         return m_worldClock;
     }
     [[nodiscard]] WorldCalendar GetRenderCalendar() const {
@@ -772,6 +836,10 @@ public:
     [[nodiscard]] const FieldPageState& GetFieldPages() const {
         return m_fieldPages;
     }
+    // Diagnostics for the reused storage of scheduled page ticks.
+    [[nodiscard]] const ScheduledFieldBuffers& GetScheduledFieldBuffers() const {
+        return m_scheduledFieldBuffers;
+    }
     // Authoritative simulated ground trace field (trample/paths, burn scorch, spills/blood).
     // Empty by default: worlds without traces write no member and add no hash bytes.
     [[nodiscard]] SimulatedTraceField& GetTraceField() {
@@ -780,6 +848,20 @@ public:
     [[nodiscard]] const SimulatedTraceField& GetTraceField() const {
         return m_traceField;
     }
+    // Land players have visited and the terrain generator revision that made it. Saved with the
+    // world; adds nothing to world hashes.
+    [[nodiscard]] const ExploredAreaRecord& GetExploredAreas() const {
+        return m_exploredAreas;
+    }
+    // The terrain generator revision that must make a column: the recorded one where players have
+    // been, `current` elsewhere. Generation does not ask yet, because only one revision exists;
+    // a change that adds a second must choose the generator here for every column.
+    [[nodiscard]] std::uint32_t TerrainGeneratorFor(ChunkColumn column,
+                                                    std::uint32_t current) const {
+        return m_exploredAreas.generator_for(column, current);
+    }
+    // The local-player and anchor setters call this; hosts that use neither call it directly.
+    void RecordExploredAreas(std::span<const Vec3> players);
     void SetSimulatedTracesEnabled(bool enabled) {
         m_simulatedTracesEnabled = enabled;
     }
@@ -919,6 +1001,8 @@ public:
         entt::entity entity = entt::null;       // the ECS entity the step mirrors, if any
         std::uint32_t slot = body::kNoHostSlot; // the legacy avatar slot it replaces
         body::BodyLoad load{};
+        std::shared_ptr<const luminumbra::game::BipedPolicy> biped =
+            nullptr; // null: default motion
     };
     // Counters for the one-writer rules; they never feed a hash or a save.
     struct BodyHostTrace {
@@ -927,6 +1011,7 @@ public:
         std::uint64_t refused_steps = 0;
         std::uint64_t idle_steps = 0;
         std::uint64_t view_unavailable = 0;
+        std::uint64_t biped_waits = 0;             // bodies held for terrain or water reads
         std::uint64_t rigid_updates = 0;           // PhysicsSystem::update by this session
         std::uint64_t avatar_updates = 0;          // update_avatars by StepHostPhysics
         std::uint64_t creature_avatar_updates = 0; // update_avatars by the creature bridge
@@ -945,6 +1030,37 @@ public:
                             entt::entity entity = entt::null,
                             body::BodyLoad load = {});
     bool RemoveBodyParticipant(const body::BodyKey& key);
+    // Selects the composed biped modules for a registered body. Refused once a
+    // body has a policy, so no key can ever gain a second motion writer.
+    bool ComposeBiped(const body::BodyKey& key,
+                      std::shared_ptr<const luminumbra::game::BipedPolicy> policy);
+    // Presentation and input callbacks of a local host, run on the tick thread
+    // around each roster step. `before` may admit the tick's intent. `after`
+    // reads the settled states and may gather cover from the tick's own view.
+    // Neither may add or remove bodies.
+    struct BodyTickHooks {
+        std::function<void(std::uint64_t)> before;
+        std::function<void(std::uint64_t)> after;
+    };
+    void SetBodyTickHooks(BodyTickHooks hooks);
+    // Collision near `box` for a caller outside the roster step. The live tick
+    // view answers first; with `anchor` set an uncovered box reserves its own
+    // view there. The next tick reserves again. False leaves `out` faulted.
+    bool GatherBodyScene(const body::PathBox& box,
+                         body::CandidateSet& out,
+                         body::WorkBudget& budget,
+                         const std::optional<Vec3>& anchor = std::nullopt);
+    // Builds one idle body for the standing eye `anchor`, checked against the
+    // collision around it. A place that overlaps the ground slightly, as an old
+    // anchor or an edited world can, is lifted to the first clear height.
+    bool AdmitBodySpawn(body::ContinuationPlan plan,
+                        Vec3 anchor,
+                        body::RestoredBodies& out,
+                        std::string& error);
+    // Checks bodies from an exact save against the restored world. Call it once
+    // before the first tick when the plan says `host_checks_scene`. It changes no
+    // simulation state. False names the reason, and the caller must not step.
+    bool CheckRestoredBodies(std::string& error);
     // Queues a rigid-update impulse produced during `produced_tick`; it applies at
     // the next step, once.
     bool QueueBodyImpulse(const body::BodyKey& key,
@@ -1037,10 +1153,16 @@ public:
     // Host thread, outside a tick. One owner registers its tasks and commands together;
     // any refusal leaves the session unchanged. Registration lasts for the session, across
     // world changes. A session without modules keeps its exact schedule and state.
-    [[nodiscard]] SessionModuleResult RegisterModule(std::string_view owner, SessionModule module);
+    [[nodiscard]] SessionModuleResult RegisterModule(std::string_view owner,
+                                                     SessionModule module) override;
     // Removes every callback of the owner. A refusal means the module must stay loaded.
     // Its queued commands finish as Unavailable. An unknown owner succeeds.
-    [[nodiscard]] SessionModuleResult UnregisterModule(std::string_view owner);
+    [[nodiscard]] SessionModuleResult UnregisterModule(std::string_view owner) override;
+    // Every module with a content digest, in registration order. Session hellos and join
+    // requests carry the list, and refuse a peer that has another one.
+    [[nodiscard]] std::vector<luminumbra::mods::PackageIdentity> PackageIdentities() const;
+    // Every module's components, for replication. Valid until the next module change.
+    [[nodiscard]] const ComponentRegistry& RegisteredComponents() const override;
     // Validates now and executes at the start of the next fixed tick, before regional
     // activation. The host supplies the grant. A session that mirrors another
     // authority must not accept commands here.
@@ -1192,6 +1314,8 @@ private:
     bool AdoptCreatedWorld(WorldPreparation& prepared,
                            Persistence::CreatedWorldArtifacts* artifacts);
     bool AdoptLoadedWorld(WorldPreparation& prepared);
+    void InstallRockField();
+    [[nodiscard]] Vec3 SpawnClearOfRocks(const Vec3& spawn) const;
     void AdoptWorldStateFrom(const std::filesystem::path& save_dir, LoadedWorldState& state);
     WorldClock m_worldClock;
     // Presentation persistence bookkeeping; excluded from disabled simulation hashes.
@@ -1213,6 +1337,8 @@ private:
         if (enabled)
             SyncCreatureRegions();
     }
+    void PopulateActiveRegions();
+    void EnterCoarseSimulation(entt::entity entity);
     void AdvanceCreatureRegions();
     std::vector<Vec3> CreatureCollisionCandidates() const;
     std::vector<entt::entity>
@@ -1274,7 +1400,9 @@ private:
     GroundObjectStore m_groundObjects;
     // Authoritative field state, staged with the other saved-world members.
     FieldPageState m_fieldPages;
+    ScheduledFieldBuffers m_scheduledFieldBuffers; // Reused storage only.
     SimulatedTraceField m_traceField;
+    ExploredAreaRecord m_exploredAreas;
     bool m_simulatedTracesEnabled = false;
     std::map<std::uint64_t, Vec3> m_traceMoverPrevious;
     std::map<std::uint64_t, std::uint8_t> m_traceFireStates;
@@ -1283,6 +1411,7 @@ private:
     std::optional<RegionSchedulerFault> m_regionFault;
     struct BodyViewSession;
     std::unique_ptr<BodyViewSession> m_bodyView;
+    std::uint64_t m_bodyProbe = 0; // views reserved outside the roster step
     body::BodyRegistry m_bodyRoster;
     std::vector<body::HeldContinuation> m_bodyCustody;
     static bool StageBodyOwners(Systems::PhysicsSystem& physics,
@@ -1295,15 +1424,20 @@ private:
                                 bool joining);
     void ResetBodyRoster();
     std::vector<BodyParticipant> m_bodyParticipants;
-    std::vector<body::BodyKey> m_bodyViewOwners; // key order of the live reservation
+    std::unique_ptr<luminumbra::game::BipedRoster> m_bipeds; // one tick's stable module storage
+    std::vector<body::BodyKey> m_bodyViewOwners;             // key order of the live reservation
     body::BodyStepResult m_lastBodyStep;
     BodyHostTrace m_bodyTrace;
+    BodyTickHooks m_bodyTickHooks;
+    void HoldUnsteppedBipeds(std::uint64_t tick);
     bool PrepareLegacySimulationCollisions(std::uint64_t tick);
     bool PrepareBodyRosterView(std::uint64_t tick);
     // Steps every creature avatar that no shared body owns. A session without
     // physics has none.
     void StepCreaturePhysicsAvatars(const luminumbra::ai::CreatureTickAdmission* admission);
     void StepBodyRoster(std::uint64_t tick, const luminumbra::ai::CreatureTickAdmission* admission);
+    void StepReadyBodies(std::uint64_t tick,
+                         const luminumbra::ai::CreatureTickAdmission* admission);
     [[nodiscard]] const BodyParticipant* FindBodyParticipant(const body::BodyKey& key) const;
     RegionInputRejections m_regionInputRejections;
     void LatchRegionFault(std::uint64_t tick, const std::string& message);
@@ -1432,6 +1566,8 @@ private:
     std::shared_ptr<const luminumbra::ai::CreatureSpeciesRegistry> m_speciesTable;
     std::shared_ptr<const luminumbra::ai::DistantPolicy> m_distantPolicy;
     std::shared_ptr<const Containers::ContainerTables> m_containerTables;
+    RockFieldSource m_rockFieldSource;
+    bool m_rockKitRequired = false;
     // Living-world substrate fields (lazily created when a participant first opts in, so a world
     // with none stays byte-identical). Anchored at the spawn point with a fixed grid extent.
     std::unique_ptr<luminumbra::foliage::SoilGrid> m_soilGrid;
@@ -1449,6 +1585,7 @@ private:
     bool m_restoredWorldSnapshot = false;
     std::optional<std::vector<IVec3>> m_preparedInitialChunks;
     std::vector<std::filesystem::path> m_requiredClientAssets;
+    WorldgenContentRoots m_contentRoots;
 
     // Convert string seed to numeric seed
     static uint32_t StringToSeed(const std::string& seedStr);

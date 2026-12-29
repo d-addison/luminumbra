@@ -8,6 +8,7 @@
 #include "PassGlHelpers.h"
 #include "core/Profiler.h"
 #include "luminumbra_common/core/Environment.h"
+#include <algorithm>
 #include <filesystem>
 #include <stdexcept>
 namespace Luminumbra::Rendering {
@@ -23,6 +24,8 @@ public:
         Vec3 highlight_tint{1.f};
         float split_tone_strength = 0.f;
     };
+
+    static constexpr float kBloomGain = .08f;
 
     // The shipped grade before any process-local LUMIN_GRADE override.
     static Grade cinematic_defaults() {
@@ -93,7 +96,9 @@ public:
         auto& registry = *ctx.registry;
         const auto inputs = ctx.fullscreen_inputs();
         if (!registry.valid(inputs.scene.target) || !registry.valid(inputs.scene.color) ||
-            !registry.valid(inputs.quad) || (ctx.offscreen_active && !registry.valid(destination)))
+            !registry.valid(inputs.quad) || destination != ctx.presentation ||
+            (inputs.sampled_depth && !registry.valid(inputs.sampled_depth)) ||
+            !ctx.presentation_valid())
             return false;
 
         const auto draw = [&](const BloomTargets::Level& level,
@@ -123,27 +128,53 @@ public:
         const auto scene = inputs.scene.color;
         const auto bloom =
             m_bloom.filter(registry, scene, {ctx.internal_w(), ctx.internal_h()}, quality, draw);
-        const auto grade = ctx.static_studio ? Grade{} : cinematic_grade();
+        // The studio keeps its neutral reference picture whatever look is set.
+        const auto look = ctx.static_studio ? RuntimeLighting{} : ctx.lighting;
+        const auto grade =
+            ctx.static_studio ? Grade{} : graded_for(cinematic_grade(), ctx.lighting);
         const Rhi::Parameter parameters[] = {
             {"u_bloomStage", 0},
-            {"u_bloomGain", bloom ? .08f : 0.f},
+            {"u_bloomGain", bloom ? look.bloom_intensity : 0.f},
             {"u_lutEnabled", lut_enabled ? 1 : 0},
             {"u_staticStudio", ctx.static_studio ? 1 : 0},
             // The cleared sky dome skips the cinematic grade (post.frag).
             {"u_skyDomeUngraded",
              !ctx.static_studio && registry.valid(inputs.sampled_depth) ? 1 : 0},
-            {"u_exposure", presented_exposure(ctx)},
+            // Sky and haze divide out presented_exposure(). The requested bias is
+            // left out of it so it moves the whole picture, sky included.
+            {"u_exposure", presented_exposure(ctx) * look.exposure_scale},
             {"u_saturation", grade.saturation},
             {"u_contrast", grade.contrast},
             {"u_lightWarmth", grade.warmth},
             {"u_shadowTint", grade.shadow_tint},
             {"u_highlightTint", grade.highlight_tint},
-            {"u_splitToneStrength", grade.split_tone_strength}};
+            {"u_splitToneStrength", grade.split_tone_strength},
+            {"u_lookEnabled", look.has_display_look() ? 1 : 0},
+            {"u_lookToneCurve", look.tone_curve},
+            {"u_lookRampLow", to_vec3(look.ramp_low)},
+            {"u_lookRampHigh", to_vec3(look.ramp_high)},
+            {"u_lookQuantization", look.quantization},
+            {"u_lookBanding", look.banding}};
         return draw({{}, destination, {ctx.dest_width(), ctx.dest_height()}},
                     scene,
                     bloom ? bloom : scene,
                     0,
                     parameters);
+    }
+
+    // Fold the requested contrast and shadow tint into the shipped grade. The
+    // split tone is a lerp from white, so moving its strength into the tints
+    // first keeps the shipped look exact under the extra tint.
+    static Grade graded_for(Grade grade, const RuntimeLighting& lighting) {
+        grade.contrast *= lighting.contrast;
+        if (lighting.shadow_tint != RuntimeLighting::kUnit) {
+            const float strength = std::clamp(grade.split_tone_strength, 0.f, 1.f);
+            grade.shadow_tint =
+                glm::mix(Vec3(1.f), grade.shadow_tint, strength) * to_vec3(lighting.shadow_tint);
+            grade.highlight_tint = glm::mix(Vec3(1.f), grade.highlight_tint, strength);
+            grade.split_tone_strength = 1.f;
+        }
+        return grade;
     }
 
     // The exposure post.frag applies. Sky light divides it out (ExposureModel.h).
@@ -154,6 +185,10 @@ public:
     }
 
 private:
+    static Vec3 to_vec3(const RuntimeLighting::Rgb& color) {
+        return {color[0], color[1], color[2]};
+    }
+
     static Grade cinematic_grade() {
         static const Grade grade = [] {
             Grade g = cinematic_defaults();

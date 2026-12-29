@@ -91,6 +91,7 @@ struct DestructionEvent {
 
 struct FirePresentation {
     float flame = 0, smoke = 0, char_fraction = 0;
+    float ember_glow = 0;
     std::optional<Components::PointLightComponent> light;
     std::optional<Cue> crackle;
 };
